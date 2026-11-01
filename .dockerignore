@@ -1,0 +1,15 @@
+.git
+.venv
+target
+**/__pycache__
+**/*.pyc
+**/*.so
+.env
+.env.*
+!.env.example
+data
+docs
+.vscode
+.cursor
+.pytest_cache
+.ruff_cache

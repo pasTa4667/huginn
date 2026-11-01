@@ -1,0 +1,54 @@
+[project]
+name = "kobalos"
+version = "0.1.0"
+description = "Model training application built on the kobalos Rust core (tokenizer, embeddings, tensors)"
+requires-python = ">=3.12"
+dependencies = [
+    "kobalos-core",
+    "alembic>=1.16",
+    "pgvector>=0.4",
+    "psycopg[binary,pool]>=3.2",
+    "pydantic-settings>=2.10",
+    "sqlalchemy>=2.0",
+    "torch>=2.6",
+]
+
+[project.scripts]
+kobalos = "kobalos.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.12",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.workspace]
+members = ["crates/kobalos-core"]
+
+[tool.uv.sources]
+kobalos-core = { workspace = true }
+# CPU-only torch on Linux keeps the Docker image small; macOS wheels on PyPI
+# are already CPU/MPS. Swap for a CUDA index when training on GPU.
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "crates/kobalos-core/python", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

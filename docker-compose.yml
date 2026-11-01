@@ -1,0 +1,34 @@
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kobalos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kobalos}
+      POSTGRES_DB: ${POSTGRES_DB:-kobalos}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kobalos} -d ${POSTGRES_DB:-kobalos}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kobalos}:${POSTGRES_PASSWORD:-kobalos}@db:5432/${POSTGRES_DB:-kobalos}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+    # Override per use, e.g. `docker compose run --rm app kobalos bpe train data/corpus.txt`
+    command: ["kobalos", "--help"]
+
+volumes:
+  pgdata:
