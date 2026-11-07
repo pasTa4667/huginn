@@ -15,6 +15,24 @@ impl BPEModel {
         Self { symbol_map, merges }
     }
 
+    pub fn from_merges(merges: Vec<Pair>) -> anyhow::Result<Self> {
+        let mut symbol_map: HashMap<SymbolId, Symbol> = (0u8..=255)
+            .map(|byte| (byte as SymbolId, vec![byte]))
+            .collect();
+        for (index, &(left, right)) in merges.iter().enumerate() {
+            let left_symbol = symbol_map
+                .get(&left)
+                .ok_or_else(|| anyhow!("invalid merge {index}: unknown left symbol {left}"))?;
+            let right_symbol = symbol_map
+                .get(&right)
+                .ok_or_else(|| anyhow!("invalid merge {index}: unknown right symbol {right}"))?;
+            let mut merged = left_symbol.clone();
+            merged.extend_from_slice(right_symbol);
+            symbol_map.insert(256 + index, merged);
+        }
+        Ok(Self { symbol_map, merges })
+    }
+
     pub fn merges(&self) -> &[Pair] {
         &self.merges
     }

@@ -30,6 +30,23 @@ def test_train_encode_decode_roundtrip() -> None:
     assert model.decode(ids) == "".join(words)
 
 
+def test_model_json_roundtrip_preserves_encoding() -> None:
+    words = ["banana", "band", "bandana"]
+    model = train_bpe(words, vocab_size=262)
+
+    restored = BpeModel.from_json(model.to_json())
+
+    assert restored.vocab_size() == model.vocab_size()
+    assert restored.merges() == model.merges()
+    assert restored.encode(words) == model.encode(words)
+    assert restored.decode(restored.encode(words)) == "".join(words)
+
+
+def test_model_json_rejects_unknown_format_version() -> None:
+    with pytest.raises(ValueError, match="format_version"):
+        BpeModel.from_json('{"format_version":999,"merges":[]}')
+
+
 def test_train_rejects_too_small_vocab() -> None:
     with pytest.raises(RuntimeError, match="at least 256"):
         train_bpe(["abc"], vocab_size=10)

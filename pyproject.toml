@@ -11,6 +11,8 @@ dependencies = [
     "pydantic-settings>=2.10",
     "sqlalchemy>=2.0",
     "torch>=2.6",
+    "datasets>=5.1.0",
+    "huggingface-hub>=2.4.0",
 ]
 
 [project.scripts]

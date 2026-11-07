@@ -35,9 +35,19 @@ uv sync --reinstall-package kobalos-core     # rebuild bindings after editing Ru
 uv run ruff check . && uv run ruff format .
 
 uv run kobalos bpe train path/to/corpus.txt --vocab-size 2000
+uv run kobalos bpe train-hf --max-rows 1000 --vocab-size 8000
 uv run alembic revision --autogenerate -m "add thing"
 docker compose run --rm app kobalos db check # run the app inside Docker
 ```
+
+## Tokenizer training artifacts
+
+`kobalos bpe train-hf` streams the WikiText-103 raw training split (default: first 1,000 rows) and writes an immutable run under `data/tokenizer/runs/<run-id>/`:
+
+- `tokenizer.json` — versioned BPE merge table; load with `BpeModel.from_json(...)`.
+- `manifest.json` — dataset/config/split, resolved Hugging Face revision, training settings, row/word counts, and source Git revision.
+
+Use `--revision` to select a Hugging Face dataset revision; the recorded revision is resolved to its commit SHA. Use `--output-root` to change the local artifact location. `/data/` is ignored by Git. Review the dataset card and license before using the corpus outside local experimentation.
 
 ## Using the Rust core from Python
 

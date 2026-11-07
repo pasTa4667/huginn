@@ -2,7 +2,6 @@
 
 import argparse
 import sys
-from pathlib import Path
 
 from sqlalchemy import text
 
@@ -21,14 +20,22 @@ def _db_check(_: argparse.Namespace) -> int:
 
 
 def _bpe_train(args: argparse.Namespace) -> int:
-    from kobalos_core.tokenizer import pre_tokenize_text, train_bpe
+    from kobalos.tokenizer.training import train_text_file
 
-    words = pre_tokenize_text(Path(args.input).read_text(encoding="utf-8"))
-    model = train_bpe(words, args.vocab_size)
-    print(f"{model!r}: {len(words)} words -> {len(model.merges())} merges")
-    sample = words[: args.sample]
-    ids = model.encode(sample)
-    print(f"sample {sample!r} -> {ids} -> {model.decode(ids)!r}")
+    train_text_file(args.input, args.vocab_size, args.sample)
+    return 0
+
+
+def _bpe_train_hf(args: argparse.Namespace) -> int:
+    from kobalos.tokenizer.training import train_huggingface_dataset
+
+    run_dir = train_huggingface_dataset(
+        output_root=args.output_root,
+        max_rows=args.max_rows,
+        vocab_size=args.vocab_size,
+        revision=args.revision,
+    )
+    print(f"trained tokenizer artifact: {run_dir}")
     return 0
 
 
@@ -49,6 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--vocab-size", type=int, default=1000)
     train.add_argument("--sample", type=int, default=5, help="words to round-trip as a demo")
     train.set_defaults(func=_bpe_train)
+
+    train_hf = bpe.add_parser("train-hf", help="train on a Hugging Face dataset")
+    train_hf.add_argument("--max-rows", type=int, default=1000)
+    train_hf.add_argument("--vocab-size", type=int, default=8000)
+    train_hf.add_argument("--revision", default="main", help="Hugging Face dataset revision")
+    train_hf.add_argument("--output-root", default="data/tokenizer/runs")
+    train_hf.set_defaults(func=_bpe_train_hf)
 
     return parser
 

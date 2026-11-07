@@ -40,6 +40,35 @@ impl PyBpeModel {
         self.inner.symbol_map().get(&id).cloned()
     }
 
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&serde_json::json!({
+            "format_version": 1,
+            "merges": self.inner.merges(),
+        }))
+        .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+    }
+
+    #[staticmethod]
+    fn from_json(data: &str) -> PyResult<Self> {
+        let value: serde_json::Value = serde_json::from_str(data)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        if value.get("format_version").and_then(|v| v.as_u64()) != Some(1) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "unsupported tokenizer format_version; expected 1",
+            ));
+        }
+        let merges: Vec<(usize, usize)> = serde_json::from_value(
+            value
+                .get("merges")
+                .cloned()
+                .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing merges"))?,
+        )
+        .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        let inner = BPEModel::from_merges(merges)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        Ok(Self { inner })
+    }
+
     fn __repr__(&self) -> String {
         format!("BpeModel(vocab_size={})", self.vocab_size())
     }
