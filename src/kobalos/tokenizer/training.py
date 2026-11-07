@@ -7,9 +7,8 @@ from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
-from datasets import load_dataset
-from huggingface_hub import HfApi
-
+from kobalos.data import TextSource
+from kobalos.data.huggingface import HuggingFaceTextSource
 from kobalos_core.tokenizer import BpeModel, pre_tokenize_text, train_bpe
 
 
@@ -35,20 +34,35 @@ def train_huggingface_dataset(
     if max_rows <= 0:
         raise ValueError("max_rows must be positive")
 
-    resolved_revision = HfApi().dataset_info(dataset_name, revision=revision).sha
-    dataset = load_dataset(
-        dataset_name,
-        dataset_config,
+    source = HuggingFaceTextSource(
+        dataset_name=dataset_name,
+        dataset_config=dataset_config,
         split=split,
-        streaming=True,
-        revision=resolved_revision,
+        revision=revision,
     )
+    return train_text_source(
+        source, output_root=output_root, max_documents=max_rows, vocab_size=vocab_size
+    )
+
+
+def train_text_source(
+    source: TextSource,
+    *,
+    output_root: str | Path = "data/tokenizer/runs",
+    max_documents: int = 1000,
+    vocab_size: int = 8000,
+) -> Path:
+    """Train from text documents and save the tokenizer and source provenance.
+
+    The manifest keeps the legacy ``rows`` count, now counting documents.
+    Words are still accumulated in memory for the Rust BPE trainer.
+    """
+    if max_documents <= 0:
+        raise ValueError("max_documents must be positive")
+
     words: list[str] = []
     rows = 0
-    for row in islice(dataset, max_rows):
-        text = row.get("text")
-        if not isinstance(text, str):
-            raise ValueError(f"dataset row {rows} has no text string")
+    for text in islice(source.iter_texts(), max_documents):
         words.extend(pre_tokenize_text(text))
         rows += 1
 
@@ -70,15 +84,11 @@ def train_huggingface_dataset(
         git_revision = None
 
     manifest = {
+        **source.provenance,
         "format_version": 1,
         "run_id": run_id,
         "created_at": created_at.isoformat(),
         "git_revision": git_revision,
-        "dataset": dataset_name,
-        "dataset_config": dataset_config,
-        "split": split,
-        "revision": resolved_revision,
-        "requested_revision": revision,
         "rows": rows,
         "words": len(words),
         "vocab_size": model.vocab_size(),

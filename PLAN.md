@@ -42,3 +42,26 @@
 - Run focused Python tests and existing `uv run pytest`.
 - Run `uv run ruff check .`.
 - Execute the documented command against the selected Hugging Face dataset with a small row cap; confirm tokenizer and manifest are created, then confirm a second run does not overwrite the first.
+
+## Text sources: incremental follow-up
+
+### Increment 1 — extract HF text loading
+
+- [x] Define `TextSource` with lazy text-document iteration and stable source provenance.
+- [x] Extract HF retrieval and text validation; retain resolved-revision pinning.
+- [x] Make artifact-producing training consume the protocol while preserving the HF CLI,
+  defaults, flat manifest schema, document order, and training results.
+- [x] Verify with offline source tests, a non-HF test source, regression tests, build,
+  and a five-axis code review.
+
+Verification: Python tests, Rust workspace tests, Ruff lint/format, wheel/sdist build,
+packaged-module inspection, and a live 10-row HF CLI run with saved-model reload passed.
+Independent review found no blocking issues; its two test-coverage suggestions were addressed.
+
+### Increment 2 — pending separate approval
+
+- [ ] Add a UTF-8 local-file text source (one file = one document) and demonstrate swapping
+  sources through the same training function.
+
+Parquet, APIs, other modalities, snapshots, and a separate service are out of scope for
+these increments. Existing local-file demo behavior remains unchanged in increment 1.

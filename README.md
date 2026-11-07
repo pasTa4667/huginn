@@ -49,6 +49,38 @@ docker compose run --rm app kobalos db check # run the app inside Docker
 
 Use `--revision` to select a Hugging Face dataset revision; the recorded revision is resolved to its commit SHA. Use `--output-root` to change the local artifact location. `/data/` is ignored by Git. Review the dataset card and license before using the corpus outside local experimentation.
 
+## Text sources
+
+`src/kobalos/data/` separates retrieving text from tokenizer training:
+
+- `TextSource` is a Python `Protocol`: an interface with `iter_texts() -> Iterator[str]`
+  and a `provenance` mapping of source-specific string fields. A matching class satisfies
+  the interface without inheriting from it, similar to implementing a Rust trait.
+  Type annotations describe the contract; Python does not enforce them at runtime.
+- `HuggingFaceTextSource` resolves the requested revision on construction, then streams
+  documents lazily from the pinned revision. Each text row is one document, including
+  empty strings and text containing newlines. Invalid text rows fail rather than being skipped.
+- `train_text_source()` limits document consumption, tokenizes, trains, and writes artifacts.
+  Retrieval errors propagate without saving a training run. The trainer still accumulates
+  words in memory; lazy retrieval does not make BPE training memory-bounded.
+
+```python
+from kobalos.data.huggingface import HuggingFaceTextSource
+from kobalos.tokenizer.training import train_text_source
+
+source = HuggingFaceTextSource()
+run_dir = train_text_source(source, max_documents=1000, vocab_size=8000)
+```
+
+The existing `train-hf` command delegates to this workflow without changing its options or
+manifest format. Provenance fields remain at the manifest root; sources must not reuse
+training field names. The legacy `rows` field counts documents. Provenance identifies a
+source but is not a preserved corpus snapshot. Local-file, Parquet, and API text sources
+are not implemented yet; the existing `bpe train` file demo is unchanged.
+
+See [Python protocols](https://docs.python.org/3.12/library/typing.html#typing.Protocol)
+for the structural-typing model.
+
 ## Using the Rust core from Python
 
 ```python
