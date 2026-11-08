@@ -81,6 +81,33 @@ are not implemented yet; the existing `bpe train` file demo is unchanged.
 See [Python protocols](https://docs.python.org/3.12/library/typing.html#typing.Protocol)
 for the structural-typing model.
 
+## Preserving the tariff experiment's source
+
+```sh
+uv run kobalos tariffs fetch
+uv run kobalos tariffs fetch --help
+```
+
+This downloads the approved, commit-pinned public JSON export from
+[stiles/trump-truth-social-archive](https://github.com/stiles/trump-truth-social-archive),
+not its scraper. No X credentials or database are needed. Each successful fetch creates
+`data/tariffs/sources/<snapshot-id>/archive.json` (exact bytes) and `manifest.json`
+(revision, URL, SHA-256, retrieval time, observed counts/date range, and license reference).
+Prior snapshots are never reused; failed downloads/validation are not published.
+Downloads have a 64 MiB limit, a 30-second socket timeout, and a 120-second deadline
+checked between reads (a final read may take one additional socket timeout).
+
+`TruthSocialSource(snapshot_path)` from `kobalos.data.truth_social` verifies local
+checksums/manifests without network access. `iter_records()` exposes the original
+ID, timezone-bearing timestamp, content, URL, media, and any optional fields;
+`iter_texts()` adapts content to `TextSource`. The JSON is parsed in memory under
+the size cap; it is not a streaming JSON parser. Text, ordering, and identical duplicate
+records remain unchanged. Cleaning, eligibility decisions, and labeling are separate steps.
+
+Keep snapshots local under ignored `/data/`. The archive repository is CC0, but that
+is not a blanket clearance of third-party rights in posts. Observed dates do not prove
+complete coverage, and the archive has no reliable reply/repost/quote flags.
+
 ## Using the Rust core from Python
 
 ```python

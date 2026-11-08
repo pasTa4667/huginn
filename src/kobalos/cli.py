@@ -39,6 +39,18 @@ def _bpe_train_hf(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_fetch(args: argparse.Namespace) -> int:
+    from kobalos.data.truth_social import fetch_archive
+
+    try:
+        snapshot = fetch_archive(output_root=args.output_root)
+    except (OSError, ValueError) as exc:
+        print(f"tariffs fetch: {exc}", file=sys.stderr)
+        return 1
+    print(f"preserved archive snapshot: {snapshot}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -63,6 +75,17 @@ def build_parser() -> argparse.ArgumentParser:
     train_hf.add_argument("--revision", default="main", help="Hugging Face dataset revision")
     train_hf.add_argument("--output-root", default="data/tokenizer/runs")
     train_hf.set_defaults(func=_bpe_train_hf)
+
+    tariffs = sub.add_parser("tariffs", help="local tariff-post experiment").add_subparsers(
+        dest="tariffs_command", required=True
+    )
+    fetch = tariffs.add_parser(
+        "fetch",
+        help="preserve the pinned public archive (64 MiB limit, 30s socket timeout)",
+        description="Preserve the approved public archive and provenance; no credentials needed.",
+    )
+    fetch.add_argument("--output-root", default="data/tariffs/sources")
+    fetch.set_defaults(func=_tariffs_fetch)
 
     return parser
 
