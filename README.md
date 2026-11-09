@@ -108,6 +108,27 @@ Keep snapshots local under ignored `/data/`. The archive repository is CC0, but 
 is not a blanket clearance of third-party rights in posts. Observed dates do not prove
 complete coverage, and the archive has no reliable reply/repost/quote flags.
 
+## Preparing candidates for manual review
+
+```sh
+uv run kobalos tariffs prepare data/tariffs/sources/<snapshot-id>
+uv run kobalos tariffs prepare --help
+```
+
+Preparation is offline and leaves the snapshot unchanged. A unique batch under
+`data/tariffs/labeling/` contains `labels.csv` (earliest up-to-300 provisional
+candidates), ordered `replacements.csv`, exclusions/near-duplicate review CSVs,
+cleaned context in `posts.json`, a copied `guide.md`, and a checksummed manifest.
+Labels are blank. Selection starts March 20, 2025 UTC, ordered by timestamp then
+numeric ID; it never filters on tariff keywords. Unresolved encoding, missing
+text, link-only content, and account mismatches are audited rather than guessed.
+
+Stop at checkpoint A: review language, attribution, media/context, encoding
+repairs, lexical duplicate suggestions, and the draft guide before labeling.
+Use a UTF-8 text/CSV editor, not a spreadsheet (formula execution and ID rounding
+risks). See [the labeling workflow](docs/tariff-labeling-guide.md). Dataset freeze
+and training are not implemented yet; no model labels are supplied.
+
 ## Using the Rust core from Python
 
 ```python

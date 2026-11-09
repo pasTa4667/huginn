@@ -51,6 +51,19 @@ def _tariffs_fetch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_prepare(args: argparse.Namespace) -> int:
+    from kobalos.tariffs.dataset import prepare_candidates
+
+    try:
+        batch = prepare_candidates(args.snapshot, output_root=args.output_root)
+    except (OSError, ValueError) as exc:
+        print(f"tariffs prepare: {exc}", file=sys.stderr)
+        return 1
+    print(f"prepared candidate review batch: {batch}")
+    print("Labels are blank. Review counts, exclusions, duplicates, and guide at checkpoint A.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -86,6 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fetch.add_argument("--output-root", default="data/tariffs/sources")
     fetch.set_defaults(func=_tariffs_fetch)
+
+    prepare = tariffs.add_parser(
+        "prepare",
+        help="export offline candidate CSVs and a draft labeling guide",
+        description=(
+            "Clean a verified local snapshot; export the earliest 300 provisional candidates, "
+            "ordered replacements, and review audits. No network, labels, or approval."
+        ),
+    )
+    prepare.add_argument("snapshot", help="directory containing archive.json and manifest.json")
+    prepare.add_argument("--output-root", default="data/tariffs/labeling")
+    prepare.set_defaults(func=_tariffs_prepare)
 
     return parser
 
