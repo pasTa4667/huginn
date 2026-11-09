@@ -126,8 +126,44 @@ text, link-only content, and account mismatches are audited rather than guessed.
 Stop at checkpoint A: review language, attribution, media/context, encoding
 repairs, lexical duplicate suggestions, and the draft guide before labeling.
 Use a UTF-8 text/CSV editor, not a spreadsheet (formula execution and ID rounding
-risks). See [the labeling workflow](docs/tariff-labeling-guide.md). Dataset freeze
-and training are not implemented yet; no model labels are supplied.
+risks). See [the labeling workflow](docs/tariff-labeling-guide.md). Preparation
+does not generate labels or approve a review.
+
+## Freezing reviewed labels
+
+```sh
+uv run kobalos tariffs freeze data/tariffs/labeling/<batch-id> --approve-review
+uv run kobalos tariffs freeze --help
+```
+
+`--approve-review` attests user approval of checkpoint A, the guide, labels,
+exclusions, and duplicate decisions; it does not claim human authorship of labels.
+Freeze works offline, verifying the preserved source, preparation checksums,
+unchanged CSV context/order, binary labels, and deterministic replacements. It
+requires exactly 300 accepted rows and a resolved review of the selected prefix.
+Original lexical duplicate suggestions cannot be deleted; confirmed duplicate
+groups (including transitive groups) retain only their earliest member. Unused
+replacement-pool reviews may remain pending. Local input files have a combined
+128 MiB limit; checksums detect corruption, not malicious rewriting of every file
+and its manifest. Keep the approved batch and source snapshot trusted and local.
+
+Each success creates a unique directory under `data/tariffs/datasets/`:
+
+- `posts.json`: 300 cleaned examples with integer labels; non-tariff impact is
+  JSON `null`, **not** bearish/zero.
+- `splits.json`: earliest 200 `train`, next 50 `validation`, latest 50 `test` IDs,
+  ordered by UTC timestamp then numeric ID, without shuffling across boundaries.
+- Reviewed labeling/replacement/duplicate/exclusion CSVs, unchanged `guide.md`,
+  and `preparation_manifest.json` preserve the review context.
+- `manifest.json`: source/labeling references and hashes, output checksums,
+  approval attestation, split/class counts, date boundaries, and missing-class warnings.
+
+Prior datasets and labeling inputs are never overwritten. Failed validation or
+writes do not publish a dataset. `--output-root` changes the destination.
+**Stop at checkpoint B** to approve the persisted assignments, counts, and
+limitations before training. Missing classes are reported, never rebalanced;
+this experiment's current test set has no tariff posts, so tariff-positive recall
+and impact test metrics will be unsupported. Training is not implemented yet.
 
 ## Using the Rust core from Python
 

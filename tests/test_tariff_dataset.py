@@ -8,7 +8,8 @@ import pytest
 
 from kobalos.cli import main
 from kobalos.data import truth_social
-from kobalos.tariffs.dataset import clean_text, prepare_candidates
+from kobalos.tariffs import dataset
+from kobalos.tariffs.dataset import CSV_FIELDS, PAIR_FIELDS, clean_text, prepare_candidates
 
 
 def post(post_id, content, **changes):
@@ -213,3 +214,369 @@ def test_write_failure_does_not_publish_batch(tmp_path, snapshot, monkeypatch):
     with pytest.raises(OSError, match="disk full"):
         prepare_candidates(source, output_root=tmp_path / "labeling")
     assert not list((tmp_path / "labeling").iterdir())
+
+
+def save_csv(path, fields, rows):
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+@pytest.fixture
+def reviewed_batch(tmp_path, snapshot):
+    # Reverse archive order, equivalent UTC offsets, and tied times exercise numeric ordering.
+    source = snapshot(
+        [
+            post(
+                i,
+                f"Example {i}",
+                created_at="2025-03-19T21:00:00-04:00" if i % 2 else "2025-03-20T01:00:00Z",
+            )
+            for i in range(305, 0, -1)
+        ]
+    )
+    batch = prepare_candidates(source, output_root=tmp_path / "labeling")
+    rows = read_csv(batch / "labels.csv")
+    for i, row in enumerate(rows):
+        row.update(
+            tariff_related=str(i % 2),
+            impact_bullish=str((i // 2) % 2) if i % 2 else "",
+            review_status="accepted",
+            review_notes="Reviewed synthetic example",
+        )
+    save_csv(batch / "labels.csv", CSV_FIELDS, rows)
+    return batch
+
+
+def freeze(batch, root):
+    return dataset.freeze_dataset(batch, output_root=root, review_approved=True)
+
+
+def test_freeze_chronology_masking_provenance_and_nonoverwrite(tmp_path, reviewed_batch):
+    before = {p.name: p.read_bytes() for p in reviewed_batch.iterdir()}
+    root = tmp_path / "datasets"
+    first = freeze(reviewed_batch, root)
+    frozen = {p.name: p.read_bytes() for p in first.iterdir()}
+    second = freeze(reviewed_batch, root)
+    assert first != second
+    assert frozen == {p.name: p.read_bytes() for p in first.iterdir()}
+    assert before == {p.name: p.read_bytes() for p in reviewed_batch.iterdir()}
+    splits = json.loads((first / "splits.json").read_text())
+    assert splits == {
+        "train": [str(i) for i in range(1, 201)],
+        "validation": [str(i) for i in range(201, 251)],
+        "test": [str(i) for i in range(251, 301)],
+    }
+    assert len(set().union(*(set(ids) for ids in splits.values()))) == 300
+    posts = json.loads((first / "posts.json").read_text())
+    assert [r["post_id"] for r in posts] == [str(i) for i in range(1, 301)]
+    assert posts[0]["tariff_related"] == 0 and posts[0]["impact_bullish"] is None
+    assert posts[1]["tariff_related"] == 1 and posts[1]["impact_bullish"] == 0
+    manifest = json.loads((first / "manifest.json").read_text())
+    assert manifest["review"]["checkpoint_a_and_labels_approved"] is True
+    assert manifest["review"]["checkpoint_b_approved"] is False
+    assert manifest["class_warnings"] == []
+    assert manifest["counts"]["train"]["tariff_related"] == {"0": 100, "1": 100}
+    assert manifest["counts"]["validation"]["impact_bullish"] == {"0": 13, "1": 12}
+    for name, digest in manifest["file_sha256"].items():
+        assert hashlib.sha256((first / name).read_bytes()).hexdigest() == digest
+    for name, digest in manifest["labeling"]["file_sha256"].items():
+        assert hashlib.sha256(before[name]).hexdigest() == digest
+    assert (
+        manifest["labeling"]["manifest_sha256"]
+        == hashlib.sha256(before["manifest.json"]).hexdigest()
+    )
+    assert manifest["source"] == json.loads(before["manifest.json"])["source"]
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda rows: rows.pop(), "IDs/count/order"),
+        (lambda rows: rows.append(rows[0].copy()), "IDs/count/order"),
+        (lambda rows: rows[0].update(post_id="999999"), "context"),
+        (lambda rows: rows[0].update(text="Changed text"), "context"),
+        (lambda rows: rows[0].update(created_at="2025-03-20T01:00:00"), "context"),
+        (lambda rows: rows[0].update(source_url="https://example.org"), "context"),
+        (lambda rows: rows[0].update(raw_record_index="2"), "context"),
+        (lambda rows: rows[0].update(selection_rank="301"), "context"),
+        (lambda rows: rows.reverse(), "context"),
+        (lambda rows: rows[0].update(tariff_related=""), "binary tariff"),
+        (lambda rows: rows[0].update(tariff_related="true"), "binary tariff"),
+        (lambda rows: rows[1].update(impact_bullish=""), "binary impact"),
+        (lambda rows: rows[1].update(impact_bullish="2"), "binary impact"),
+        (lambda rows: rows[0].update(impact_bullish="0"), "non-tariff impact"),
+        (lambda rows: rows[0].update(review_status="unknown"), "300 accepted"),
+        (lambda rows: rows[0].update(review_status="pending"), "300 accepted"),
+        (lambda rows: rows[0].update(review_status="excluded"), "300 accepted"),
+    ],
+)
+def test_freeze_rejects_invalid_labels_and_context(tmp_path, reviewed_batch, change, message):
+    rows = read_csv(reviewed_batch / "labels.csv")
+    change(rows)
+    save_csv(reviewed_batch / "labels.csv", CSV_FIELDS, rows)
+    root = tmp_path / "datasets"
+    with pytest.raises(ValueError, match=message):
+        freeze(reviewed_batch, root)
+    assert not root.exists()
+
+
+def test_freeze_replacements_require_a_fully_reviewed_prefix(tmp_path, reviewed_batch):
+    labels = read_csv(reviewed_batch / "labels.csv")
+    pool = read_csv(reviewed_batch / "replacements.csv")
+    labels[0].update(
+        review_status="excluded",
+        tariff_related="",
+        impact_bullish="",
+        review_notes="Missing context",
+    )
+    pool[1].update(review_status="accepted", tariff_related="0", review_notes="Reviewed")
+    save_csv(reviewed_batch / "labels.csv", CSV_FIELDS, labels)
+    save_csv(reviewed_batch / "replacements.csv", CSV_FIELDS, pool)
+    with pytest.raises(ValueError, match="unresolved"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    pool[0].update(review_status="excluded", review_notes="Missing context")
+    save_csv(reviewed_batch / "replacements.csv", CSV_FIELDS, pool)
+    result = freeze(reviewed_batch, tmp_path / "datasets")
+    splits = json.loads((result / "splits.json").read_text())
+    assert splits["train"] == [str(i) for i in range(2, 202)]
+    assert splits["test"][-1] == "302"
+    pool[0]["review_notes"] = " "
+    save_csv(reviewed_batch / "replacements.csv", CSV_FIELDS, pool)
+    with pytest.raises(ValueError, match="exclusion notes"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+
+
+@pytest.mark.parametrize("name", ["posts.json", "guide.md", "exclusions.csv"])
+def test_freeze_rejects_immutable_preparation_tampering(tmp_path, reviewed_batch, name):
+    with (reviewed_batch / name).open("ab") as file:
+        file.write(b" ")
+    with pytest.raises(ValueError, match="checksum"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+
+
+def test_freeze_rejects_source_tampering(tmp_path, reviewed_batch):
+    manifest = json.loads((reviewed_batch / "manifest.json").read_text())
+    source = Path(manifest["source"]["snapshot_path"])
+    (source / "archive.json").write_bytes(b"[]")
+    with pytest.raises(ValueError, match="archive"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+
+
+def test_freeze_duplicate_review_and_transitive_leakage(tmp_path, reviewed_batch):
+    pairs = [
+        dict(earlier_post_id="1", later_post_id="201", similarity="", decision="", review_notes=""),
+    ]
+    save_csv(reviewed_batch / "duplicate_review.csv", PAIR_FIELDS, pairs)
+    with pytest.raises(ValueError, match="unresolved duplicate"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    pairs[0].update(decision="duplicate", review_notes="Same announcement")
+    save_csv(reviewed_batch / "duplicate_review.csv", PAIR_FIELDS, pairs)
+    with pytest.raises(ValueError, match="duplicate group"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    pairs[0]["decision"] = "distinct"
+    save_csv(reviewed_batch / "duplicate_review.csv", PAIR_FIELDS, pairs)
+    freeze(reviewed_batch, tmp_path / "datasets")
+    # Even a confirmed transitive connection through the unused tail cannot leak.
+    pairs = [
+        dict(
+            earlier_post_id=i,
+            later_post_id="305",
+            similarity="",
+            decision="duplicate",
+            review_notes="Same",
+        )
+        for i in ("1", "201")
+    ]
+    save_csv(reviewed_batch / "duplicate_review.csv", PAIR_FIELDS, pairs)
+    with pytest.raises(ValueError, match="duplicate group"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [
+        ("999", "201", "distinct", "Reviewed"),
+        ("201", "1", "distinct", "Reviewed"),
+        ("1", "201", "keep", "Reviewed"),
+        ("1", "201", "distinct", ""),
+    ],
+)
+def test_freeze_rejects_invalid_duplicate_decisions(tmp_path, reviewed_batch, pair):
+    left, right, decision, notes = pair
+    rows = [dict(zip(PAIR_FIELDS, (left, right, "", decision, notes), strict=True))]
+    save_csv(reviewed_batch / "duplicate_review.csv", PAIR_FIELDS, rows)
+    with pytest.raises(ValueError, match="duplicate review"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+
+
+def test_freeze_reports_absent_classes_without_rebalancing(tmp_path, reviewed_batch, capsys):
+    rows = read_csv(reviewed_batch / "labels.csv")
+    for row in rows[250:]:
+        row.update(tariff_related="0", impact_bullish="")
+    save_csv(reviewed_batch / "labels.csv", CSV_FIELDS, rows)
+    assert (
+        main(
+            [
+                "tariffs",
+                "freeze",
+                str(reviewed_batch),
+                "--approve-review",
+                "--output-root",
+                str(tmp_path / "datasets"),
+            ]
+        )
+        == 0
+    )
+    assert "checkpoint B" in capsys.readouterr().out
+    result = next((tmp_path / "datasets").iterdir())
+    manifest = json.loads((result / "manifest.json").read_text())
+    assert manifest["counts"]["test"]["tariff_related"] == {"0": 50, "1": 0}
+    assert manifest["counts"]["test"]["impact_bullish"] == {"0": 0, "1": 0}
+    assert any("test" in warning for warning in manifest["class_warnings"])
+    assert json.loads((result / "splits.json").read_text())["test"] == [
+        str(i) for i in range(251, 301)
+    ]
+
+
+def test_freeze_requires_approval_and_handles_cli_failure(tmp_path, reviewed_batch, capsys):
+    root = tmp_path / "datasets"
+    args = ["tariffs", "freeze", str(reviewed_batch), "--output-root", str(root)]
+    assert main(args) == 1
+    assert "approve-review" in capsys.readouterr().err
+    assert not root.exists()
+    (reviewed_batch / "labels.csv").write_text("bad,header\n")
+    assert main([*args, "--approve-review"]) == 1
+    assert "CSV" in capsys.readouterr().err
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("tampering", ["delete", "similarity", "duplicate"])
+def test_freeze_binds_original_lexical_pairs(tmp_path, snapshot, tampering):
+    source = snapshot(
+        [
+            post(i, f"Example {i}")
+            if i > 2
+            else post(
+                i,
+                "alpha beta gamma delta epsilon zeta eta theta iota "
+                + ("one" if i == 1 else "two one"),
+            )
+            for i in range(1, 303)
+        ]
+    )
+    batch = prepare_candidates(source, output_root=tmp_path / "labeling")
+    labels = read_csv(batch / "labels.csv")
+    for row in labels:
+        row.update(tariff_related="0", impact_bullish="", review_status="accepted")
+    save_csv(batch / "labels.csv", CSV_FIELDS, labels)
+    pairs = read_csv(batch / "duplicate_review.csv")
+    assert len(pairs) == 1
+    pairs[0].update(decision="distinct", review_notes="Different meaning")
+    save_csv(batch / "duplicate_review.csv", PAIR_FIELDS, pairs)
+    freeze(batch, tmp_path / "datasets")
+    if tampering == "delete":
+        pairs.clear()
+    elif tampering == "similarity":
+        pairs[0]["similarity"] = "0.5"
+    else:
+        pairs.append(pairs[0].copy())
+    save_csv(batch / "duplicate_review.csv", PAIR_FIELDS, pairs)
+    with pytest.raises(ValueError, match="duplicate review"):
+        freeze(batch, tmp_path / "invalid")
+    assert not (tmp_path / "invalid").exists()
+
+
+@pytest.mark.parametrize("tampering", ["manifest", "csv_width", "csv_quote", "extra_accepted"])
+def test_freeze_rejects_malformed_files_and_excess_acceptance(tmp_path, reviewed_batch, tampering):
+    if tampering == "manifest":
+        (reviewed_batch / "manifest.json").write_text("[]")
+    elif tampering == "extra_accepted":
+        pool = read_csv(reviewed_batch / "replacements.csv")
+        pool[0].update(review_status="accepted", tariff_related="0")
+        save_csv(reviewed_batch / "replacements.csv", CSV_FIELDS, pool)
+    else:
+        with (reviewed_batch / "labels.csv").open("a") as file:
+            file.write('"unclosed' if tampering == "csv_quote" else "bad,row\n")
+    with pytest.raises(ValueError, match="invalid labeling batch"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    assert not (tmp_path / "datasets").exists()
+
+
+def test_freeze_bounds_local_input_size(tmp_path, reviewed_batch, monkeypatch):
+    monkeypatch.setattr(dataset, "MAX_LABELING_BYTES", 1)
+    with pytest.raises(ValueError, match="size limit"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    assert not (tmp_path / "datasets").exists()
+
+
+@pytest.mark.parametrize("change", ["source_extra", "settings"])
+def test_freeze_rejects_unsupported_provenance_or_settings(tmp_path, reviewed_batch, change):
+    path = reviewed_batch / "manifest.json"
+    manifest = json.loads(path.read_text())
+    if change == "source_extra":
+        manifest["source"]["unexpected_field"] = "Do not propagate arbitrary metadata"
+    else:
+        manifest["settings"]["near_duplicate_threshold"] = 0.99
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="unsupported|provenance"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    assert not (tmp_path / "datasets").exists()
+
+
+def test_freeze_timestamps_take_precedence_over_ids(tmp_path, snapshot):
+    from datetime import UTC, datetime, timedelta
+
+    start = datetime(2025, 3, 20, tzinfo=UTC)
+    source = snapshot(
+        [
+            post(i, f"Example {i}", created_at=(start + timedelta(minutes=300 - i)).isoformat())
+            for i in range(1, 301)
+        ]
+    )
+    batch = prepare_candidates(source, output_root=tmp_path / "labeling")
+    rows = read_csv(batch / "labels.csv")
+    for row in rows:
+        row.update(review_status="accepted", tariff_related="0")
+    save_csv(batch / "labels.csv", CSV_FIELDS, rows)
+    result = freeze(batch, tmp_path / "datasets")
+    splits = json.loads((result / "splits.json").read_text())
+    assert splits["train"] == [str(i) for i in range(300, 100, -1)]
+    assert splits["validation"] == [str(i) for i in range(100, 50, -1)]
+    assert splits["test"] == [str(i) for i in range(50, 0, -1)]
+
+
+def test_freeze_id_collision_does_not_overwrite(tmp_path, reviewed_batch, monkeypatch):
+    # Freeze time and UUID to force the otherwise improbable output-name collision.
+    from datetime import datetime
+    from uuid import UUID
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 5, 1, tzinfo=tz)
+
+    monkeypatch.setattr(dataset, "datetime", FixedTime)
+    monkeypatch.setattr(dataset, "uuid4", lambda: UUID(int=0))
+    root = tmp_path / "datasets"
+    first = freeze(reviewed_batch, root)
+    before = {path.name: path.read_bytes() for path in first.iterdir()}
+    with pytest.raises(FileExistsError, match="dataset already exists"):
+        freeze(reviewed_batch, root)
+    assert list(root.iterdir()) == [first]
+    assert before == {path.name: path.read_bytes() for path in first.iterdir()}
+
+
+def test_freeze_write_failure_never_publishes(tmp_path, reviewed_batch, monkeypatch):
+    original = Path.write_text
+
+    def fail_manifest(self, *args, **kwargs):
+        if self.name == "manifest.json":
+            raise OSError("disk full")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_manifest)
+    with pytest.raises(OSError, match="disk full"):
+        freeze(reviewed_batch, tmp_path / "datasets")
+    assert not list((tmp_path / "datasets").iterdir())

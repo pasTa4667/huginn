@@ -64,6 +64,32 @@ def _tariffs_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_freeze(args: argparse.Namespace) -> int:
+    import json
+
+    from kobalos.tariffs.dataset import freeze_dataset
+
+    try:
+        dataset = freeze_dataset(
+            args.labeling_directory,
+            output_root=args.output_root,
+            review_approved=args.approve_review,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"tariffs freeze: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+    print(f"frozen chronological dataset: {dataset}")
+    for split, counts in manifest["counts"].items():
+        print(f"{split}: {json.dumps(counts, sort_keys=True)}")
+    for warning in manifest["class_warnings"]:
+        print(f"WARNING: {warning}")
+    print(
+        "Stop at checkpoint B: approve split assignments, counts, and limitations before training."
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -111,6 +137,23 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("snapshot", help="directory containing archive.json and manifest.json")
     prepare.add_argument("--output-root", default="data/tariffs/labeling")
     prepare.set_defaults(func=_tariffs_prepare)
+
+    freeze = tariffs.add_parser(
+        "freeze",
+        help="validate approved labels and preserve chronological 200/50/50 splits",
+        description=(
+            "Offline strict validation of unchanged context, labels, replacements, and duplicates. "
+            "Publishes a unique local dataset; missing classes require checkpoint B review."
+        ),
+    )
+    freeze.add_argument("labeling_directory", help="prepared batch with reviewed labeling CSVs")
+    freeze.add_argument("--output-root", default="data/tariffs/datasets")
+    freeze.add_argument(
+        "--approve-review",
+        action="store_true",
+        help="attest checkpoint A and approval of labels, exclusions, and duplicate decisions",
+    )
+    freeze.set_defaults(func=_tariffs_freeze)
 
     return parser
 
