@@ -231,10 +231,39 @@ no pretrained download is needed. Keep artifacts local and trusted: checksums
 identify corruption, not an attacker rewriting both a file and its manifest.
 Failures do not publish complete runs; earlier runs are never overwritten.
 
-`training.load_run()` supports the offline model/tokenizer round-trip. The public
-prediction command, classification metrics/baselines, checkpoint C review, and
-explicitly approved final test evaluation remain Tasks 7–9. A smoke artifact must
-not substitute for the validation-selected experiment.
+`training.load_run()` supports the offline model/tokenizer round-trip. Use the
+prediction command below for new text. Classification metrics/baselines,
+checkpoint C approval, and explicitly approved final test evaluation remain
+pending; a smoke artifact must not substitute for the validation-selected experiment.
+
+## Predict from a saved tariff run
+
+```sh
+HF_HUB_OFFLINE=1 UV_OFFLINE=1 uv run kobalos tariffs predict <run-directory> \
+  --text "This synthetic example proposes an import tariff on copper widgets."
+uv run kobalos tariffs predict --help
+```
+
+Prediction loads only local saved weights, BERT config, WordPiece vocabulary,
+tokenizer settings, and manifest. It needs no network, credentials, database,
+original dataset, or pretrained cache, and writes nothing. Use a completed,
+validation-selected fine-tune run, not a training-only smoke artifact.
+
+JSON output includes `tariff_probability` and `tariff_related`. Only when the
+tariff gate is positive does it include `impact_bullish_probability` and
+`impact_direction` (`bullish`/`bearish`). Saved thresholds apply independently
+(default 0.5; equality counts as positive). The impact score is conditional on
+tariff-related text, not the joint probability of both classifications. Neither
+score is calibrated market odds or a forecast of actual S&P 500 returns; the
+model learns the annotator's interpretation. Output includes this warning.
+
+Text must be nonblank and at most 65,536 characters. The saved normalization,
+padding, and truncation apply (this run: 256 tokens including special tokens);
+longer text loses its tail. Incomplete, incompatible, or checksum-damaged
+artifacts fail with status 1. CPU inference disables dropout and gradients;
+repeat/reload checks use absolute tolerance `1e-6`, relative tolerance zero.
+Keep artifacts trusted and local; checksums are not authenticity guarantees.
+Do not use held-out test posts as development examples.
 
 ## Using the Rust core from Python
 

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import pickle
 import random
 import subprocess
 import sys
@@ -394,7 +395,7 @@ def train_dataset(
 
 
 def load_run(run):
-    """Local artifact round-trip primitive; no Hub calls or prediction API."""
+    """Verify and reload local artifacts without Hub calls or dataset access."""
     directory = Path(run).resolve()
     try:
         manifest = _read_json(directory / "manifest.json")
@@ -403,7 +404,10 @@ def load_run(run):
         _verify_files(directory, manifest["file_sha256"], RUN_FILES, required=RUN_FILES)
         if _read_json(directory / "tokenizer_settings.json") != TOKENIZER_SETTINGS:
             raise ValueError("incompatible tokenizer settings")
-        config = BertConfig.from_json_file(directory / "config.json")
+        config_data = _read_json(directory / "config.json")
+        if not isinstance(config_data, dict) or config_data.get("model_type") != "bert":
+            raise ValueError("incompatible model config: expected BERT")
+        config = BertConfig.from_dict(config_data)
         model = TariffModel(BertModel(config)).cpu()
         model.load_state_dict(
             torch.load(directory / "model.pt", map_location="cpu", weights_only=True)
@@ -412,5 +416,13 @@ def load_run(run):
         if len(tokenizer) != config.vocab_size:
             raise ValueError("model/tokenizer vocabulary mismatch")
         return model.eval(), tokenizer, manifest
-    except (KeyError, TypeError, IndexError, UnicodeError, RuntimeError) as exc:
+    except (
+        KeyError,
+        TypeError,
+        IndexError,
+        UnicodeError,
+        RuntimeError,
+        EOFError,
+        pickle.UnpicklingError,
+    ) as exc:
         raise ValueError(f"invalid local run: {exc}") from exc

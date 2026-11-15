@@ -128,6 +128,20 @@ def _tariffs_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_predict(args: argparse.Namespace) -> int:
+    import json
+
+    from kobalos.tariffs.inference import predict
+
+    try:
+        result = predict(args.run, text=args.text)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"tariffs predict: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -228,6 +242,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="report train/validation truncated IDs/lengths; no updates or run",
     )
     tariff_train.set_defaults(func=_tariffs_train)
+
+    predict = tariffs.add_parser(
+        "predict",
+        help="predict text with a selected local run (offline, CPU)",
+        description=(
+            "Load only saved model/tokenizer/settings; no network, database, or dataset access. "
+            "Impact is shown only for predicted tariff posts. "
+            "Scores are not calibrated market odds."
+        ),
+    )
+    predict.add_argument("run", help="complete validation-selected fine-tune run directory")
+    predict.add_argument(
+        "--text",
+        required=True,
+        help="nonempty text, at most 65,536 characters; saved truncation applies",
+    )
+    predict.set_defaults(func=_tariffs_predict)
 
     return parser
 
