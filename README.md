@@ -163,7 +163,7 @@ writes do not publish a dataset. `--output-root` changes the destination.
 **Stop at checkpoint B** to approve the persisted assignments, counts, and
 limitations before training. Missing classes are reported, never rebalanced;
 this experiment's current test set has no tariff posts, so tariff-positive recall
-and impact test metrics will be unsupported. Training is not implemented yet.
+and impact test metrics will be unsupported. Training requires explicit checkpoint B attestation.
 
 ## Offline two-head BERT smoke check
 
@@ -178,7 +178,7 @@ pass. It reads no posts or splits, downloads no weights/tokenizer, and saves no
 artifacts. It prints tariff/impact/combined losses and verifies finite, nonzero
 gradient paths through the shared encoder and both one-logit heads. A failed
 check returns status 1. The random model is not useful for prediction; pretrained
-fine-tuning remains Task 6, not part of this smoke command.
+fine-tuning is a separate command below.
 
 Each head returns a raw logit (not a probability). `BCEWithLogitsLoss` already
 includes sigmoid: tariff BCE averages every row, while impact BCE averages only
@@ -186,6 +186,55 @@ true tariff rows with available binary impact targets. At the tensor boundary,
 missing impact is NaN, not bearish/zero; non-tariff placeholders are ignored.
 An empty impact subset contributes differentiable zero. The two task means are
 added with equal weights, even when their sample counts differ.
+
+## Fine-tune the tariff model
+
+After checkpoint B approval, use the frozen dataset directory (not a labeling batch):
+
+```sh
+uv run kobalos tariffs train <dataset-directory> --approve-checkpoint-b --inspect-truncation
+uv run kobalos tariffs train <dataset-directory> --approve-checkpoint-b --smoke-steps 2
+uv run kobalos tariffs train <dataset-directory> --approve-checkpoint-b
+uv run kobalos tariffs train --help
+```
+
+Inspect the reported truncated training/validation IDs against the local posts
+before the full run. Inspection performs no optimizer updates and saves no run.
+The short smoke uses training rows only, saves a clearly marked smoke artifact,
+and performs **no validation selection**. Each invocation starts from the original
+pretrained encoder and fresh heads, never a previous experiment's weights.
+
+The first invocation downloads public `google-bert/bert-base-uncased` config,
+Safetensors weights (about 440 MB), and WordPiece vocabulary at the shared model/
+tokenizer commit `86b5e0934494bd15c9632b12f734a8a67f723594`. No token or paid
+service is needed. Once cached, set `HF_HUB_OFFLINE=1 UV_OFFLINE=1` to run offline.
+The tokenizer is constructed from that pinned vocabulary, not arbitrary tokenizer
+JSON; local reload also uses the saved vocabulary and fixed BERT normalization.
+Only text becomes model input. Test rows are checked for dataset integrity but
+are never tokenized, trained on, or evaluated by this command.
+
+Full training uses CPU, seed 42, length 256 including special tokens, fixed-length
+padding, batch size 8, and 3 epochs: 75 AdamW steps, 8 warmup steps, then linear
+decay. Learning rate is `2e-5`; weight decay is `0.01` except biases/LayerNorm.
+Epoch selection minimizes **mean tariff validation BCE + mean impact validation
+BCE on true tariff rows**, using separate full-set denominators and the earliest
+epoch on ties. An empty validation impact subset requires a new human decision.
+Training prints epoch progress; loss is not an accuracy or return forecast.
+
+Every completed invocation creates a unique ignored `data/tariffs/runs/<run-id>/`
+(or `--output-root`) containing `model.pt`, `config.json`, `vocab.txt`,
+`tokenizer_settings.json`, epoch `history.json`, `truncation.json`, and a final
+`manifest.json`. The manifest records settings, actual steps, selected epoch,
+model/code revisions, dirty state, runtime versions/thread counts, dataset/guide/
+split hashes, and artifact checksums. Weights reload with `weights_only=True`;
+no pretrained download is needed. Keep artifacts local and trusted: checksums
+identify corruption, not an attacker rewriting both a file and its manifest.
+Failures do not publish complete runs; earlier runs are never overwritten.
+
+`training.load_run()` supports the offline model/tokenizer round-trip. The public
+prediction command, classification metrics/baselines, checkpoint C review, and
+explicitly approved final test evaluation remain Tasks 7–9. A smoke artifact must
+not substitute for the validation-selected experiment.
 
 ## Using the Rust core from Python
 

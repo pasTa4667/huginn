@@ -105,6 +105,29 @@ def _tariffs_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_train(args: argparse.Namespace) -> int:
+    import json
+
+    from kobalos.tariffs.training import train_dataset
+
+    try:
+        result = train_dataset(
+            args.dataset,
+            output_root=args.output_root,
+            checkpoint_b_approved=args.approve_checkpoint_b,
+            smoke_steps=args.smoke_steps,
+            inspect_truncation=args.inspect_truncation,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"tariffs train: {exc}", file=sys.stderr)
+        return 1
+    if args.inspect_truncation:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"saved local training run: {result}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -179,6 +202,32 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     smoke.set_defaults(func=_tariffs_smoke)
+
+    tariff_train = tariffs.add_parser(
+        "train",
+        help="fine-tune pinned BERT on approved frozen data (CPU)",
+        description=(
+            "Download pinned public BERT weights/vocabulary if not cached; train on 200 posts, "
+            "select on 50 validation posts only. Never evaluates the test split. "
+            "Inspect truncation before a full run; checkpoint B approval is required."
+        ),
+    )
+    tariff_train.add_argument("dataset", help="verified frozen 300-post dataset directory")
+    tariff_train.add_argument("--output-root", default="data/tariffs/runs")
+    tariff_train.add_argument(
+        "--approve-checkpoint-b",
+        action="store_true",
+        help="attest split/label/class-limitations/model-default approval",
+    )
+    tariff_train.add_argument(
+        "--smoke-steps", type=int, help="1–25 training-only updates; no validation selection"
+    )
+    tariff_train.add_argument(
+        "--inspect-truncation",
+        action="store_true",
+        help="report train/validation truncated IDs/lengths; no updates or run",
+    )
+    tariff_train.set_defaults(func=_tariffs_train)
 
     return parser
 
