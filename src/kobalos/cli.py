@@ -90,6 +90,21 @@ def _tariffs_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_smoke(args: argparse.Namespace) -> int:
+    from kobalos.tariffs.model import run_smoke
+
+    try:
+        losses = run_smoke()
+    except (ValueError, RuntimeError) as exc:
+        print(f"tariffs smoke: {exc}", file=sys.stderr)
+        return 1
+    print("Tiny randomly initialized BERT, synthetic IDs, CPU; not a useful trained model.")
+    print(" ".join(f"{name}={value:.6f}" for name, value in losses.items()))
+    for name in ("encoder", "tariff_head", "impact_head"):
+        print(f"{name}: finite nonzero gradients")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -154,6 +169,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="attest checkpoint A and approval of labels, exclusions, and duplicate decisions",
     )
     freeze.set_defaults(func=_tariffs_freeze)
+
+    smoke = tariffs.add_parser(
+        "smoke",
+        help="check two-head losses and gradients on a tiny random BERT (offline, CPU)",
+        description=(
+            "One backward pass with synthetic token IDs; no downloads, real posts, "
+            "tokenizer, training run, or saved artifacts. This model is not useful for prediction."
+        ),
+    )
+    smoke.set_defaults(func=_tariffs_smoke)
 
     return parser
 

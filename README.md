@@ -165,6 +165,28 @@ limitations before training. Missing classes are reported, never rebalanced;
 this experiment's current test set has no tariff posts, so tariff-positive recall
 and impact test metrics will be unsupported. Training is not implemented yet.
 
+## Offline two-head BERT smoke check
+
+```sh
+HF_HUB_OFFLINE=1 UV_OFFLINE=1 uv run kobalos tariffs smoke
+uv run kobalos tariffs smoke --help
+```
+
+After `uv sync` installs the locked dependencies, this runs offline on CPU with
+seed 42, a tiny **randomly initialized** BERT, synthetic token IDs, and one backward
+pass. It reads no posts or splits, downloads no weights/tokenizer, and saves no
+artifacts. It prints tariff/impact/combined losses and verifies finite, nonzero
+gradient paths through the shared encoder and both one-logit heads. A failed
+check returns status 1. The random model is not useful for prediction; pretrained
+fine-tuning remains Task 6, not part of this smoke command.
+
+Each head returns a raw logit (not a probability). `BCEWithLogitsLoss` already
+includes sigmoid: tariff BCE averages every row, while impact BCE averages only
+true tariff rows with available binary impact targets. At the tensor boundary,
+missing impact is NaN, not bearish/zero; non-tariff placeholders are ignored.
+An empty impact subset contributes differentiable zero. The two task means are
+added with equal weights, even when their sample counts differ.
+
 ## Using the Rust core from Python
 
 ```python
