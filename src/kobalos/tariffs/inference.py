@@ -5,15 +5,8 @@ import torch
 from kobalos.tariffs.training import load_run
 
 
-def predict(run, *, text: str) -> dict:
-    """Return gated scores, not market odds; never read the dataset or write files.
-
-    Saved thresholds use inclusive >= comparisons. Deterministic CPU round trips
-    are checked at absolute tolerance 1e-6 (relative tolerance zero).
-    """
-    if not isinstance(text, str) or not text.strip() or len(text) > 65536:
-        raise ValueError("text must be nonempty and at most 65,536 characters")
-    model, tokenizer, manifest = load_run(run)
+def prediction_settings(model, manifest):
+    """Validate the selected run's shared prediction/evaluation contract."""
     try:
         if (
             manifest["mode"] != "fine_tune"
@@ -41,11 +34,25 @@ def predict(run, *, text: str) -> dict:
     except (KeyError, TypeError) as exc:
         raise ValueError("missing or invalid prediction settings") from exc
 
+    return settings
+
+
+def predict(run, *, text: str) -> dict:
+    """Return gated scores, not market odds; never read the dataset or write files.
+
+    Saved thresholds use inclusive >= comparisons. Deterministic CPU round trips
+    are checked at absolute tolerance 1e-6 (relative tolerance zero).
+    """
+    if not isinstance(text, str) or not text.strip() or len(text) > 65536:
+        raise ValueError("text must be nonempty and at most 65,536 characters")
+    model, tokenizer, manifest = load_run(run)
+    settings = prediction_settings(model, manifest)
+    thresholds = settings["thresholds"]
     inputs = tokenizer(
         [text],
         padding=settings["padding"],
         truncation=settings["truncation"],
-        max_length=max_length,
+        max_length=settings["max_length"],
         return_tensors="pt",
     )
     model.eval()

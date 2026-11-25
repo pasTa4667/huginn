@@ -142,6 +142,25 @@ def _tariffs_predict(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tariffs_evaluate(args: argparse.Namespace) -> int:
+    from kobalos.tariffs.evaluation import evaluate_run
+
+    try:
+        result = evaluate_run(
+            args.run,
+            dataset=args.dataset,
+            split=args.split,
+            output_root=args.output_root,
+            checkpoint_c_approved=args.approve_checkpoint_c,
+            final_test_approved=args.approve_final_test,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"tariffs evaluate: {exc}", file=sys.stderr)
+        return 1
+    print(f"saved local evaluation report: {result}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -259,6 +278,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="nonempty text, at most 65,536 characters; saved truncation applies",
     )
     predict.set_defaults(func=_tariffs_predict)
+
+    evaluate = tariffs.add_parser(
+        "evaluate",
+        help="report local model/baseline classification metrics and PNGs (offline, CPU)",
+        description=(
+            "Evaluate a selected local run on matching frozen data using saved thresholds. "
+            "Defaults to validation and requires checkpoint C approval. Test requires a "
+            "separate final-test approval and is reserved once per frozen dataset, including "
+            "failed attempts. No fitting, tuning, or automatic human approval."
+        ),
+    )
+    evaluate.add_argument("run", help="complete validation-selected fine-tune run directory")
+    evaluate.add_argument("--dataset", help="matching dataset directory; defaults to saved path")
+    evaluate.add_argument("--split", choices=("validation", "test"), default="validation")
+    evaluate.add_argument("--output-root", default="data/tariffs/reports")
+    evaluate.add_argument(
+        "--approve-checkpoint-c", action="store_true", help="attest model/artifact review approval"
+    )
+    evaluate.add_argument(
+        "--approve-final-test",
+        action="store_true",
+        help="attest separate human approval of the one final held-out test action",
+    )
+    evaluate.set_defaults(func=_tariffs_evaluate)
 
     return parser
 

@@ -94,12 +94,8 @@ def _verify_files(directory, hashes, allowed, *, required):
             raise ValueError(f"checksum mismatch: {name}")
 
 
-def load_training_data(dataset):
-    """Verify frozen bytes/assignments; return only train and validation rows.
-
-    The frozen posts file contains all 300 rows. Test rows are integrity-checked,
-    never tokenized, passed to the model, or used for a training decision.
-    """
+def load_frozen_data(dataset):
+    """Verify frozen bytes, labels, and assignments without tokenizing any split."""
     directory = Path(dataset).resolve()
     try:
         manifest = _read_json(directory / "manifest.json")
@@ -138,12 +134,7 @@ def load_training_data(dataset):
                 or not row["text"].strip()
             ):
                 raise ValueError("invalid frozen text or labels")
-        groups = {"train": rows[:200], "validation": rows[200:250]}
-        for label in ("tariff_related", "impact_bullish"):
-            if {r[label] for r in groups["train"] if r[label] is not None} != {0, 1}:
-                raise ValueError(f"training lacks required {label} classes")
-        if not any(r["tariff_related"] for r in groups["validation"]):
-            raise ValueError("validation has no impact subset; criterion decision required")
+        groups = {"train": rows[:200], "validation": rows[200:250], "test": rows[250:]}
         return groups, {
             "path": str(directory),
             "dataset_id": manifest["dataset_id"],
@@ -152,6 +143,21 @@ def load_training_data(dataset):
         }
     except (KeyError, TypeError, IndexError, UnicodeError) as exc:
         raise ValueError(f"invalid frozen dataset: {exc}") from exc
+
+
+def load_training_data(dataset):
+    """Return train/validation only, enforcing the training selection prerequisites.
+
+    Test rows are integrity-checked, never tokenized or used for training decisions.
+    Evaluation uses load_frozen_data so absent classes remain reportable.
+    """
+    groups, provenance = load_frozen_data(dataset)
+    for label in ("tariff_related", "impact_bullish"):
+        if {r[label] for r in groups["train"] if r[label] is not None} != {0, 1}:
+            raise ValueError(f"training lacks required {label} classes")
+    if not any(r["tariff_related"] for r in groups["validation"]):
+        raise ValueError("validation has no impact subset; criterion decision required")
+    return {key: groups[key] for key in ("train", "validation")}, provenance
 
 
 def _tokenizer(vocab_file):

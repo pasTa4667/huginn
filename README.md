@@ -265,6 +265,58 @@ repeat/reload checks use absolute tolerance `1e-6`, relative tolerance zero.
 Keep artifacts trusted and local; checksums are not authenticity guarantees.
 Do not use held-out test posts as development examples.
 
+## Generic classification reports
+
+`build_classification_report()` works with ordinary integer or string labels,
+independently of the tariff experiment, models, or datasets:
+
+```python
+import json
+from kobalos.visualization.classification import build_classification_report
+
+report = build_classification_report(
+    ["cat", "dog", "bird"],
+    ["cat", "cat", "bird"],
+    labels=["bird", "cat", "dog"],
+    display_labels=["Bird", "Cat", "Dog"],
+)
+print(json.dumps(report, allow_nan=False, indent=2))
+```
+
+The typed dictionary includes sample count, accuracy, ordered `per_class`
+precision/recall/F1/support, raw `confusion_matrix`, and warnings. Matrix rows
+are true labels and columns are predictions, both in explicit `labels` order.
+Absent classes remain present; undefined scores are `None` (JSON `null`),
+not zero. Empty input retains a zero matrix/support and undefined accuracy/scores.
+Invalid shapes, mixed/unknown labels, and duplicate classes/display names raise
+`ValueError`. No files are written. Tariff evaluation remains a separate,
+not yet implemented slice.
+
+### Plot a confusion matrix
+
+```python
+from matplotlib import pyplot as plt
+from kobalos.visualization.plotting import plot_confusion_matrix
+
+figure = plot_confusion_matrix(report, title="Animal classifier")
+try:
+    figure.savefig("confusion-matrix.png", dpi=150)
+finally:
+    plt.close(figure)
+```
+
+The figure uses the report's raw integer counts and class order: true-label rows,
+predicted-label columns, explicit display names, and sample count. Empty subsets
+say **No examples**. Invalid dimensions, noninteger/negative counts, or a sample
+count inconsistent with the matrix raise `ValueError`; counts must fit signed
+64-bit integers. Rendering does not recompute metrics or mutate the report.
+
+Set `MPLBACKEND=Agg` when running headlessly; notebooks can use
+`display(figure)`. The function neither selects a backend nor opens a window or
+saves a file. Figures are not registered with pyplot; callers own export,
+display, and cleanup (release references when finished). Metric-only imports do
+not load Matplotlib. No model, dataset, network access, or database is needed.
+
 ## Using the Rust core from Python
 
 ```python
