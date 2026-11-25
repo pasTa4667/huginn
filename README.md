@@ -83,6 +83,10 @@ for the structural-typing model.
 
 ## Preserving the tariff experiment's source
 
+For the complete gated workflow, artifact map, observed class counts, and lessons,
+see [the tariff experiment guide](docs/tariff-experiment.md). Checkpoint C is
+approved and validation reviewed; final-test evaluation still needs separate approval.
+
 ```sh
 uv run kobalos tariffs fetch
 uv run kobalos tariffs fetch --help
@@ -232,9 +236,10 @@ identify corruption, not an attacker rewriting both a file and its manifest.
 Failures do not publish complete runs; earlier runs are never overwritten.
 
 `training.load_run()` supports the offline model/tokenizer round-trip. Use the
-prediction command below for new text. Classification metrics/baselines,
-checkpoint C approval, and explicitly approved final test evaluation remain
-pending; a smoke artifact must not substitute for the validation-selected experiment.
+prediction command below for new text and the evaluation command for
+classification metrics/baselines. Checkpoint C is approved and real validation
+reviewed; final-test evaluation remains pending separate approval. A smoke
+artifact must not substitute for the validation-selected experiment.
 
 ## Predict from a saved tariff run
 
@@ -265,6 +270,56 @@ repeat/reload checks use absolute tolerance `1e-6`, relative tolerance zero.
 Keep artifacts trusted and local; checksums are not authenticity guarantees.
 Do not use held-out test posts as development examples.
 
+## Evaluate a saved tariff run
+
+Only after checkpoint C approval, evaluate validation with local artifacts:
+
+```sh
+HF_HUB_OFFLINE=1 UV_OFFLINE=1 MPLBACKEND=Agg uv run kobalos tariffs evaluate \
+  <run-directory> --approve-checkpoint-c
+uv run kobalos tariffs evaluate --help
+```
+
+Validation is the default. The saved dataset path is used unless `--dataset`
+points to an exact hash-matching copy. Model/tokenizer load once; evaluation uses
+saved CPU batching, tokenization, and inclusive thresholds without fitting or
+tuning. Only the selected split is tokenized. Training-label majorities use
+class order `[0, 1]`, taking the first class on ties; impact uses only true tariff
+training rows. No training impact rows means an explicitly unavailable baseline.
+
+Each unique ignored `data/tariffs/reports/<report-id>/` contains:
+
+- `report.json`: accuracy, per-class precision/recall/F1/support, count matrices,
+  warnings, training baseline choices/counts, saved settings, split IDs/hash,
+  run/dataset references/checksums, approval attestations, and library versions.
+  Undefined metrics are `null`, never fabricated zero or NaN.
+- `predictions.csv`: IDs, true labels (blank non-tariff impact), both head scores
+  and decisions, gated outcomes, and baseline predictions. No source text.
+- `model_tariff.png`, `model_impact.png`, `model_outcome.png` and matching
+  `baseline_*.png` files: the exact JSON matrices, true rows/predicted columns.
+  Unavailable baseline views are explicitly recorded and have no PNG.
+- `COMPLETE`: output checksums, atomically published only after every artifact
+  succeeds. A directory without this marker is partial, not a successful report.
+
+Impact metrics include **all true tariff rows**, even tariff-head false negatives;
+three-way outcomes expose gate errors in non-tariff/tariff-bearish/tariff-bullish
+order. Empty subsets say “No examples”. The real validation impact subset has
+only **two posts**; per-class support and noisy small-sample limitations matter
+more than headline accuracy. Scores describe subjective annotations, not observed
+S&P 500 returns or trading performance.
+
+Do not run the test split during development. Only after reviewing validation
+and obtaining **separate explicit final-test approval**, add
+`--split test --approve-final-test` (and retain `--approve-checkpoint-c`). Flags
+attest approval; they do not grant it. The first attempt exclusively reserves a
+ledger entry in `<original-dataset-parent>/.final-test-evaluations/`, keyed by
+the frozen dataset manifest hash, before inference. Preserve this ledger with
+artifacts, even when using `--dataset` or another `--output-root`; new report IDs,
+run IDs, or output roots do not permit a repeat. Interrupted attempts remain
+reserved and require human investigation, not automatic retries or deletion.
+This is a local workflow guard, not protection against intentional artifact or
+ledger tampering. Existing run/dataset files and prior reports are not changed.
+
 ## Generic classification reports
 
 `build_classification_report()` works with ordinary integer or string labels,
@@ -289,8 +344,8 @@ are true labels and columns are predictions, both in explicit `labels` order.
 Absent classes remain present; undefined scores are `None` (JSON `null`),
 not zero. Empty input retains a zero matrix/support and undefined accuracy/scores.
 Invalid shapes, mixed/unknown labels, and duplicate classes/display names raise
-`ValueError`. No files are written. Tariff evaluation remains a separate,
-not yet implemented slice.
+`ValueError`. No files are written. Tariff evaluation owns its separate
+artifact loading, split approval, and persistence adapter.
 
 ### Plot a confusion matrix
 
