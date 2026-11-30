@@ -320,6 +320,113 @@ reserved and require human investigation, not automatic retries or deletion.
 This is a local workflow guard, not protection against intentional artifact or
 ledger tampering. Existing run/dataset files and prior reports are not changed.
 
+## Vehicle orientation experiment
+
+The local vehicle experiment labels the nose direction as `left`, `right`, or
+`unknown`; unreviewed images are not unknown examples. Import makes independent,
+verified byte copies, and preparation uses only that local snapshot:
+
+```sh
+uv run kobalos vehicles import --source /path/to/local/vehicles
+uv run kobalos vehicles prepare data/vehicles/sources/<snapshot-id> --candidate-count 1200
+uv run kobalos vehicles freeze --help
+```
+
+Visually review the numbered sheets using the copied labeling guide. Complete
+labels, annotation provenance, unknown reasons and duplicate decisions; connect
+same-vehicle/photo/mirrored variants into reviewed duplicate groups. Agent labels
+are not independently audited human ground truth. **Stop for user checkpoint A
+approval** of the actual batch before running:
+
+```sh
+uv run kobalos vehicles freeze data/vehicles/labeling/<batch-id> --approve-review
+```
+
+The flag attests an actual approval; it does not grant one. A unique local
+`data/vehicles/datasets/<dataset-id>/` contains unchanged image copies,
+`examples.json`, `splits.json`, exact reviewed CSVs/guide, additional review and
+attribution files under `review/`, and a checksummed manifest. Seed-42 largest-group-
+first greedy stratification targets 70/15/15 without splitting groups. Actual
+counts and deviations are recorded; fewer than 50/class overall, 10/class in
+validation/test, or a missing training class blocks publication. This is not an
+exact-quota optimizer, and reviewed groups can still miss correlated variants.
+
+Same-content refreezes automatically retain the first test content identity,
+even after relabeling or changing output roots. An overlapping changed cohort
+requires `--parent-dataset /path/to/prior-dataset` and must retain its exact test
+content without expanding groups across its boundary. Parent lineage also retains
+the original ledger location when relocated. Keep the canonical local
+`data/vehicles/datasets/.holdouts/` index (relative to the working project) and
+future `.final-test-evaluations/` ledger with artifact backups. Interrupted freezes
+may leave a conservative split pin, but no complete dataset; a pin is **not** a
+final-test evaluation reservation. These guards do not prevent deliberate tampering
+or replace backups. All image/artifact data stays ignored and local.
+
+**Checkpoint B:** review the frozen cohort, train/validation preview transforms,
+CPU settings, and initial weight download before approving either training command.
+
+```sh
+uv run kobalos vehicles train "$DATASET" --approve-checkpoint-b --smoke-steps 2
+uv run kobalos vehicles train "$DATASET" --approve-checkpoint-b
+uv run --offline kobalos vehicles predict "$RUN" --image /path/to/new-car.jpg
+```
+
+Each invocation starts from the same SHA-256-pinned torchvision ResNet-18 V1
+weights (one download into the torch hub cache if absent). Smoke uses only train
+images and cannot be loaded for prediction. The full CPU run trains the head for
+five epochs, then all parameters for five with a fresh optimizer. `$RUN` is the
+printed full run directory; its `model.pt` is the earliest checkpoint with the
+lowest mean validation cross-entropy, not necessarily the last epoch.
+
+Prediction requires just this trusted run and the new image. Input is EXIF-corrected
+RGB with white padding, no crop or flip, and ImageNet normalization. JSON includes
+all three softmax scores. `model_class` can mean a learned `unknown`;
+`low_confidence` (top score below 0.60) and `score_tie` are abstentions. Invalid
+images fail instead. Scores are not calibrated correctness probabilities.
+After separate checkpoint C approval, evaluate the selected run on validation:
+
+```sh
+UV_OFFLINE=1 MPLBACKEND=Agg uv run kobalos vehicles evaluate "$RUN" \
+  --split validation --approve-checkpoint-c
+```
+
+The report contains final and raw confusion matrices, both baselines, predictions
+and validation-only error sheets. A relocated `--dataset` must match the recorded
+manifest SHA-256. The final test needs **separate explicit approval**; it is not
+part of normal verification. See the [review and backup guide](docs/vehicle-labeling-guide.md).
+
+### Recorded Commons experiment (validation only)
+
+Under `data/vehicles/`, the approved freeze used
+`labeling/20261127T131720.844909Z-066c865915704c519bebfe58d34541de` from
+`sources/20261127T131715.430572Z-3833ff8e08bf4a448ac85df0dbafdff1`.
+To inspect existing results without refreezing, retraining or reevaluating:
+
+```sh
+DATASET=data/vehicles/datasets/20261127T140956.939262Z-0f34bdfef7a248bd9b0f5bc575502253
+RUN=data/vehicles/runs/20261130T105747.349350Z-f571da5aba5d4af38f56bcb1a5c16a91
+REPORT=data/vehicles/reports/20261130T112132.474411Z-0ef3d20163d545e5aabf6be2facece3c
+uv run --offline python -m json.tool "$REPORT/report.json"
+uv run --offline kobalos vehicles predict "$RUN" --image data/vehicles/checkpoint-c-0lvJTAOY/demo-78448745.jpg
+```
+
+Epoch 7 of 10 had the lowest validation loss. On 90 validation images (30/class,
+82 groups), the final decision was correct on **52/90 (57.8%)** vs **30/90** for
+both the train-majority (`left`, by tie-break) and always-unknown baselines.
+Raw argmax accuracy was 74.4%. At the fixed 0.60 threshold, **31 abstentions**
+joined 26 learned unknowns (zero score ties); only 33 images received a direction,
+25 correctly. Directional coverage was 36.7%. Targets are for the final decision:
+
+| Metric | Result | Target |
+|---|---:|---:|
+| Left precision | 11/13 (84.6%) | ≥90% — missed |
+| Right precision | 14/20 (70.0%) | ≥90% — missed |
+| Unknown recall | 27/30 (90.0%) | ≥80% — met |
+| Macro-F1 | 0.564 | ≥0.85 — missed |
+
+The report gives image-level Wilson intervals; they do not adjust for correlation
+within vehicle groups. No threshold adjustment, tuning or final-test use followed.
+
 ## Generic classification reports
 
 `build_classification_report()` works with ordinary integer or string labels,

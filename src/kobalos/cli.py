@@ -161,6 +161,115 @@ def _tariffs_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _vehicles_evaluate(args: argparse.Namespace) -> int:
+    from kobalos.vehicles.evaluation import evaluate_run
+
+    try:
+        result = evaluate_run(
+            args.run,
+            dataset=args.dataset,
+            split=args.split,
+            output_root=args.output_root,
+            approve_checkpoint_c=args.approve_checkpoint_c,
+            approve_final_test=args.approve_final_test,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles evaluate: {exc}", file=sys.stderr)
+        return 1
+    print(result)
+    return 0
+
+
+def _vehicles_train(args: argparse.Namespace) -> int:
+    from kobalos.vehicles.training import train_dataset
+
+    try:
+        run = train_dataset(
+            args.dataset,
+            output_root=args.output_root,
+            approve_checkpoint_b=args.approve_checkpoint_b,
+            smoke_steps=args.smoke_steps,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles train: {exc}", file=sys.stderr)
+        return 1
+    print(run)
+    return 0
+
+
+def _vehicles_predict(args: argparse.Namespace) -> int:
+    import json
+
+    from kobalos.vehicles.training import predict
+
+    try:
+        print(json.dumps(predict(args.run, args.image), allow_nan=False))
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles predict: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _vehicles_freeze(args: argparse.Namespace) -> int:
+    import json
+
+    from kobalos.vehicles.dataset import freeze_dataset
+
+    try:
+        frozen = freeze_dataset(
+            args.labeling_directory,
+            output_root=args.output_root,
+            review_approved=args.approve_review,
+            parent_dataset=args.parent_dataset,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"vehicles freeze: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((frozen / "manifest.json").read_text(encoding="utf-8"))
+    print(f"frozen vehicle dataset: {frozen}")
+    print(f"snapshot: {manifest['source']['snapshot_path']}")
+    print(f"review batch: {manifest['labeling']['batch_id']}")
+    print(f"holdout: {manifest['holdout']['holdout_id']}")
+    for name, counts in manifest["counts"].items():
+        print(f"{name}: {counts['total']} images; {counts['groups']} groups; {counts['classes']}")
+    print("Stop at checkpoint B; training is not approved.")
+    return 0
+
+
+def _vehicles_prepare(args: argparse.Namespace) -> int:
+    from kobalos.vehicles.dataset import prepare_candidates
+
+    try:
+        batch = prepare_candidates(
+            args.snapshot,
+            candidate_count=args.candidate_count,
+            seed=args.seed,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"vehicles prepare: {exc}", file=sys.stderr)
+        return 1
+    print(f"prepared vehicle review batch: {batch}")
+    print("Labels and duplicate decisions are blank. Stop at checkpoint A after visual review.")
+    return 0
+
+
+def _vehicles_import(args: argparse.Namespace) -> int:
+    import json
+
+    from kobalos.vehicles.source import import_snapshot
+
+    try:
+        snapshot = import_snapshot(args.source, output_root=args.output_root)
+    except (OSError, ValueError) as exc:
+        print(f"vehicles import: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    print(f"preserved vehicle snapshot: {snapshot}")
+    print(f"files: {manifest['file_count']}; bytes: {manifest['total_bytes']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kobalos")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -302,6 +411,69 @@ def build_parser() -> argparse.ArgumentParser:
         help="attest separate human approval of the one final held-out test action",
     )
     evaluate.set_defaults(func=_tariffs_evaluate)
+
+    vehicles = sub.add_parser(
+        "vehicles", help="local vehicle-orientation experiment"
+    ).add_subparsers(dest="vehicles_command", required=True)
+    vehicle_import = vehicles.add_parser(
+        "import",
+        help="preserve an independent, verified local image snapshot",
+        description=(
+            "Copy all regular files without decoding, including malformed images. "
+            "Reject overlapping trees, links, special files, and detected source changes. "
+            "Check disk space and publish a unique snapshot without overwriting. "
+            "Keep the source unchanged throughout import; no network or labeling."
+        ),
+    )
+    vehicle_import.add_argument(
+        "--source", required=True, help="local source directory (read-only)"
+    )
+    vehicle_import.add_argument("--output-root", default="data/vehicles/sources")
+    vehicle_import.set_defaults(func=_vehicles_import)
+    vehicle_prepare = vehicles.add_parser(
+        "prepare", help="prepare bounded, unlabeled local contact sheets and review CSVs"
+    )
+    vehicle_prepare.add_argument("snapshot")
+    vehicle_prepare.add_argument("--candidate-count", type=int, default=1200)
+    vehicle_prepare.add_argument("--seed", type=int, default=42)
+    vehicle_prepare.add_argument("--output-root", default="data/vehicles/labeling")
+    vehicle_prepare.set_defaults(func=_vehicles_prepare)
+    vehicle_freeze = vehicles.add_parser(
+        "freeze", help="freeze checkpoint-A-approved labels and grouped 70/15/15 splits"
+    )
+    vehicle_freeze.add_argument("labeling_directory", help="fully reviewed local batch")
+    vehicle_freeze.add_argument("--output-root", default="data/vehicles/datasets")
+    vehicle_freeze.add_argument(
+        "--approve-review", action="store_true", help="attest actual user checkpoint A approval"
+    )
+    vehicle_freeze.add_argument(
+        "--parent-dataset", help="prior frozen dataset; required for a changed derived cohort"
+    )
+    vehicle_freeze.set_defaults(func=_vehicles_freeze)
+    vehicle_train = vehicles.add_parser("train", help="train a checkpoint-B-approved CPU run")
+    vehicle_train.add_argument("dataset")
+    vehicle_train.add_argument("--approve-checkpoint-b", action="store_true")
+    vehicle_train.add_argument(
+        "--smoke-steps", type=int, choices=[2], help="train-only, unselected smoke run"
+    )
+    vehicle_train.add_argument("--output-root", default="data/vehicles/runs")
+    vehicle_train.set_defaults(func=_vehicles_train)
+    vehicle_predict = vehicles.add_parser("predict", help="predict one local image offline as JSON")
+    vehicle_predict.add_argument("run")
+    vehicle_predict.add_argument("--image", required=True)
+    vehicle_predict.set_defaults(func=_vehicles_predict)
+    vehicle_eval = vehicles.add_parser("evaluate", help="report on an explicitly approved split")
+    vehicle_eval.add_argument("run")
+    vehicle_eval.add_argument("--split", choices=["validation", "test"], default="validation")
+    vehicle_eval.add_argument("--dataset", help="matching relocated frozen dataset")
+    vehicle_eval.add_argument("--output-root", default="data/vehicles/reports")
+    vehicle_eval.add_argument("--approve-checkpoint-c", action="store_true")
+    vehicle_eval.add_argument(
+        "--approve-final-test",
+        action="store_true",
+        help="separate approval; reserves one final test use before inference",
+    )
+    vehicle_eval.set_defaults(func=_vehicles_evaluate)
 
     return parser
 
