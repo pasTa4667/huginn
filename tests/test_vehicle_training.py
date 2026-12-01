@@ -8,8 +8,8 @@ import torch
 from PIL import Image
 from torch import nn
 
-from kobalos.cli import main
-from kobalos.vehicles import training as t
+from huginn.cli import main
+from huginn.vehicles import training as t
 
 
 class Tiny(nn.Module):
@@ -84,7 +84,7 @@ def test_invalid_scores(scores):
 def test_wheel_install_checks_project_lock_before_training(dataset, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        t, "__file__", str(tmp_path / "prefix/site-packages/kobalos/vehicles/training.py")
+        t, "__file__", str(tmp_path / "prefix/site-packages/huginn/vehicles/training.py")
     )
     monkeypatch.setattr(
         t, "_initial_model", lambda: pytest.fail("initialized without lockfile provenance")

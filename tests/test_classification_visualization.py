@@ -9,8 +9,8 @@ from io import BytesIO
 import numpy as np
 import pytest
 
-from kobalos.visualization.classification import build_classification_report
-from kobalos.visualization.plotting import plot_confusion_matrix
+from huginn.visualization.classification import build_classification_report
+from huginn.visualization.plotting import plot_confusion_matrix
 
 
 def test_multiclass_plot_preserves_counts_order_labels_and_inputs(tmp_path, monkeypatch):
@@ -170,16 +170,16 @@ class ForbidDependencies(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in {"torch", "transformers", "sqlalchemy"}:
             raise AssertionError(f"Forbidden import: {fullname}")
-        if fullname.startswith(("kobalos.tariffs", "kobalos.db", "kobalos.data")):
+        if fullname.startswith(("huginn.tariffs", "huginn.db", "huginn.data")):
             raise AssertionError(f"Forbidden import: {fullname}")
 sys.meta_path.insert(0, ForbidDependencies())
 def no_network(event, args):
     if event in {"socket.connect", "socket.getaddrinfo"}:
         raise AssertionError("Network access forbidden")
 sys.addaudithook(no_network)
-from kobalos.visualization.plotting import plot_confusion_matrix
+from huginn.visualization.plotting import plot_confusion_matrix
 assert matplotlib.get_backend() == before
-from kobalos.visualization.classification import build_classification_report
+from huginn.visualization.classification import build_classification_report
 from matplotlib import pyplot as plt
 plt.show = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Unexpected window"))
 fig = plot_confusion_matrix(build_classification_report([0], [1], labels=[0, 1]))

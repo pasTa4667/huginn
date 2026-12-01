@@ -6,8 +6,8 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from kobalos.cli import main
-from kobalos.data import truth_social
+from huginn.cli import main
+from huginn.data import truth_social
 
 
 def post(post_id="123", **changes):

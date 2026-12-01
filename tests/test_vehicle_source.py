@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from kobalos.cli import main
-from kobalos.vehicles import source
+from huginn.cli import main
+from huginn.vehicles import source
 
 
 @pytest.fixture

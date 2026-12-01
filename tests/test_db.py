@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
-from kobalos.db import get_engine
+from huginn.db import get_engine
 
 
 @pytest.fixture(scope="module")

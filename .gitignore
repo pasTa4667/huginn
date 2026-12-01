@@ -10,8 +10,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 # maturin editable builds drop the extension next to the Python sources
-crates/kobalos-core/python/kobalos_core/*.so
-crates/kobalos-core/python/kobalos_core/*.pyd
+crates/huginn-core/python/huginn_core/*.so
+crates/huginn-core/python/huginn_core/*.pyd
 
 # Local data / artifacts
 /data/

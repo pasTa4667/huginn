@@ -6,8 +6,8 @@ import torch
 from torch import nn
 from transformers import BertConfig, BertModel
 
-from kobalos.cli import main
-from kobalos.tariffs.model import TariffModel, masked_losses, run_smoke
+from huginn.cli import main
+from huginn.tariffs.model import TariffModel, masked_losses, run_smoke
 
 
 @pytest.fixture(autouse=True)
@@ -182,6 +182,6 @@ def test_smoke_cli_failure_is_nonzero_and_clear(monkeypatch, capsys):
     def fail():
         raise RuntimeError("invalid gradients")
 
-    monkeypatch.setattr("kobalos.tariffs.model.run_smoke", fail)
+    monkeypatch.setattr("huginn.tariffs.model.run_smoke", fail)
     assert main(["tariffs", "smoke"]) == 1
     assert "tariffs smoke: invalid gradients" in capsys.readouterr().err

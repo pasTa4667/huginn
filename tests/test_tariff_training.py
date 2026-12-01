@@ -8,8 +8,8 @@ import pytest
 import torch
 from transformers import BertConfig, BertModel, BertTokenizer
 
-from kobalos.tariffs.model import TariffModel
-from kobalos.tariffs.training import (
+from huginn.tariffs.model import TariffModel
+from huginn.tariffs.training import (
     load_run,
     load_training_data,
     make_optimizer,
@@ -111,7 +111,7 @@ def pretrained(monkeypatch):
     def load():
         return TariffModel(BertModel(config)), tokenizer
 
-    monkeypatch.setattr("kobalos.tariffs.training._load_pretrained", load)
+    monkeypatch.setattr("huginn.tariffs.training._load_pretrained", load)
     return load
 
 
@@ -171,7 +171,7 @@ def test_full_training_roundtrip_and_earliest_tie(dataset, pretrained, tmp_path,
             references.append(torch.stack(model(**tokenizer(["tariff good"], return_tensors="pt"))))
         return {"tariff": 0.7, "impact": 0.6, "combined": 1.3}
 
-    monkeypatch.setattr("kobalos.tariffs.training.validation_loss", tied_validation)
+    monkeypatch.setattr("huginn.tariffs.training.validation_loss", tied_validation)
     root = tmp_path / "runs"
     run = train_dataset(dataset, output_root=root, checkpoint_b_approved=True)
     model, tokenizer, manifest = load_run(run)
@@ -239,14 +239,14 @@ def test_approval_and_failure_leave_no_complete_run(dataset, pretrained, tmp_pat
     def fail(*args, **kwargs):
         raise RuntimeError("synthetic failure")
 
-    monkeypatch.setattr("kobalos.tariffs.training.validation_loss", fail)
+    monkeypatch.setattr("huginn.tariffs.training.validation_loss", fail)
     with pytest.raises(RuntimeError, match="synthetic failure"):
         train_dataset(dataset, output_root=root, checkpoint_b_approved=True)
     assert not list(root.glob("*/manifest.json"))
 
 
 def test_cli_help_and_error_without_download(dataset, capsys):
-    from kobalos.cli import main
+    from huginn.cli import main
 
     assert main(["tariffs", "train", str(dataset)]) == 1
     assert "checkpoint B" in capsys.readouterr().err
@@ -256,7 +256,7 @@ def test_cli_help_and_error_without_download(dataset, capsys):
 
 
 def test_smoke_and_inspection_never_tokenize_validation(dataset, pretrained, tmp_path, monkeypatch):
-    import kobalos.tariffs.training as training
+    import huginn.tariffs.training as training
 
     observed = []
     original = training.tokenize_rows
@@ -310,10 +310,10 @@ def test_corrupt_run_rejected(dataset, pretrained, tmp_path, mutation):
 def test_nonfinite_training_fails_without_complete_artifact(
     dataset, pretrained, tmp_path, monkeypatch
 ):
-    from kobalos.tariffs.model import TaskLosses
+    from huginn.tariffs.model import TaskLosses
 
     monkeypatch.setattr(
-        "kobalos.tariffs.training._loss",
+        "huginn.tariffs.training._loss",
         lambda *a: TaskLosses(torch.tensor(float("nan"), requires_grad=True), torch.tensor(0.0)),
     )
     root = tmp_path / "runs"
@@ -333,7 +333,7 @@ def test_empty_validation_impact_stops_before_model_loading(dataset, monkeypatch
 
 
 def test_pretrained_uses_one_pinned_revision_without_tokenizer_json(tmp_path, monkeypatch):
-    import kobalos.tariffs.training as training
+    import huginn.tariffs.training as training
 
     calls = []
     (tmp_path / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\n")

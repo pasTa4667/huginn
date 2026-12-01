@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from kobalos.cli import main
-from kobalos.data import truth_social
-from kobalos.tariffs import dataset
-from kobalos.tariffs.dataset import CSV_FIELDS, PAIR_FIELDS, clean_text, prepare_candidates
+from huginn.cli import main
+from huginn.data import truth_social
+from huginn.tariffs import dataset
+from huginn.tariffs.dataset import CSV_FIELDS, PAIR_FIELDS, clean_text, prepare_candidates
 
 
 def post(post_id, content, **changes):

@@ -1,6 +1,6 @@
 # Vehicle orientation: from visual review to a validation report
 
-Use the [packaged labeling guide](../src/kobalos/vehicles/labeling-guide.md) for the exact class and duplicate rules. Each batch receives a copy; each freeze preserves the reviewed guide and CSV bytes. Join sheet captions to rows by stable image ID. Inspect the image, not the filename/category. An unreviewed row stays blank; `unknown` means a reviewed image with insufficient lateral direction, not a broken file. Record who labeled it and when. A mirrored variant may need the opposite label but must stay in the same split group.
+Use the [packaged labeling guide](../src/huginn/vehicles/labeling-guide.md) for the exact class and duplicate rules. Each batch receives a copy; each freeze preserves the reviewed guide and CSV bytes. Join sheet captions to rows by stable image ID. Inspect the image, not the filename/category. An unreviewed row stays blank; `unknown` means a reviewed image with insufficient lateral direction, not a broken file. Record who labeled it and when. A mirrored variant may need the opposite label but must stay in the same split group.
 
 The [README commands](../README.md#vehicle-orientation-experiment) use three separate decisions:
 

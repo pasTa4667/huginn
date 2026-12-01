@@ -1,0 +1,16 @@
+[package]
+name = "huginn-core"
+description = "Python bindings for the huginn Rust crates (tokenizer, and future embedding/tensor modules)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+pyo3 = { workspace = true, features = ["extension-module", "abi3-py312", "anyhow"] }
+tokenizer.workspace = true
+serde_json.workspace = true

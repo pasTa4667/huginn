@@ -11,8 +11,8 @@ from pathlib import Path
 from PIL import Image
 from torch import nn
 
-from kobalos.cli import main
-from kobalos.vehicles import evaluation, training
+from huginn.cli import main
+from huginn.vehicles import evaluation, training
 
 
 def test_complete_local_workflow(tmp_path, monkeypatch, capsys):
@@ -51,7 +51,7 @@ def test_complete_local_workflow(tmp_path, monkeypatch, capsys):
     original.rename(tmp_path / "external-offline")
     cli("prepare", source, "--candidate-count", "216")
     (batch,) = Path("data/vehicles/labeling").iterdir()
-    assert (batch / "labeling-guide.md").read_bytes() == files("kobalos.vehicles").joinpath(
+    assert (batch / "labeling-guide.md").read_bytes() == files("huginn.vehicles").joinpath(
         "labeling-guide.md"
     ).read_bytes()
     with (batch / "labels.csv").open(newline="") as f:

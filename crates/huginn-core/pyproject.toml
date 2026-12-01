@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "huginn-core"
+version = "0.1.0"
+description = "Rust-backed core for huginn: tokenizer (and future embedding/tensor modules)"
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "huginn_core._native"
+features = ["pyo3/extension-module"]

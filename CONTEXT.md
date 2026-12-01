@@ -1,4 +1,4 @@
-# Kobalos
+# Huginn
 
 A learning playground for training different models on data from different origins.
 

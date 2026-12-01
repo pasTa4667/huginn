@@ -1,10 +1,10 @@
 [project]
-name = "kobalos"
+name = "huginn"
 version = "0.1.0"
-description = "Model training application built on the kobalos Rust core (tokenizer, embeddings, tensors)"
+description = "Model training application built on the huginn Rust core (tokenizer, embeddings, tensors)"
 requires-python = ">=3.12"
 dependencies = [
-    "kobalos-core",
+    "huginn-core",
     "alembic>=1.16",
     "pgvector>=0.4",
     "psycopg[binary,pool]>=3.2",
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.scripts]
-kobalos = "kobalos.cli:main"
+huginn = "huginn.cli:main"
 
 [dependency-groups]
 dev = [
@@ -34,10 +34,10 @@ requires = ["uv_build>=0.11,<0.12"]
 build-backend = "uv_build"
 
 [tool.uv.workspace]
-members = ["crates/kobalos-core"]
+members = ["crates/huginn-core"]
 
 [tool.uv.sources]
-kobalos-core = { workspace = true }
+huginn-core = { workspace = true }
 # CPU-only torch on Linux keeps the Docker image small; macOS wheels on PyPI
 # are already CPU/MPS. Swap for a CUDA index when training on GPU.
 torch = [
@@ -55,7 +55,7 @@ explicit = true
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "crates/kobalos-core/python", "tests"]
+src = ["src", "crates/huginn-core/python", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

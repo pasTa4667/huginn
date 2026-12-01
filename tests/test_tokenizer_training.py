@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from kobalos.data import huggingface
-from kobalos.tokenizer import training
+from huginn.data import huggingface
+from huginn.tokenizer import training
 
 
 class FakeDataset:

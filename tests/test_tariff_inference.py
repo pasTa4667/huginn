@@ -9,10 +9,10 @@ import pytest
 import torch
 from transformers import BertConfig, BertModel, BertTokenizer
 
-from kobalos.cli import main
-from kobalos.tariffs.inference import predict
-from kobalos.tariffs.model import TariffModel
-from kobalos.tariffs.training import RUN_FILES, SETTINGS, TOKENIZER_SETTINGS
+from huginn.cli import main
+from huginn.tariffs.inference import predict
+from huginn.tariffs.model import TariffModel
+from huginn.tariffs.training import RUN_FILES, SETTINGS, TOKENIZER_SETTINGS
 
 
 def dump(path, value):
@@ -33,7 +33,7 @@ def offline(monkeypatch):
 
     monkeypatch.setattr(socket.socket, "connect", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
-    monkeypatch.setattr("kobalos.tariffs.training.hf_hub_download", forbidden)
+    monkeypatch.setattr("huginn.tariffs.training.hf_hub_download", forbidden)
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
     yield

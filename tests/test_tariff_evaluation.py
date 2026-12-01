@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from kobalos.cli import main
-from kobalos.tariffs.evaluation import evaluate_run
-from kobalos.tariffs.model import TariffModel
-from kobalos.tariffs.training import load_frozen_data
+from huginn.cli import main
+from huginn.tariffs.evaluation import evaluate_run
+from huginn.tariffs.model import TariffModel
+from huginn.tariffs.training import load_frozen_data
 from tests import test_tariff_inference as inference_tests
 from tests import test_tariff_training as training_tests
 from tests.test_tariff_inference import save_constant_heads
@@ -126,7 +126,7 @@ def test_three_views_keep_gate_misses_and_train_only_tied_majorities(experiment,
 def test_plots_receive_exact_json_reports_and_do_not_accumulate_figures(experiment, monkeypatch):
     from matplotlib import pyplot as plt
 
-    import kobalos.tariffs.evaluation as evaluation
+    import huginn.tariffs.evaluation as evaluation
 
     original = evaluation.plot_confusion_matrix
     plotted = []
@@ -147,7 +147,7 @@ def test_plots_receive_exact_json_reports_and_do_not_accumulate_figures(experime
 
 
 def test_saved_thresholds_and_one_model_load(experiment, monkeypatch):
-    import kobalos.tariffs.evaluation as evaluation
+    import huginn.tariffs.evaluation as evaluation
 
     _, saved, _ = experiment
     saved[3]["settings"]["thresholds"] = {"tariff": 0.1, "impact": 0.9}
@@ -227,7 +227,7 @@ def test_bad_artifacts_never_publish_complete_report(experiment, mutation):
 
 
 def test_report_failure_is_partial_and_preserves_first_success(experiment, monkeypatch):
-    import kobalos.tariffs.evaluation as evaluation
+    import huginn.tariffs.evaluation as evaluation
 
     first = evaluate(experiment)
     before = {p: p.read_bytes() for p in first.iterdir()}
@@ -276,7 +276,7 @@ def test_failed_test_attempt_stays_reserved_before_any_retry(experiment, monkeyp
 
 
 def test_interrupted_completion_write_never_publishes_marker(experiment, monkeypatch):
-    import kobalos.tariffs.evaluation as evaluation
+    import huginn.tariffs.evaluation as evaluation
 
     original = evaluation._json
 
@@ -337,7 +337,7 @@ def test_training_majority_gate_and_absent_evaluation_classes(experiment, impact
 
 
 def test_unique_report_collision_preserves_every_byte(experiment, monkeypatch):
-    import kobalos.tariffs.evaluation as evaluation
+    import huginn.tariffs.evaluation as evaluation
 
     instant = evaluation.datetime.fromisoformat("2025-01-01T00:00:00+00:00")
     monkeypatch.setattr(evaluation, "datetime", SimpleNamespace(now=lambda tz: instant))

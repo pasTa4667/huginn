@@ -9,8 +9,8 @@ import torch
 from PIL import Image
 from torch import nn
 
-from kobalos.cli import main
-from kobalos.vehicles import evaluation as e
+from huginn.cli import main
+from huginn.vehicles import evaluation as e
 
 
 def digest(path):

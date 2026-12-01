@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# ---- builder: Rust toolchain + uv, compiles kobalos-core and resolves the venv ----
+# ---- builder: Rust toolchain + uv, compiles huginn-core and resolves the venv ----
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS builder
 
 RUN apt-get update \
@@ -42,4 +42,4 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1
 
 USER app
-CMD ["kobalos", "--help"]
+CMD ["huginn", "--help"]

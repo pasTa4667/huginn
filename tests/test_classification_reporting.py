@@ -8,7 +8,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from kobalos.visualization.classification import build_classification_report
+from huginn.visualization.classification import build_classification_report
 
 
 def test_binary_metrics_use_explicit_order_and_do_not_mutate_inputs():
@@ -173,7 +173,7 @@ class ForbidDependencies(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in {"torch", "transformers", "matplotlib", "sqlalchemy"}:
             raise AssertionError(f"Forbidden import: {fullname}")
-        if fullname.startswith(("kobalos.tariffs", "kobalos.db", "kobalos.data")):
+        if fullname.startswith(("huginn.tariffs", "huginn.db", "huginn.data")):
             raise AssertionError(f"Forbidden import: {fullname}")
 
 sys.meta_path.insert(0, ForbidDependencies())
@@ -183,7 +183,7 @@ def no_network(event, args):
         raise AssertionError("Network access forbidden")
 sys.addaudithook(no_network)
 
-from kobalos.visualization.classification import build_classification_report
+from huginn.visualization.classification import build_classification_report
 report = build_classification_report(
     ["cat", "dog", "bird"], ["cat", "cat", "bird"], labels=["cat", "dog", "bird"]
 )

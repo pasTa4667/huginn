@@ -11,8 +11,8 @@ from collections import Counter
 import pytest
 from PIL import Image, ImageDraw
 
-from kobalos.cli import main
-from kobalos.vehicles import dataset, images, source
+from huginn.cli import main
+from huginn.vehicles import dataset, images, source
 
 
 def rows(path):

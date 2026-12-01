@@ -2,7 +2,7 @@ from itertools import islice
 
 import pytest
 
-from kobalos.data import huggingface
+from huginn.data import huggingface
 
 
 def test_hf_source_pins_revision_and_streams_documents_lazily(monkeypatch):

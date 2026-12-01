@@ -1,14 +1,14 @@
-# kobalos
+# huginn
 
 Model training application with a Rust core.
 
 ```
-kobalos/
+huginn/
 ├── crates/
 │   ├── tokenizer/        Pure Rust: byte-level BPE (normalize → pre-tokenize → train/encode)
-│   └── kobalos-core/     PyO3 bindings → Python package `kobalos_core` (tokenizer today;
+│   └── huginn-core/     PyO3 bindings → Python package `huginn_core` (tokenizer today;
 │                         embedding, tensor, ... later, one submodule per crate)
-├── src/kobalos/          Python app: config, Postgres+pgvector (SQLAlchemy/Alembic), CLI, training
+├── src/huginn/          Python app: config, Postgres+pgvector (SQLAlchemy/Alembic), CLI, training
 ├── tests/                Python tests (Rust tests live next to each crate)
 ├── docker-compose.yml    pgvector Postgres + app
 └── Dockerfile
@@ -20,10 +20,10 @@ Requires [uv](https://docs.astral.sh/uv/), a Rust toolchain, and Docker.
 
 ```sh
 cp .env.example .env
-uv sync                       # creates .venv, builds kobalos-core via maturin
+uv sync                       # creates .venv, builds huginn-core via maturin
 docker compose up -d db       # Postgres 18 + pgvector on localhost:5432
 uv run alembic upgrade head   # enables the vector extension, creates tables
-uv run kobalos db check
+uv run huginn db check
 ```
 
 ## Everyday commands
@@ -31,18 +31,18 @@ uv run kobalos db check
 ```sh
 cargo test --workspace                       # Rust tests
 uv run pytest                                # Python tests (db tests skip if Postgres is down)
-uv sync --reinstall-package kobalos-core     # rebuild bindings after editing Rust
+uv sync --reinstall-package huginn-core     # rebuild bindings after editing Rust
 uv run ruff check . && uv run ruff format .
 
-uv run kobalos bpe train path/to/corpus.txt --vocab-size 2000
-uv run kobalos bpe train-hf --max-rows 1000 --vocab-size 8000
+uv run huginn bpe train path/to/corpus.txt --vocab-size 2000
+uv run huginn bpe train-hf --max-rows 1000 --vocab-size 8000
 uv run alembic revision --autogenerate -m "add thing"
-docker compose run --rm app kobalos db check # run the app inside Docker
+docker compose run --rm app huginn db check # run the app inside Docker
 ```
 
 ## Tokenizer training artifacts
 
-`kobalos bpe train-hf` streams the WikiText-103 raw training split (default: first 1,000 rows) and writes an immutable run under `data/tokenizer/runs/<run-id>/`:
+`huginn bpe train-hf` streams the WikiText-103 raw training split (default: first 1,000 rows) and writes an immutable run under `data/tokenizer/runs/<run-id>/`:
 
 - `tokenizer.json` — versioned BPE merge table; load with `BpeModel.from_json(...)`.
 - `manifest.json` — dataset/config/split, resolved Hugging Face revision, training settings, row/word counts, and source Git revision.
@@ -51,7 +51,7 @@ Use `--revision` to select a Hugging Face dataset revision; the recorded revisio
 
 ## Text sources
 
-`src/kobalos/data/` separates retrieving text from tokenizer training:
+`src/huginn/data/` separates retrieving text from tokenizer training:
 
 - `TextSource` is a Python `Protocol`: an interface with `iter_texts() -> Iterator[str]`
   and a `provenance` mapping of source-specific string fields. A matching class satisfies
@@ -65,8 +65,8 @@ Use `--revision` to select a Hugging Face dataset revision; the recorded revisio
   words in memory; lazy retrieval does not make BPE training memory-bounded.
 
 ```python
-from kobalos.data.huggingface import HuggingFaceTextSource
-from kobalos.tokenizer.training import train_text_source
+from huginn.data.huggingface import HuggingFaceTextSource
+from huginn.tokenizer.training import train_text_source
 
 source = HuggingFaceTextSource()
 run_dir = train_text_source(source, max_documents=1000, vocab_size=8000)
@@ -88,8 +88,8 @@ see [the tariff experiment guide](docs/tariff-experiment.md). Checkpoint C is
 approved and validation reviewed; final-test evaluation still needs separate approval.
 
 ```sh
-uv run kobalos tariffs fetch
-uv run kobalos tariffs fetch --help
+uv run huginn tariffs fetch
+uv run huginn tariffs fetch --help
 ```
 
 This downloads the approved, commit-pinned public JSON export from
@@ -101,7 +101,7 @@ Prior snapshots are never reused; failed downloads/validation are not published.
 Downloads have a 64 MiB limit, a 30-second socket timeout, and a 120-second deadline
 checked between reads (a final read may take one additional socket timeout).
 
-`TruthSocialSource(snapshot_path)` from `kobalos.data.truth_social` verifies local
+`TruthSocialSource(snapshot_path)` from `huginn.data.truth_social` verifies local
 checksums/manifests without network access. `iter_records()` exposes the original
 ID, timezone-bearing timestamp, content, URL, media, and any optional fields;
 `iter_texts()` adapts content to `TextSource`. The JSON is parsed in memory under
@@ -115,8 +115,8 @@ complete coverage, and the archive has no reliable reply/repost/quote flags.
 ## Preparing candidates for manual review
 
 ```sh
-uv run kobalos tariffs prepare data/tariffs/sources/<snapshot-id>
-uv run kobalos tariffs prepare --help
+uv run huginn tariffs prepare data/tariffs/sources/<snapshot-id>
+uv run huginn tariffs prepare --help
 ```
 
 Preparation is offline and leaves the snapshot unchanged. A unique batch under
@@ -136,8 +136,8 @@ does not generate labels or approve a review.
 ## Freezing reviewed labels
 
 ```sh
-uv run kobalos tariffs freeze data/tariffs/labeling/<batch-id> --approve-review
-uv run kobalos tariffs freeze --help
+uv run huginn tariffs freeze data/tariffs/labeling/<batch-id> --approve-review
+uv run huginn tariffs freeze --help
 ```
 
 `--approve-review` attests user approval of checkpoint A, the guide, labels,
@@ -172,8 +172,8 @@ and impact test metrics will be unsupported. Training requires explicit checkpoi
 ## Offline two-head BERT smoke check
 
 ```sh
-HF_HUB_OFFLINE=1 UV_OFFLINE=1 uv run kobalos tariffs smoke
-uv run kobalos tariffs smoke --help
+HF_HUB_OFFLINE=1 UV_OFFLINE=1 uv run huginn tariffs smoke
+uv run huginn tariffs smoke --help
 ```
 
 After `uv sync` installs the locked dependencies, this runs offline on CPU with
@@ -196,10 +196,10 @@ added with equal weights, even when their sample counts differ.
 After checkpoint B approval, use the frozen dataset directory (not a labeling batch):
 
 ```sh
-uv run kobalos tariffs train <dataset-directory> --approve-checkpoint-b --inspect-truncation
-uv run kobalos tariffs train <dataset-directory> --approve-checkpoint-b --smoke-steps 2
-uv run kobalos tariffs train <dataset-directory> --approve-checkpoint-b
-uv run kobalos tariffs train --help
+uv run huginn tariffs train <dataset-directory> --approve-checkpoint-b --inspect-truncation
+uv run huginn tariffs train <dataset-directory> --approve-checkpoint-b --smoke-steps 2
+uv run huginn tariffs train <dataset-directory> --approve-checkpoint-b
+uv run huginn tariffs train --help
 ```
 
 Inspect the reported truncated training/validation IDs against the local posts
@@ -244,9 +244,9 @@ artifact must not substitute for the validation-selected experiment.
 ## Predict from a saved tariff run
 
 ```sh
-HF_HUB_OFFLINE=1 UV_OFFLINE=1 uv run kobalos tariffs predict <run-directory> \
+HF_HUB_OFFLINE=1 UV_OFFLINE=1 uv run huginn tariffs predict <run-directory> \
   --text "This synthetic example proposes an import tariff on copper widgets."
-uv run kobalos tariffs predict --help
+uv run huginn tariffs predict --help
 ```
 
 Prediction loads only local saved weights, BERT config, WordPiece vocabulary,
@@ -275,9 +275,9 @@ Do not use held-out test posts as development examples.
 Only after checkpoint C approval, evaluate validation with local artifacts:
 
 ```sh
-HF_HUB_OFFLINE=1 UV_OFFLINE=1 MPLBACKEND=Agg uv run kobalos tariffs evaluate \
+HF_HUB_OFFLINE=1 UV_OFFLINE=1 MPLBACKEND=Agg uv run huginn tariffs evaluate \
   <run-directory> --approve-checkpoint-c
-uv run kobalos tariffs evaluate --help
+uv run huginn tariffs evaluate --help
 ```
 
 Validation is the default. The saved dataset path is used unless `--dataset`
@@ -327,9 +327,9 @@ The local vehicle experiment labels the nose direction as `left`, `right`, or
 verified byte copies, and preparation uses only that local snapshot:
 
 ```sh
-uv run kobalos vehicles import --source /path/to/local/vehicles
-uv run kobalos vehicles prepare data/vehicles/sources/<snapshot-id> --candidate-count 1200
-uv run kobalos vehicles freeze --help
+uv run huginn vehicles import --source /path/to/local/vehicles
+uv run huginn vehicles prepare data/vehicles/sources/<snapshot-id> --candidate-count 1200
+uv run huginn vehicles freeze --help
 ```
 
 Visually review the numbered sheets using the copied labeling guide. Complete
@@ -339,7 +339,7 @@ are not independently audited human ground truth. **Stop for user checkpoint A
 approval** of the actual batch before running:
 
 ```sh
-uv run kobalos vehicles freeze data/vehicles/labeling/<batch-id> --approve-review
+uv run huginn vehicles freeze data/vehicles/labeling/<batch-id> --approve-review
 ```
 
 The flag attests an actual approval; it does not grant one. A unique local
@@ -366,9 +366,9 @@ or replace backups. All image/artifact data stays ignored and local.
 CPU settings, and initial weight download before approving either training command.
 
 ```sh
-uv run kobalos vehicles train "$DATASET" --approve-checkpoint-b --smoke-steps 2
-uv run kobalos vehicles train "$DATASET" --approve-checkpoint-b
-uv run --offline kobalos vehicles predict "$RUN" --image /path/to/new-car.jpg
+uv run huginn vehicles train "$DATASET" --approve-checkpoint-b --smoke-steps 2
+uv run huginn vehicles train "$DATASET" --approve-checkpoint-b
+uv run --offline huginn vehicles predict "$RUN" --image /path/to/new-car.jpg
 ```
 
 Each invocation starts from the same SHA-256-pinned torchvision ResNet-18 V1
@@ -386,7 +386,7 @@ images fail instead. Scores are not calibrated correctness probabilities.
 After separate checkpoint C approval, evaluate the selected run on validation:
 
 ```sh
-UV_OFFLINE=1 MPLBACKEND=Agg uv run kobalos vehicles evaluate "$RUN" \
+UV_OFFLINE=1 MPLBACKEND=Agg uv run huginn vehicles evaluate "$RUN" \
   --split validation --approve-checkpoint-c
 ```
 
@@ -407,7 +407,7 @@ DATASET=data/vehicles/datasets/20261127T140956.939262Z-0f34bdfef7a248bd9b0f5bc57
 RUN=data/vehicles/runs/20261130T105747.349350Z-f571da5aba5d4af38f56bcb1a5c16a91
 REPORT=data/vehicles/reports/20261130T112132.474411Z-0ef3d20163d545e5aabf6be2facece3c
 uv run --offline python -m json.tool "$REPORT/report.json"
-uv run --offline kobalos vehicles predict "$RUN" --image data/vehicles/checkpoint-c-0lvJTAOY/demo-78448745.jpg
+uv run --offline huginn vehicles predict "$RUN" --image data/vehicles/checkpoint-c-0lvJTAOY/demo-78448745.jpg
 ```
 
 Epoch 7 of 10 had the lowest validation loss. On 90 validation images (30/class,
@@ -434,7 +434,7 @@ independently of the tariff experiment, models, or datasets:
 
 ```python
 import json
-from kobalos.visualization.classification import build_classification_report
+from huginn.visualization.classification import build_classification_report
 
 report = build_classification_report(
     ["cat", "dog", "bird"],
@@ -458,7 +458,7 @@ artifact loading, split approval, and persistence adapter.
 
 ```python
 from matplotlib import pyplot as plt
-from kobalos.visualization.plotting import plot_confusion_matrix
+from huginn.visualization.plotting import plot_confusion_matrix
 
 figure = plot_confusion_matrix(report, title="Animal classifier")
 try:
@@ -482,7 +482,7 @@ not load Matplotlib. No model, dataset, network access, or database is needed.
 ## Using the Rust core from Python
 
 ```python
-from kobalos_core.tokenizer import pre_tokenize_text, train_bpe
+from huginn_core.tokenizer import pre_tokenize_text, train_bpe
 
 words = pre_tokenize_text("the quick brown fox", normalizer="nfkc", pre_tokenizer="whitespace")
 model = train_bpe(words, vocab_size=300)
@@ -493,6 +493,6 @@ assert model.decode(ids) == "".join(words)
 ## Adding a new Rust module (e.g. `embedding`)
 
 1. `crates/embedding/` — a normal Rust crate; add it to `[workspace.dependencies]` in `Cargo.toml`.
-2. `crates/kobalos-core/src/embedding.rs` — `#[pyclass]`/`#[pyfunction]` wrappers with a `register(m)` fn; call it from `src/lib.rs`.
-3. `crates/kobalos-core/python/kobalos_core/embedding.py` — re-export from `kobalos_core._native`; add stubs to `_native.pyi`.
-4. `uv sync --reinstall-package kobalos-core`.
+2. `crates/huginn-core/src/embedding.rs` — `#[pyclass]`/`#[pyfunction]` wrappers with a `register(m)` fn; call it from `src/lib.rs`.
+3. `crates/huginn-core/python/huginn_core/embedding.py` — re-export from `huginn_core._native`; add stubs to `_native.pyi`.
+4. `uv sync --reinstall-package huginn-core`.

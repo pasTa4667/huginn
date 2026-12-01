@@ -1,13 +1,13 @@
 # Reviewing and labeling tariff candidates
 
-The [canonical guide](../src/kobalos/tariffs/labeling-guide.md) is packaged with
-`kobalos` and copied verbatim into each local batch as `guide.md`, with its initial
+The [canonical guide](../src/huginn/tariffs/labeling-guide.md) is packaged with
+`huginn` and copied verbatim into each local batch as `guide.md`, with its initial
 SHA-256 recorded in the manifest. Review the batch's copy at checkpoint A before
 labeling; the guide is a draft until you approve it.
 
 ```sh
-uv run kobalos tariffs prepare data/tariffs/sources/<snapshot-id>
-uv run kobalos tariffs prepare --help
+uv run huginn tariffs prepare data/tariffs/sources/<snapshot-id>
+uv run huginn tariffs prepare --help
 ```
 
 The command is offline and never changes the snapshot or generates labels.

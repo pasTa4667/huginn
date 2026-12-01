@@ -14,8 +14,8 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "kobalos",
-    "kobalos-core",
+    "huginn",
+    "huginn-core",
 ]
 
 [[package]]
@@ -652,6 +652,66 @@ wheels = [
 ]
 
 [[package]]
+name = "huginn"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "alembic" },
+    { name = "datasets" },
+    { name = "huggingface-hub" },
+    { name = "huginn-core" },
+    { name = "matplotlib" },
+    { name = "pgvector" },
+    { name = "pillow" },
+    { name = "psycopg", extra = ["binary", "pool"] },
+    { name = "pydantic-settings" },
+    { name = "scikit-learn" },
+    { name = "sqlalchemy" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
+    { name = "torchvision", version = "0.29.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "torchvision", version = "0.29.2+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
+    { name = "transformers" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "alembic", specifier = ">=1.16" },
+    { name = "datasets", specifier = ">=5.1.0" },
+    { name = "huggingface-hub", specifier = ">=2.4.0" },
+    { name = "huginn-core", editable = "crates/huginn-core" },
+    { name = "matplotlib", specifier = ">=3.11.2,<4" },
+    { name = "pgvector", specifier = ">=0.4" },
+    { name = "pillow", specifier = ">=13,<14" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
+    { name = "pydantic-settings", specifier = ">=2.10" },
+    { name = "scikit-learn", specifier = ">=1.9.1,<2" },
+    { name = "sqlalchemy", specifier = ">=2.0" },
+    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.6" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.6", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torchvision", marker = "sys_platform != 'linux'", specifier = ">=0.29.2,<0.30" },
+    { name = "torchvision", marker = "sys_platform == 'linux'", specifier = ">=0.29.2,<0.30", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "transformers", specifier = ">=5.22.2,<6" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.12" },
+]
+
+[[package]]
+name = "huginn-core"
+version = "0.1.0"
+source = { editable = "crates/huginn-core" }
+
+[[package]]
 name = "idna"
 version = "3.20"
 source = { registry = "https://pypi.org/simple" }
@@ -802,66 +862,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/16/45/c37a21ad5c0ab581a93c55ad544721aaa1f0ae94edb29c6a678a23d013e6/kiwisolver-1.5.1-graalpy312-graalpy250_312_native-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:072bdb15a3c19a5b5dbc8f8fb1f4e1884bf4f3507eeb4cc6334401274d37a5c0", size = 194292, upload-time = "2026-08-28T10:28:11.06Z" },
     { url = "https://files.pythonhosted.org/packages/a6/c1/69f00d627949580e43d57af0aa465df46868d7c29801c137a55374101294/kiwisolver-1.5.1-graalpy312-graalpy250_312_native-win_amd64.whl", hash = "sha256:a5a00665d1a0e26763a7338d7e911d4598fbc1d50dd0d6b7919b7dc6c5d6569f", size = 73362, upload-time = "2026-08-28T10:28:12.449Z" },
 ]
-
-[[package]]
-name = "kobalos"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "alembic" },
-    { name = "datasets" },
-    { name = "huggingface-hub" },
-    { name = "kobalos-core" },
-    { name = "matplotlib" },
-    { name = "pgvector" },
-    { name = "pillow" },
-    { name = "psycopg", extra = ["binary", "pool"] },
-    { name = "pydantic-settings" },
-    { name = "scikit-learn" },
-    { name = "sqlalchemy" },
-    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
-    { name = "torchvision", version = "0.29.2", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torchvision", version = "0.29.2+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
-    { name = "transformers" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "alembic", specifier = ">=1.16" },
-    { name = "datasets", specifier = ">=5.1.0" },
-    { name = "huggingface-hub", specifier = ">=2.4.0" },
-    { name = "kobalos-core", editable = "crates/kobalos-core" },
-    { name = "matplotlib", specifier = ">=3.11.2,<4" },
-    { name = "pgvector", specifier = ">=0.4" },
-    { name = "pillow", specifier = ">=13,<14" },
-    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
-    { name = "pydantic-settings", specifier = ">=2.10" },
-    { name = "scikit-learn", specifier = ">=1.9.1,<2" },
-    { name = "sqlalchemy", specifier = ">=2.0" },
-    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.6" },
-    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.6", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torchvision", marker = "sys_platform != 'linux'", specifier = ">=0.29.2,<0.30" },
-    { name = "torchvision", marker = "sys_platform == 'linux'", specifier = ">=0.29.2,<0.30", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "transformers", specifier = ">=5.22.2,<6" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8" },
-    { name = "ruff", specifier = ">=0.12" },
-]
-
-[[package]]
-name = "kobalos-core"
-version = "0.1.0"
-source = { editable = "crates/kobalos-core" }
 
 [[package]]
 name = "mako"

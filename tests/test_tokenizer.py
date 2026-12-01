@@ -1,6 +1,6 @@
 import pytest
 
-from kobalos_core.tokenizer import BpeModel, pre_tokenize_text, train_bpe
+from huginn_core.tokenizer import BpeModel, pre_tokenize_text, train_bpe
 
 
 def test_pre_tokenize_applies_nfkc_and_splits_on_whitespace() -> None:
