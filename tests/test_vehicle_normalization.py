@@ -3,6 +3,7 @@
 import json
 import socket
 import sys
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -33,11 +34,21 @@ def vehicle(path):
 
 @pytest.fixture
 def fake_models(monkeypatch):
+    original_remover = n.create_remover
+
     def predict(run, image):
         return dict(label="right", scores={"left": 0.01, "right": 0.99}, reason="model_class")
 
     monkeypatch.setattr(training, "predict", predict)
+    monkeypatch.setattr(training, "load_run", lambda run: (None, {"run_id": "test"}))
+    monkeypatch.setattr(
+        training,
+        "predict_loaded",
+        lambda model, manifest, path: training.predict(None, path),
+        raising=False,
+    )
     monkeypatch.setattr(n, "create_remover", lambda model: lambda image: image)
+    return original_remover
 
 
 @pytest.mark.parametrize("label", ["left", "right", "unknown"])
@@ -196,6 +207,182 @@ def test_remover_setup_failure_aborts(monkeypatch):
     monkeypatch.setitem(sys.modules, "rembg", SimpleNamespace(new_session=fail, remove=fail))
     with pytest.raises(n.ModelSetupError, match="weight unavailable"):
         n.create_remover("u2net")(Image.new("RGBA", (2, 2)))
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_batch_paths_limits_outcomes_and_model_reuse(
+    tmp_path, monkeypatch, fake_models, sequential
+):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    Image.new("RGB", (40, 30), "red").save(source / "a.jpg")
+    Image.new("RGB", (40, 30), "blue").save(source / "a.png")
+    (source / "nested").mkdir()
+    vehicle(source / "nested/b.png")
+    (source / "nested/c.png").write_bytes(b"corrupt")
+    vehicle(source / "z.png")
+    (source / "ignored.txt").write_text("not an image")
+    loads, sessions = [], []
+    calls = []
+
+    def load(run):
+        loads.append(run)
+        return object(), {"run_id": "test"}
+
+    def predict(model, manifest, path):
+        calls.append(path.relative_to(source).as_posix())
+        return dict(
+            label="unknown" if path.name == "b.png" else "right",
+            scores={"left": 0.1, "right": 0.9},
+            reason="test",
+        )
+
+    def new_session(model, **kwargs):
+        sessions.append(model)
+        return object()
+
+    # Exercise the real lazy-remover wrapper without importing/downloading rembg.
+    monkeypatch.setattr(n, "create_remover", fake_models)
+    monkeypatch.setattr(training, "load_run", load)
+    monkeypatch.setattr(training, "predict_loaded", predict, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "rembg",
+        SimpleNamespace(new_session=new_session, remove=lambda image, **kwargs: image),
+    )
+    result = n.normalize(
+        source, run=tmp_path / "run", output=tmp_path / "out", limit=4, sequential=sequential
+    )
+    assert len(loads) == 1
+    assert sessions == ["u2net"]
+    assert calls == ["a.jpg", "a.png", "nested/b.png", "nested/c.png"]
+    assert [r["status"] for r in result["images"]] == ["exported", "exported", "skipped", "error"]
+    assert (tmp_path / "out/a.jpg.png").exists()
+    assert (tmp_path / "out/a.png.png").exists()
+    assert not (tmp_path / "out/nested/b.png.png").exists()
+    assert result["timing"]["attempted"] == 4
+    assert result["timing"]["errors"] == 1
+
+
+@pytest.mark.parametrize("label", ["right", "unknown", "error"])
+def test_parallel_branches_overlap_and_join(tmp_path, monkeypatch, fake_models, label):
+    source = tmp_path / "car.png"
+    vehicle(source)
+    classify_started, cutout_started, cutout_finished = Event(), Event(), Event()
+    original_cutout = n.prepare_cutout
+
+    def predict(*args):
+        classify_started.set()
+        assert cutout_started.wait(5), "cutout branch did not start concurrently"
+        if label == "error":
+            raise ValueError("bad classifier input")
+        return dict(label=label, scores={"left": 0.1, "right": 0.9}, reason="test")
+
+    def prepare(*args):
+        cutout_started.set()
+        assert classify_started.wait(5), "classification branch did not start concurrently"
+        result = original_cutout(*args)
+        cutout_finished.set()
+        return result
+
+    monkeypatch.setattr(training, "predict_loaded", predict, raising=False)
+    monkeypatch.setattr(n, "prepare_cutout", prepare)
+    result = n.normalize(source, run=tmp_path / "run", output=tmp_path / "out")
+    assert cutout_finished.is_set()
+    assert (
+        result["images"][0]["status"]
+        == {"right": "exported", "unknown": "skipped", "error": "error"}[label]
+    )
+
+
+def test_sequential_unknown_does_not_prepare_background(tmp_path, monkeypatch, fake_models):
+    source = tmp_path / "car.png"
+    vehicle(source)
+    monkeypatch.setattr(
+        training,
+        "predict_loaded",
+        lambda *a: dict(label="unknown", scores={"left": 0.5, "right": 0.5}, reason="score_tie"),
+        raising=False,
+    )
+    monkeypatch.setattr(n, "prepare_cutout", lambda *a: pytest.fail("unnecessary cutout"))
+    result = n.normalize(source, run=tmp_path / "run", output=tmp_path / "out", sequential=True)
+    assert result["images"][0]["status"] == "skipped"
+    assert result["timing"]["per_image_seconds"] == dict(mean=None, min=None, max=None)
+
+
+def test_timing_uses_wall_time_and_successes_only(tmp_path, monkeypatch, fake_models):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    for name in ("a.png", "b.png", "c.png"):
+        vehicle(source / name)
+    (source / "d.png").write_bytes(b"corrupt")
+
+    def predict(model, manifest, path):
+        return dict(
+            label="unknown" if path.name == "c.png" else "right",
+            scores={"left": 0.1, "right": 0.9},
+            reason="test",
+        )
+
+    monkeypatch.setattr(training, "predict_loaded", predict, raising=False)
+    times = iter([0, 10, 12, 20, 24, 30, 31, 40, 43, 50])
+    monkeypatch.setattr(n, "perf_counter", lambda: next(times), raising=False)
+    result = n.normalize(source, run=tmp_path / "run", output=tmp_path / "out")
+    assert [r["elapsed_seconds"] for r in result["images"]] == [2, 4, 1, 3]
+    assert result["timing"] == dict(
+        attempted=4,
+        exported=2,
+        skipped=1,
+        errors=1,
+        per_image_seconds=dict(mean=3, min=2, max=4),
+        total_seconds=50,
+    )
+    disk = json.loads((tmp_path / "out/manifest.json").read_text())
+    assert disk["mode"] == "parallel"
+    assert disk["images"] == result["images"]
+
+
+@pytest.mark.parametrize("reserved", [True, False])
+def test_destination_namespace_conflicts_abort_before_output(tmp_path, fake_models, reserved):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    if reserved:
+        folder = source / "manifest.json"
+    else:
+        vehicle(source / "car.png")
+        folder = source / "car.png.png"
+    folder.mkdir()
+    vehicle(folder / "nested.png")
+    with pytest.raises(ValueError, match="output.*conflict"):
+        n.normalize(source, run=tmp_path / "run", output=tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_cutout_error_keeps_successful_prediction(tmp_path, fake_models, sequential):
+    source = tmp_path / "empty.png"
+    Image.new("RGBA", (20, 20)).save(source)
+    result = n.normalize(
+        source, run=tmp_path / "run", output=tmp_path / "out", sequential=sequential
+    )
+    record = result["images"][0]
+    assert record["status"] == "error"
+    assert "empty foreground mask" in record["reason"]
+    assert record["label"] == "right"
+    assert record["scores"] == {"left": 0.01, "right": 0.99}
+
+
+def test_setup_failure_aborts_before_output(tmp_path, monkeypatch, fake_models):
+    source = tmp_path / "car.png"
+    vehicle(source)
+
+    def fail(run):
+        raise ValueError("invalid run")
+
+    monkeypatch.setattr(training, "load_run", fail)
+    with pytest.raises(ValueError, match="invalid run"):
+        n.normalize(source, run=tmp_path / "run", output=tmp_path / "out")
+    assert not (tmp_path / "out").exists()
 
 
 def test_cli_returns_nonzero_on_image_error(tmp_path, fake_models):

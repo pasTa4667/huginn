@@ -30,22 +30,22 @@ Files: `src/huginn/vehicles/normalization.py`, `src/huginn/cli.py`,
 `tests/test_vehicle_normalization.py`, `pyproject.toml`, `uv.lock`.
 Depends on: plan approval. Scope: medium (five files).
 
-## 2. [ ] Batch normalization with parallel branches and timing
+## 2. [x] Batch normalization with parallel branches and timing
 
 Acceptance:
-- [ ] Accept directories recursively with supported suffixes, sorted relative-path
+- [x] Accept directories recursively with supported suffixes, sorted relative-path
   order and positive `--limit` counting attempts. Preserve relative directories;
   append `.png` to complete filenames to avoid same-stem collisions.
-- [ ] Load classifier once; lazily create at most one rembg session. Share existing
+- [x] Load classifier once; lazily create at most one rembg session. Share existing
   prediction logic via a small extraction, without changing `predict()` results.
   Reuse one two-thread executor for classify/cutout branches per image; join before
   export and before starting another image. Add `--sequential` for comparison.
-- [ ] Record successes, unknown skips and per-file errors in one manifest; continue
+- [x] Record successes, unknown skips and per-file errors in one manifest; continue
   after bad images, return nonzero for errors, abort on startup/config failures.
   Tests cover model reuse, traversal/limits, collisions, mixed outcomes and
   unchanged single-image behaviour. Use events to prove branch overlap and joins,
   including skip/error cleanup, without timing-based assertions.
-- [ ] Add `perf_counter()` per-attempt timings to the manifest and print successful
+- [x] Add `perf_counter()` per-attempt timings to the manifest and print successful
   image mean/min/max, outcome counts and total pipeline wall time. Total includes
   startup, traversal, all attempts, output/manifest writes and executor shutdown;
   excludes uv/Python startup and summary printing. Test with a fake clock,
@@ -64,9 +64,9 @@ Depends on: 1. Scope: medium (four files).
 
 ### Checkpoint: working CLI
 
-- [ ] Single-image and bounded batch tests pass, with no model downloads.
-- [ ] Original-image classification, model reuse and concurrent branch joins pass.
-- [ ] Timing accounting and successful-export aggregates are verified offline.
+- [x] Single-image and bounded batch tests pass, with no model downloads.
+- [x] Original-image classification, model reuse and concurrent branch joins pass.
+- [x] Timing accounting and successful-export aggregates are verified offline.
 
 ## 3. [ ] Document and review a small real-image sample
 
@@ -115,4 +115,22 @@ Depends on: 2 and working-CLI checkpoint. Scope: small.
 - Global Ruff lint/format fail on **pre-existing**
   `scripts/agent_label_vehicle_batch.py:103` (long line and missing final newline),
   confirmed in HEAD. Left unrelated code untouched; no checks suppressed.
-- No real model download or collection export yet.
+- No real model download or collection export during task 1.
+
+### Task 2 — implemented and reviewed
+- RED: eight new checks failed for missing batch/concurrency/timing behaviour.
+  GREEN: 21 normalization checks, then four extra review regression cases.
+- Independent review found a reserved output namespace collision and lost
+  classification metadata on cutout errors. Reproduced all four cases RED;
+  added preflight file/directory conflict checks and retained prediction fields.
+  Follow-up independent review: both resolved, no blockers.
+- Final verification: **25 normalization / 52 focused vehicle / 428 full tests
+  passed** (six existing sklearn warnings). Build, CLI help, diff whitespace and
+  changed-file Ruff lint/format pass. Global Ruff retains only the task-1
+  pre-existing script issue; no suppressions or unrelated edits.
+- Parallel branches are joined before export/next image. Session reuse, sequential
+  comparison, fake-clock aggregates and no-export statistics are tested.
+- Bounded review selection prepared under ignored
+  `data/vehicles/normalized/prototype-review/`: 40 explicitly selected images
+  from four inspected contact sheets, 22 with existing alpha and 18 opaque.
+  Originals/copies hash-verified; selection and hashes recorded locally.
