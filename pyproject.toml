@@ -18,6 +18,7 @@ dependencies = [
     "transformers>=5.22.2,<6",
     "scikit-learn>=1.9.1,<2",
     "matplotlib>=3.11.2,<4",
+    "rembg[cpu]>=2.0.88,<3",
 ]
 
 [project.scripts]

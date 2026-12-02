@@ -4,18 +4,18 @@ Status: **Approved for autonomous implementation with per-task review/commits.**
 Requirements: [SPEC.md](../SPEC.md). Design: [plan.md](plan.md).
 No implementation started. Commit each verified slice; do not process the full collection.
 
-## 1. [ ] Normalize one image through the CLI
+## 1. [x] Normalize one image through the CLI
 
 Deliver `vehicles normalize INPUT --run RUN --output DIR` for one image,
 with `--height 200` and `--model u2net` defaults.
 
 Acceptance:
-- [ ] Add/lock compatible `rembg[cpu]`; check the initial model's licence.
+- [x] Add/lock compatible `rembg[cpu]`; check the initial model's licence.
   Classify the original with existing `predict()`; skip unknowns.
-- [ ] Decode separately at full resolution, preserve actual alpha or use rembg,
+- [x] Decode separately at full resolution, preserve actual alpha or use rembg,
   crop alpha bounds with the spec's margin, mirror left, resize proportionally
   and save RGBA PNG plus settings/outcome manifest. Keep soft shadow alpha.
-- [ ] Test EXIF agreement, original classification input, alpha bypass, left/right/
+- [x] Test EXIF agreement, original classification input, alpha bypass, left/right/
   unknown behaviour, exact height/auto width, empty masks and invalid images.
   Validate options, protect inputs and reject nonempty/overlapping outputs.
 
@@ -101,4 +101,18 @@ Depends on: 2 and working-CLI checkpoint. Scope: small.
 
 ## Execution notes
 
-None yet.
+### Task 1 — implemented and reviewed
+- RED: new focused tests failed importing the not-yet-existing normalization module.
+- GREEN: 13 normalization checks; full suite **416 passed**, six existing sklearn warnings.
+  Build and changed-file Ruff checks pass; CLI help and diff whitespace checked.
+- Independent read-only review: no task-1 blockers. Added session/provider/setup-failure
+  tests in response to its coverage notes. Real segmentation quality remains task 3.
+- Added rembg 2.0.88 / CPU ONNX runtime; no existing locked package versions changed.
+  rembg is MIT; initial u2net/u2netp source project is Apache-2.0:
+  https://github.com/xuebinqin/U-2-Net/blob/master/LICENSE .
+  This does not establish rights to the source car photos or imply every rembg
+  backend is commercially usable; CLI restricts selection to these two local models.
+- Global Ruff lint/format fail on **pre-existing**
+  `scripts/agent_label_vehicle_batch.py:103` (long line and missing final newline),
+  confirmed in HEAD. Left unrelated code untouched; no checks suppressed.
+- No real model download or collection export yet.

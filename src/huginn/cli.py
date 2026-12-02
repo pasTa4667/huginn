@@ -197,6 +197,22 @@ def _vehicles_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def _vehicles_normalize(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.normalization import normalize
+
+    try:
+        result = normalize(
+            args.input, run=args.run, output=args.output, height=args.height, model=args.model
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles normalize: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, allow_nan=False))
+    return int(any(row["status"] == "error" for row in result["images"]))
+
+
 def _vehicles_predict(args: argparse.Namespace) -> int:
     import json
 
@@ -458,6 +474,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vehicle_train.add_argument("--output-root", default="data/vehicles/runs")
     vehicle_train.set_defaults(func=_vehicles_train)
+    vehicle_normalize = vehicles.add_parser(
+        "normalize", help="export a transparent right-facing PNG"
+    )
+    vehicle_normalize.add_argument("input", help="local vehicle image (original is preserved)")
+    vehicle_normalize.add_argument(
+        "--run", required=True, help="existing orientation classifier run"
+    )
+    vehicle_normalize.add_argument("--output", required=True, help="new or empty output directory")
+    vehicle_normalize.add_argument(
+        "--height", type=int, default=200, help="height in pixels (default 200)"
+    )
+    vehicle_normalize.add_argument("--model", choices=["u2net", "u2netp"], default="u2net")
+    vehicle_normalize.set_defaults(func=_vehicles_normalize)
     vehicle_predict = vehicles.add_parser("predict", help="predict one local image offline as JSON")
     vehicle_predict.add_argument("run")
     vehicle_predict.add_argument("--image", required=True)
