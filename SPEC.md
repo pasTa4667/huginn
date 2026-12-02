@@ -1,5 +1,12 @@
 # Spec: Vehicle image orientation classifier
 
+> **Amendment (2026-12-01):** the model now has two classes, `[left, right]`.
+> Images without a clear lateral direction are labeled `excluded` (with an
+> `exclusion_reason`) and kept out of the dataset; `unknown` is returned only as
+> abstention (`low_confidence` / `score_tie`). The always-unknown baseline and
+> unknown-recall target no longer apply. Text below describing a learned
+> `unknown` class is superseded.
+
 Status: **Draft — awaiting user approval.** Implementation, image copying, and labeling have not started.
 
 ## 1. Objective

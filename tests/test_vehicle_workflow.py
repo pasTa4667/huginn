@@ -24,12 +24,12 @@ def test_complete_local_workflow(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(socket.socket, "connect", offline)
     monkeypatch.setattr(socket, "getaddrinfo", offline)
 
-    # Linear features/backbone plus the replaceable three-class head.
+    # Linear features/backbone plus the replaceable two-class head.
     class Tiny(nn.Module):
         def __init__(self):
             super().__init__()
             self.features = nn.Linear(3, 8)
-            self.fc = nn.Linear(8, 3)
+            self.fc = nn.Linear(8, 2)
 
         def forward(self, x):
             return self.fc(self.features(x.mean(dim=(2, 3))).relu())
@@ -57,14 +57,14 @@ def test_complete_local_workflow(tmp_path, monkeypatch, capsys):
     with (batch / "labels.csv").open(newline="") as f:
         rows = list(csv.DictReader(f))
     for i, r in enumerate(rows):
-        label = training.CLASS_ORDER[i % 3]
+        label = ("left", "right", "excluded")[i % 3]
         r.update(
             label=label,
             review_status="reviewed",
             annotator_type="agent",
             annotator_id="synthetic-test",
             annotated_at="2026-01-01T00:00:00Z",
-            unknown_reason="front_rear" if label == "unknown" else "",
+            exclusion_reason="front_rear" if label == "excluded" else "",
             notes="Synthetic fixture.",
         )
     with (batch / "labels.csv").open("w", newline="") as f:
@@ -97,5 +97,5 @@ def test_complete_local_workflow(tmp_path, monkeypatch, capsys):
     report = Path(cli("evaluate", run, "--split", "validation", "--approve-checkpoint-c"))
     data = json.loads((report / "report.json").read_bytes())
     assert data["image_ids"] == splits["validation"]
-    assert len(data["metrics"]) == 4 and sum(data["train_counts"].values()) == len(splits["train"])
+    assert len(data["metrics"]) == 3 and sum(data["train_counts"].values()) == len(splits["train"])
     assert not (ds.parent / ".final-test-evaluations").exists()

@@ -355,19 +355,25 @@ def load_run(run: str | Path) -> tuple[nn.Module, dict]:
     return model.eval(), manifest
 
 
+ABSTAIN = "unknown"
+
+
 def decide(scores: list[float]) -> tuple[str, str]:
-    """Resolve ties before abstention; equality at the fixed threshold passes."""
+    """Answer a direction or abstain; "unknown" is never a trained class.
+
+    Ties abstain before the threshold check; equality at the fixed threshold passes.
+    """
     if (
-        len(scores) != 3
+        len(scores) != len(CLASS_ORDER)
         or not all(math.isfinite(v) and 0 <= v <= 1 for v in scores)
         or not math.isclose(sum(scores), 1.0, abs_tol=1e-6)
     ):
         raise ValueError("invalid softmax scores")
     top = max(scores)
     if scores.count(top) > 1:
-        return "unknown", "score_tie"
+        return ABSTAIN, "score_tie"
     if top < CONFIG["threshold"]:
-        return "unknown", "low_confidence"
+        return ABSTAIN, "low_confidence"
     return CLASS_ORDER[scores.index(top)], "model_class"
 
 

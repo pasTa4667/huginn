@@ -21,7 +21,10 @@ from huginn.visualization.plotting import plot_confusion_matrix
 from .dataset import CLASS_ORDER, _json, _read_bytes, _write_csv, load_dataset
 from .images import MAX_BYTES, decode_image
 from .source import _publish, _safe_absolute, _sha256
-from .training import decide, image_tensor, load_run
+from .training import ABSTAIN, decide, image_tensor, load_run
+
+# Abstention is a prediction-only column: truth is always a direction.
+REPORT_LABELS = (*CLASS_ORDER, ABSTAIN)
 
 
 def _wilson(k, n):
@@ -36,26 +39,34 @@ def _wilson(k, n):
 
 
 def summarize(truth: list[str], labels: list[str]) -> dict:
-    """Add vehicle-specific metrics to the shared fixed-class classification report."""
-    report = build_classification_report(truth, labels, labels=CLASS_ORDER)
+    """Add selective-classification metrics to the shared fixed-class report.
+
+    Accuracy counts abstentions as errors; directional_accuracy is accuracy on
+    answered images and directional_coverage the answered fraction.
+    """
+    if ABSTAIN in truth:
+        raise ValueError("truth labels must be directional")
+    report = build_classification_report(truth, labels, labels=REPORT_LABELS)
+    # The abstain row never has support; its undefined scores are expected.
+    report["warnings"] = [w for w in report["warnings"] if repr(ABSTAIN) not in w]
     matrix = report["confusion_matrix"]
     predicted = [sum(col) for col in zip(*matrix, strict=True)]
     directional = sum(predicted[:2])
-    f1 = [r["f1"] for r in report["per_class"]]
+    f1 = [r["f1"] for r in report["per_class"][:2]]
     report.update(
-        macro_f1=sum(f1) / 3 if None not in f1 else None,
+        macro_f1=sum(f1) / 2 if None not in f1 else None,
         directional_coverage=directional / len(labels) if labels else None,
         directional_accuracy=(matrix[0][0] + matrix[1][1]) / directional if directional else None,
         wilson95={
             "left_precision": _wilson(matrix[0][0], predicted[0]),
             "right_precision": _wilson(matrix[1][1], predicted[1]),
-            "unknown_recall": _wilson(matrix[2][2], sum(matrix[2])),
+            "directional_coverage": _wilson(directional, len(labels)),
         },
     )
     if not directional:
         report["warnings"].append("No directional predictions: conditional accuracy is undefined.")
     if None in f1:
-        report["warnings"].append("Macro-F1 undefined: not all three F1 values are defined.")
+        report["warnings"].append("Macro-F1 undefined: not both F1 values are defined.")
     return report
 
 
@@ -86,7 +97,6 @@ def _predict(model, root, rows, majority):
                     final=label,
                     reason=reason,
                     training_majority=majority,
-                    always_unknown="unknown",
                     **{f"score_{c}": s for c, s in zip(CLASS_ORDER, scores, strict=True)},
                 )
             )
@@ -205,7 +215,7 @@ def evaluate_run(
         predictions = _predict(model, root, [examples[i] for i in ids], majority)
         truth = [p["truth"] for p in predictions]
         metrics = {}
-        for key in ("raw", "final", "training_majority", "always_unknown"):
+        for key in ("raw", "final", "training_majority"):
             report = summarize(truth, [p[key] for p in predictions])
             metrics[key] = report
             fig = plot_confusion_matrix(report, title=f"{key} ({split})")
@@ -228,12 +238,7 @@ def evaluate_run(
                 majority_class=majority,
                 majority_rule="most frequent train label; ties use fixed class order",
                 raw_rule="argmax; first class wins ties",
-                unknown_counts=dict(
-                    raw_argmax=sum(p["raw"] == "unknown" for p in predictions),
-                    learned=sum(
-                        p["final"] == "unknown" and p["reason"] == "model_class"
-                        for p in predictions
-                    ),
+                abstentions=dict(
                     low_confidence=reasons["low_confidence"],
                     score_tie=reasons["score_tie"],
                 ),

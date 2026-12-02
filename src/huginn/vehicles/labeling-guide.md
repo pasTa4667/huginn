@@ -1,12 +1,16 @@
-# Vehicle nose direction — labeling guide v1
+# Vehicle nose direction — labeling guide v2
 
 Inspect the EXIF-corrected, white-composited image, not its filename or logo.
+The model has two classes; uncertainty is handled by abstention at inference,
+not by a trained "unknown" class.
 - `left` / `right`: one dominant vehicle with a confidently inferable nose
   pointing toward that image edge. Side and three-quarter views qualify; rear
-  three-quarter views qualify only when the nose direction is clear.
-- `unknown`: no confidently inferable lateral direction. Record one reason:
-  `front_rear`, `ambiguous_crop`, `multiple_vehicles`, `no_vehicle`, or
-  `insufficient_evidence`. Never use unknown to mean not yet reviewed.
+  three-quarter views qualify only when the nose direction is clear. Label the
+  image as displayed, even if it is a mirrored copy.
+- `excluded`: reviewed, but no confidently inferable lateral direction. Record
+  one `exclusion_reason`: `front_rear`, `ambiguous_crop`, `multiple_vehicles`,
+  `no_vehicle`, or `insufficient_evidence`. Excluded rows stay in the batch
+  record but are not frozen into the dataset. Never use it for unreviewed rows.
 - Corrupt, unsupported, oversized and multiframe images are technical exclusions.
   Do not guess unreviewable images or create labels to reach a class quota.
 
@@ -35,7 +39,7 @@ all decodable dimensions in that pool are retained. No full-collection perceptua
 search or identity inference is performed. White padding preserves aspect ratio.
 Pixel equality is measured on the normalized 224-square RGB display, not original
 resolution. Similarity can miss resized/cropped variants or flag unrelated cars.
-Record residual leakage risk. Target about 600 reviewed examples (~200/class),
-but present actual counts and discuss scarce classes rather than invent labels.
+Record residual leakage risk. Target about 1000 reviewed examples (at least
+50 per class), present actual counts and exclusions rather than invent labels.
 Review class counts, exclusions, duplicate decisions and representative images
 with the user before freezing. Assistant annotation is not checkpoint approval.

@@ -38,7 +38,7 @@ LABEL_FIELDS = (
     "annotator_type",
     "annotator_id",
     "annotated_at",
-    "unknown_reason",
+    "exclusion_reason",
     "notes",
     "duplicate_group",
 )
@@ -296,7 +296,13 @@ def prepare_candidates(
     return destination
 
 
-CLASS_ORDER = ("left", "right", "unknown")
+CLASS_ORDER = ("left", "right")
+# Reviewed images without a learnable lateral direction are excluded, not a class;
+# at inference, uncertainty is handled by abstention (see training.decide).
+EXCLUDED = "excluded"
+EXCLUSION_REASONS = frozenset(
+    {"front_rear", "ambiguous_crop", "multiple_vehicles", "no_vehicle", "insufficient_evidence"}
+)
 SPLIT_FRACTIONS = {"train": 0.70, "validation": 0.15, "test": 0.15}
 HOLDOUT_ROOT = Path("data/vehicles/datasets/.holdouts")
 MAX_METADATA_BYTES = 128 * 1024 * 1024
@@ -458,7 +464,7 @@ def _validate_batch(batch):
         hashes.append((_dhash(preview), _dhash(preview.transpose(Image.Transpose.FLIP_LEFT_RIGHT))))
         if (
             label["review_status"] != "reviewed"
-            or label["label"] not in CLASS_ORDER
+            or label["label"] not in (*CLASS_ORDER, EXCLUDED)
             or label["annotator_type"] not in {"human", "agent"}
             or not label["annotator_id"].strip()
             or not label["notes"].strip()
@@ -466,18 +472,11 @@ def _validate_batch(batch):
         ):
             raise ValueError("unreviewed/invalid label, annotation provenance or group")
         _utc_time(label["annotated_at"])
-        reasons = {
-            "front_rear",
-            "ambiguous_crop",
-            "multiple_vehicles",
-            "no_vehicle",
-            "insufficient_evidence",
-        }
-        if label["label"] == "unknown":
-            if label["unknown_reason"] not in reasons:
-                raise ValueError("invalid unknown reason")
-        elif label["unknown_reason"]:
-            raise ValueError("directional label cannot have an unknown reason")
+        if label["label"] == EXCLUDED:
+            if label["exclusion_reason"] not in EXCLUSION_REASONS:
+                raise ValueError("invalid exclusion reason")
+        elif label["exclusion_reason"]:
+            raise ValueError("directional label cannot have an exclusion reason")
     exclusions = _csv_rows(
         inputs["exclusions.csv"], ("image_id", "path", "sha256", "reason"), "exclusions.csv"
     )
@@ -501,7 +500,12 @@ def _validate_batch(batch):
     if len(seen) != manifest["attempted"]:
         raise ValueError("candidate/exclusion count mismatch")
     _validate_pairs(inputs["duplicate_review.csv"], labels, _duplicate_pairs(candidates, hashes))
-    examples = [{**candidate, **label} for candidate, label in zip(candidates, labels, strict=True)]
+    # Reviewed exclusions stay in the batch record but never enter the dataset.
+    examples = [
+        {**candidate, **label}
+        for candidate, label in zip(candidates, labels, strict=True)
+        if label["label"] != EXCLUDED
+    ]
     return inputs, manifest, snapshot, examples
 
 
@@ -770,6 +774,7 @@ def freeze_dataset(
                     "test_inherited": inherited is not None or pinned != proposed,
                 },
                 "counts": counts,
+                "review_excluded": preparation["eligible"] - len(examples),
                 "split_deviations": {
                     name: {
                         c: counts[name]["classes"][c]

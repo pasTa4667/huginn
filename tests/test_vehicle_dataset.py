@@ -228,7 +228,7 @@ def test_bounds_and_publication_failure(snapshot, tmp_path, monkeypatch):
 
 @pytest.fixture
 def reviewed_batch(tmp_path, monkeypatch):
-    """Seventy-two independent images/class, with one cross-label vehicle group."""
+    """Seventy-two independent images/class plus 72 reviewed exclusions, one cross-label group."""
     monkeypatch.setattr(dataset, "HOLDOUT_ROOT", tmp_path / "holdouts", raising=False)
     root = tmp_path / "original"
     root.mkdir()
@@ -241,12 +241,12 @@ def reviewed_batch(tmp_path, monkeypatch):
     labels = rows(batch / "labels.csv")
     for index, row in enumerate(labels):
         row.update(
-            label=("left", "right", "unknown")[index % 3],
+            label=("left", "right", "excluded")[index % 3],
             review_status="reviewed",
             annotator_type="agent",
             annotator_id="synthetic-test-session",
             annotated_at="2026-01-01T00:00:00+00:00",
-            unknown_reason="front_rear" if index % 3 == 2 else "",
+            exclusion_reason="front_rear" if index % 3 == 2 else "",
             notes="Synthetic fixture, not a visual annotation.",
         )
     labels[1]["duplicate_group"] = labels[0]["duplicate_group"]
@@ -285,13 +285,15 @@ def test_freeze_is_self_contained_grouped_and_reproducible(reviewed_batch, tmp_p
     manifest = json.loads((first / "manifest.json").read_text())
     assert splits == json.loads((second / "splits.json").read_text())
     assert manifest["holdout"] == json.loads((second / "manifest.json").read_text())["holdout"]
-    assert manifest["class_order"] == ["left", "right", "unknown"]
+    assert manifest["class_order"] == ["left", "right"]
+    assert manifest["review_excluded"] == 72
     assert manifest["review"]["checkpoint_a_approved"] is True
     assert manifest["review"]["checkpoint_b_approved"] is False
     assert manifest["split_settings"]["fractions"] == dict(train=0.70, validation=0.15, test=0.15)
     assert manifest["split_settings"]["seed"] == 42
     assert manifest["split_deviations"]
-    assert len(examples) == 216
+    assert len(examples) == 144
+    assert all(r["label"] != "excluded" for r in examples)
     by_id = {r["image_id"]: r for r in examples}
     groups = {name: {by_id[i]["duplicate_group"] for i in ids} for name, ids in splits.items()}
     assert not groups["train"] & (groups["test"] | groups["validation"])
@@ -319,7 +321,7 @@ def test_freeze_is_self_contained_grouped_and_reproducible(reviewed_batch, tmp_p
     }
     shutil.rmtree(source._safe_absolute(snap))
     shutil.rmtree(reviewed_batch)
-    assert len(dataset.load_dataset(first)["examples"]) == 216
+    assert len(dataset.load_dataset(first)["examples"]) == 144
 
 
 def test_freeze_requires_approval_before_reading(tmp_path, capsys):
@@ -367,7 +369,7 @@ def test_freeze_rejects_invalid_review(reviewed_batch, tmp_path, attack):
         "context": ("sha256", "0" * 64),
         "authorship": ("annotator_id", ""),
         "time": ("annotated_at", "2026-01-01"),
-        "reason": ("unknown_reason", "invented"),
+        "reason": ("exclusion_reason", "invented"),
         "group": ("duplicate_group", "separate"),
         "traversal": ("path", "../outside.png"),
     }
@@ -407,9 +409,9 @@ def test_freeze_rejects_invalid_review(reviewed_batch, tmp_path, attack):
 
 
 def test_readiness_does_not_split_groups_or_lower_minima(reviewed_batch, tmp_path):
-    labels = rows(reviewed_batch / "labels.csv")
+    labels = [r for r in rows(reviewed_batch / "labels.csv") if r["label"] != "excluded"]
     with pytest.raises(ValueError, match="50"):
-        dataset.assign_splits(labels[:149])
+        dataset.assign_splits(labels[:99])
     for row in labels:
         row["duplicate_group"] = row["label"]
     with pytest.raises(ValueError, match="readiness"):
@@ -633,9 +635,12 @@ def test_pin_concurrency_inherits_existing_winner(reviewed_batch, tmp_path, monk
     monkeypatch.setattr(dataset, "_prior_holdout", lambda *args: None)
     values = rows(reviewed_batch / "labels.csv")
     # Change class-to-ID distribution so a fresh stratifier proposes different test content.
-    for i, row in enumerate(values):
-        row["label"] = ("unknown", "right", "left")[i % 3]
-        row["unknown_reason"] = "front_rear" if row["label"] == "unknown" else ""
+    # Keep the same included content (excluded rows unchanged) but reshuffle directions.
+    directional = [row for row in values if row["label"] != "excluded"]
+    for i, row in enumerate(directional):
+        row["label"] = ("left", "right")[i // 2 % 2]
+    fresh = dataset.assign_splits(directional)["test"]
+    assert fresh != json.loads((first / "splits.json").read_text())["test"]
     (reviewed_batch / "labels.csv").unlink()
     dataset._write_csv(reviewed_batch / "labels.csv", dataset.LABEL_FIELDS, values)
     second = freeze(reviewed_batch, tmp_path)

@@ -322,8 +322,10 @@ ledger tampering. Existing run/dataset files and prior reports are not changed.
 
 ## Vehicle orientation experiment
 
-The local vehicle experiment labels the nose direction as `left`, `right`, or
-`unknown`; unreviewed images are not unknown examples. Import makes independent,
+The local vehicle experiment classifies the nose direction as `left` or `right`.
+There is no trained `unknown` class: reviewed images without a clear lateral
+direction are labeled `excluded` (with a reason) and kept out of the dataset, and
+the model abstains with `unknown` at inference when unsure. Import makes independent,
 verified byte copies, and preparation uses only that local snapshot:
 
 ```sh
@@ -333,7 +335,7 @@ uv run huginn vehicles freeze --help
 ```
 
 Visually review the numbered sheets using the copied labeling guide. Complete
-labels, annotation provenance, unknown reasons and duplicate decisions; connect
+labels, annotation provenance, exclusion reasons and duplicate decisions; connect
 same-vehicle/photo/mirrored variants into reviewed duplicate groups. Agent labels
 are not independently audited human ground truth. **Stop for user checkpoint A
 approval** of the actual batch before running:
@@ -380,9 +382,10 @@ lowest mean validation cross-entropy, not necessarily the last epoch.
 
 Prediction requires just this trusted run and the new image. Input is EXIF-corrected
 RGB with white padding, no crop or flip, and ImageNet normalization. JSON includes
-all three softmax scores. `model_class` can mean a learned `unknown`;
-`low_confidence` (top score below 0.60) and `score_tie` are abstentions. Invalid
-images fail instead. Scores are not calibrated correctness probabilities.
+both softmax scores. `unknown` is only ever an abstention: `low_confidence` (top
+score below 0.60) or `score_tie`. Invalid images fail instead. Scores are not
+calibrated correctness probabilities; tune the threshold on validation coverage
+versus directional accuracy.
 After separate checkpoint C approval, evaluate the selected run on validation:
 
 ```sh
@@ -390,42 +393,18 @@ UV_OFFLINE=1 MPLBACKEND=Agg uv run huginn vehicles evaluate "$RUN" \
   --split validation --approve-checkpoint-c
 ```
 
-The report contains final and raw confusion matrices, both baselines, predictions
-and validation-only error sheets. A relocated `--dataset` must match the recorded
+The report contains final (with an abstain column) and raw confusion matrices,
+the train-majority baseline, directional coverage/accuracy, predictions and
+validation-only error sheets. A relocated `--dataset` must match the recorded
 manifest SHA-256. The final test needs **separate explicit approval**; it is not
 part of normal verification. See the [review and backup guide](docs/vehicle-labeling-guide.md).
 
-### Recorded Commons experiment (validation only)
+### Earlier three-class experiment
 
-Under `data/vehicles/`, the approved freeze used
-`labeling/20261127T131720.844909Z-066c865915704c519bebfe58d34541de` from
-`sources/20261127T131715.430572Z-3833ff8e08bf4a448ac85df0dbafdff1`.
-To inspect existing results without refreezing, retraining or reevaluating:
-
-```sh
-DATASET=data/vehicles/datasets/20261127T140956.939262Z-0f34bdfef7a248bd9b0f5bc575502253
-RUN=data/vehicles/runs/20261130T105747.349350Z-f571da5aba5d4af38f56bcb1a5c16a91
-REPORT=data/vehicles/reports/20261130T112132.474411Z-0ef3d20163d545e5aabf6be2facece3c
-uv run --offline python -m json.tool "$REPORT/report.json"
-uv run --offline huginn vehicles predict "$RUN" --image data/vehicles/checkpoint-c-0lvJTAOY/demo-78448745.jpg
-```
-
-Epoch 7 of 10 had the lowest validation loss. On 90 validation images (30/class,
-82 groups), the final decision was correct on **52/90 (57.8%)** vs **30/90** for
-both the train-majority (`left`, by tie-break) and always-unknown baselines.
-Raw argmax accuracy was 74.4%. At the fixed 0.60 threshold, **31 abstentions**
-joined 26 learned unknowns (zero score ties); only 33 images received a direction,
-25 correctly. Directional coverage was 36.7%. Targets are for the final decision:
-
-| Metric | Result | Target |
-|---|---:|---:|
-| Left precision | 11/13 (84.6%) | ≥90% — missed |
-| Right precision | 14/20 (70.0%) | ≥90% — missed |
-| Unknown recall | 27/30 (90.0%) | ≥80% — met |
-| Macro-F1 | 0.564 | ≥0.85 — missed |
-
-The report gives image-level Wilson intervals; they do not adjust for correlation
-within vehicle groups. No threshold adjustment, tuning or final-test use followed.
+An earlier `left`/`right`/`unknown` run on 600 Wikimedia Commons images reached
+74.4% raw validation accuracy but was not representative of supplier images; its
+artifacts were removed. The current workflow uses supplier images from
+`ac-assets/public/vehicles` and two classes.
 
 ## Generic classification reports
 

@@ -16,7 +16,7 @@ class Tiny(nn.Module):
     def __init__(self):
         super().__init__()
         self.features = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.BatchNorm2d(3), nn.Flatten())
-        self.fc = nn.Linear(3, 3)
+        self.fc = nn.Linear(3, 2)
 
     def forward(self, x):
         return self.fc(self.features(x))
@@ -44,7 +44,7 @@ def dataset(tmp_path, monkeypatch):
                 dict(
                     path=name,
                     image_id=name,
-                    label=t.CLASS_ORDER[i % 3],
+                    label=t.CLASS_ORDER[i % 2],
                     sha256=hashlib.sha256(path.read_bytes() if path.exists() else b"").hexdigest(),
                 )
             )
@@ -62,11 +62,10 @@ def dataset(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "scores,expected",
     [
-        ([0.60, 0.2, 0.2], ("left", "model_class")),
-        ([0.2, 0.61, 0.19], ("right", "model_class")),
-        ([0.19, 0.2, 0.61], ("unknown", "model_class")),
-        ([0.3, 0.31, 0.39], ("unknown", "low_confidence")),
-        ([0.49, 0.49, 0.02], ("unknown", "score_tie")),
+        ([0.60, 0.40], ("left", "model_class")),
+        ([0.39, 0.61], ("right", "model_class")),
+        ([0.41, 0.59], ("unknown", "low_confidence")),
+        ([0.5, 0.5], ("unknown", "score_tie")),
     ],
 )
 def test_decision(scores, expected):
@@ -74,7 +73,7 @@ def test_decision(scores, expected):
 
 
 @pytest.mark.parametrize(
-    "scores", [[float("nan"), 0, 1], [float("inf"), 0, 1], [1.1, 0, -0.1], [0.1, 0.1, 0.1], [1]]
+    "scores", [[float("nan"), 1], [float("inf"), 0], [1.1, -0.1], [0.1, 0.1], [0.2, 0.2, 0.6], [1]]
 )
 def test_invalid_scores(scores):
     with pytest.raises(ValueError):
@@ -236,8 +235,8 @@ def test_pretrained_cache_verified_before_deserialization(tmp_path, monkeypatch)
 
 def test_validation_is_example_weighted():
     batches = [
-        (torch.tensor([[3.0, 1.0, 0.0], [1.0, 3.0, 0.0]]), torch.tensor([0, 1])),
-        (torch.tensor([[0.0, 0.0, 3.0]]), torch.tensor([1])),
+        (torch.tensor([[3.0, 1.0], [1.0, 3.0]]), torch.tensor([0, 1])),
+        (torch.tensor([[3.0, 0.0]]), torch.tensor([1])),
     ]
     expected = nn.functional.cross_entropy(
         torch.cat([x for x, _ in batches]), torch.tensor([0, 1, 1])

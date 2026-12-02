@@ -19,7 +19,7 @@ def digest(path):
 
 class Left(nn.Module):
     def forward(self, x):
-        return torch.tensor([3.0, 1.0, 0.0]).expand(len(x), -1)
+        return torch.tensor([3.0, 1.0]).expand(len(x), -1)
 
 
 @pytest.fixture
@@ -76,15 +76,22 @@ def inputs(tmp_path, monkeypatch):
 
 
 def test_metrics():
-    report = e.summarize(
-        ["left", "right", "unknown", "unknown"], ["left", "left", "unknown", "right"]
-    )
+    report = e.summarize(["left", "right", "left", "right"], ["left", "left", "unknown", "right"])
+    assert report["labels"] == ["left", "right", "unknown"]
+    assert report["confusion_matrix"][2] == [0, 0, 0]
     assert report["accuracy"] == 0.5 and report["directional_coverage"] == 0.75
-    assert report["directional_accuracy"] == pytest.approx(1 / 3)
-    assert report["macro_f1"] == pytest.approx((2 / 3 + 0 + 2 / 3) / 3)
+    assert report["directional_accuracy"] == pytest.approx(2 / 3)
+    assert report["macro_f1"] == pytest.approx((1 / 2 + 2 / 3) / 2)
     assert report["wilson95"]["left_precision"] == pytest.approx([0.09453, 0.90547], abs=1e-4)
-    assert report["wilson95"]["unknown_recall"] == pytest.approx([0.09453, 0.90547], abs=1e-4)
-    undefined = e.summarize(["unknown"], ["unknown"])
+    assert (
+        report["wilson95"]["directional_coverage"][0]
+        < 0.75
+        < report["wilson95"]["directional_coverage"][1]
+    )
+    assert not any("unknown" in w for w in report["warnings"])
+    with pytest.raises(ValueError, match="directional"):
+        e.summarize(["unknown"], ["left"])
+    undefined = e.summarize(["left"], ["unknown"])
     assert undefined["macro_f1"] is None
     assert undefined["directional_coverage"] == 0 and undefined["directional_accuracy"] is None
     assert undefined["wilson95"]["right_precision"] is None and undefined["warnings"]
@@ -125,21 +132,17 @@ def test_validation_report(inputs, tmp_path, monkeypatch):
     assert r["majority_class"] == "left" and r["train_counts"] == {
         "left": 1,
         "right": 1,
-        "unknown": 1,
     }
-    raw, final, majority, unknown = [
-        r["metrics"][name] for name in ("raw", "final", "training_majority", "always_unknown")
-    ]
-    assert raw == final == majority and final["accuracy"] == pytest.approx(1 / 3)
-    assert unknown["directional_accuracy"] is None and unknown["accuracy"] == pytest.approx(1 / 3)
+    raw, final, majority = [r["metrics"][name] for name in ("raw", "final", "training_majority")]
+    assert set(r["metrics"]) == {"raw", "final", "training_majority"}
+    assert raw == final == majority and final["accuracy"] == pytest.approx(1 / 2)
     assert matrices == [
         raw["confusion_matrix"],
         final["confusion_matrix"],
         majority["confusion_matrix"],
-        unknown["confusion_matrix"],
     ]
     assert list(path.glob("validation-errors-*.png"))
-    assert len(list(csv.DictReader((path / "predictions.csv").open()))) == 3
+    assert len(list(csv.DictReader((path / "predictions.csv").open()))) == 2
     assert m["split"] == "validation" and not m["approvals"]["final_test"] and not ledger.exists()
     assert m["file_sha256"] == {
         p.name: digest(p) for p in path.iterdir() if p.name != "manifest.json"
@@ -176,7 +179,7 @@ def test_canonical_reservation_before_inference(inputs, tmp_path, monkeypatch, i
         assert (ledger / ("a" * 64 + ".json")).is_file()
         if interrupted:
             raise RuntimeError("interrupted")
-        return torch.tensor([1.0, 3.0, 0.0]).expand(len(x), -1)
+        return torch.tensor([1.0, 3.0]).expand(len(x), -1)
 
     monkeypatch.setattr(Left, "forward", forward)
 
@@ -214,14 +217,15 @@ def test_abstention_and_argmax_are_not_conflated(inputs, tmp_path, monkeypatch):
     run, _, _ = inputs
 
     def forward(self, x):
-        return torch.tensor([[0.0, 0.0, 3.0], [0.2, 0.1, 0.0], [2.0, 2.0, 0.0]])
+        return torch.tensor([[0.2, 0.0], [2.0, 2.0]])
 
     monkeypatch.setattr(Left, "forward", forward)
     path = e.evaluate_run(run, approve_checkpoint_c=True, output_root=tmp_path / "out")
     report = json.loads((path / "report.json").read_bytes())
-    assert report["unknown_counts"] == dict(raw_argmax=1, learned=1, low_confidence=1, score_tie=1)
+    assert report["abstentions"] == dict(low_confidence=1, score_tie=1)
+    assert report["metrics"]["final"]["directional_coverage"] == 0
     assert report["metrics"]["final"]["directional_accuracy"] is None
-    assert report["metrics"]["raw"]["directional_coverage"] == pytest.approx(2 / 3)
+    assert report["metrics"]["raw"]["directional_coverage"] == 1
 
 
 def test_plot_failure_discards_staged_report(inputs, tmp_path, monkeypatch):
