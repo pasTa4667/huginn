@@ -406,6 +406,52 @@ An earlier `left`/`right`/`unknown` run on 600 Wikimedia Commons images reached
 artifacts were removed. The current workflow uses supplier images from
 `ac-assets/public/vehicles` and two classes.
 
+## Vehicle image normalization (prototype)
+
+Reuse an existing orientation `$RUN`; no retraining is needed:
+
+```sh
+uv run huginn vehicles normalize path/to/images --run "$RUN" \
+  --output data/vehicles/normalized/demo --height 200 --limit 40
+
+# Compare the same inputs without parallel classification/background removal.
+uv run huginn vehicles normalize path/to/images --run "$RUN" \
+  --output data/vehicles/normalized/demo-sequential --limit 40 --sequential
+```
+
+INPUT may be one PNG/JPEG/WebP or a directory (recursive, sorted paths).
+Images face **right** via horizontal mirroring, which also reverses lettering.
+Height defaults to **200 px**, including retained shadow/margin; width follows the
+cropped aspect ratio. Unknown orientations are skipped. Originals stay untouched.
+Output must be a separate new/empty directory. Relative paths are retained with
+`.png` appended to the original filename, plus a `manifest.json` of outcomes.
+Per-image errors continue the batch but give a nonzero exit; setup failures abort.
+
+The original goes to the existing classifier while a second thread prepares the
+full-resolution cutout. Existing transparency bypasses rembg; opaque images use
+an explicitly selected local CPU model (`--model u2net`, or lighter `u2netp`).
+Models load at most once per invocation. Weights download on first opaque input;
+images are not uploaded. [rembg](https://github.com/danielgatis/rembg) is MIT;
+[U-2-Net](https://github.com/xuebinqin/U-2-Net/blob/master/LICENSE) is Apache-2.0.
+Other rembg backends are deliberately not exposed by this prototype.
+
+**Timing:** stdout reports successful-image mean/min/max seconds, outcome counts,
+and total pipeline wall time. Per-attempt elapsed seconds are in the manifest.
+Total includes lazy imports/model startup, traversal, skipped/failed work, PNG and
+manifest writes, and thread cleanup; it excludes uv/Python startup and printing
+that summary. Per-image timing excludes shared classifier startup, but the first
+opaque image can include rembg initialization/download. Redirect stdout to a file
+outside the output directory to retain the summary; compare cached-weight runs.
+Empty exports report null mean/min/max. Parallel is not necessarily faster on CPU.
+
+**Quality gate:** soft alpha is retained, but this does not guarantee shadows.
+In the initial 40-image review, rembg removed some opaque-image shadows, while
+some nominally transparent inputs retained white backgrounds/halos in dark mode.
+The prototype is operational, **not approved for bulk website assets**. Inspect
+cutouts on light/dark backgrounds before expanding processing. Review images and
+results are under `data/vehicles/normalized/prototype-review/`; tracked findings
+and timing are in [tasks/todo.md](tasks/todo.md).
+
 ## Generic classification reports
 
 `build_classification_report()` works with ordinary integer or string labels,

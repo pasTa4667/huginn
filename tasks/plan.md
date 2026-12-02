@@ -1,8 +1,9 @@
 # Plan: Vehicle image normalization prototype
 
-Status: **Approved for autonomous implementation with review after each task.**
+Status: **Implementation complete; sample quality gate blocked.**
 Requirements: [SPEC.md](../SPEC.md). Checklist: [todo.md](todo.md).
-Implement in dependency order; stop for questions or inadequate sample quality.
+All three tasks executed and reviewed; see todo.md for verification and sample
+quality blockers. Stop for user decision before more processing or algorithm changes.
 
 ## Design and dependencies
 

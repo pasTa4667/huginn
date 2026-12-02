@@ -1,6 +1,6 @@
 # Spec: Vehicle image normalization prototype
 
-Status: **Spec and plan approved; autonomous implementation authorized.**
+Status: **Implemented; sample quality blocked pending user decision.**
 Replaces the completed classifier specification at the user's request. Existing
 classifier code, weights, datasets and preprocessing remain unchanged.
 
