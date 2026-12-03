@@ -7,7 +7,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from huginn.cli import main
 from huginn.vehicles import normalization as n
@@ -121,6 +121,71 @@ def test_opaque_calls_remover_full_resolution(tmp_path, monkeypatch, fake_models
         # Lanczos may blend the two-pixel margin when downsampling.
         assert image.getchannel("A").getextrema()[0] < 5
         assert image.getchannel("A").getextrema()[1] == 255
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("padding", [0, 5])
+@pytest.mark.parametrize("corner_alpha", [0, 254])
+def test_white_matte_with_partial_alpha_calls_remover_once(
+    tmp_path, monkeypatch, fake_models, sequential, padding, corner_alpha
+):
+    source = tmp_path / "car.png"
+    original = Image.new("RGBA", (80, 60), (255, 255, 255, 0))
+    original.paste((248, 249, 250, 255), (padding, padding, 80 - padding, 60 - padding))
+    # Three white sides are enough; the top need not be a clean white edge.
+    original.paste((70, 70, 70, 255), (padding, padding, 80 - padding, padding + 1))
+    original.paste((0, 0, 200, 255), (20, 15, 60, 45))
+    original.putpixel((padding, padding), (255, 255, 255, corner_alpha))
+    original.save(source)
+    before = source.read_bytes()
+    cutout = vehicle(tmp_path / "cutout.png")
+    calls = []
+
+    def remove(image):
+        calls.append(image)
+        assert image.size == original.size
+        assert image.tobytes() == original.tobytes()
+        return cutout
+
+    monkeypatch.setattr(n, "create_remover", lambda model: remove)
+    result = n.normalize(
+        source, run=tmp_path / "run", output=tmp_path / "out", height=22, sequential=sequential
+    )
+    record = result["images"][0]
+    assert record["status"] == "exported"
+    assert record["alpha_source"] == "rembg"
+    assert len(calls) == 1
+    with Image.open(record["output"]) as actual:
+        assert actual.tobytes() == cutout.crop((6, 3, 34, 25)).tobytes()
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["white_car", "soft_white", "two_white_sides"])
+def test_usable_alpha_is_preserved_without_removal(tmp_path, kind):
+    source = tmp_path / "car.png"
+    original = Image.new("RGBA", (80, 60), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(original)
+    draw.ellipse((10, 10, 70, 45), fill="white")
+    draw.ellipse((15, 40, 65, 53), fill=(0, 0, 0, 64))
+    if kind == "soft_white":
+        # Bright, visible soft pixels are not an opaque background rectangle.
+        original.paste((255, 255, 255, 128), (0, 0, 80, 5))
+    elif kind == "two_white_sides":
+        original.paste("white", (0, 0, 80, 1))
+        original.paste("white", (0, 59, 80, 60))
+    original.save(source)
+
+    def remove(image):
+        pytest.fail("usable alpha/shadow should bypass background removal")
+
+    actual, alpha_source = n.prepare_cutout(source, remove)
+    left, top, right, bottom = original.getchannel("A").getbbox()
+    expected = original.crop(
+        (max(0, left - 2), max(0, top - 2), min(80, right + 2), min(60, bottom + 2))
+    )
+    assert alpha_source == "existing"
+    assert actual.tobytes() == expected.tobytes()
+    assert 64 in actual.getchannel("A").tobytes()
 
 
 def test_exif_applied_before_removal(tmp_path, monkeypatch, fake_models):

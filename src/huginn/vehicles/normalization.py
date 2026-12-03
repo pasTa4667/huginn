@@ -57,10 +57,33 @@ def decode_full(path: Path) -> Image.Image:
             return ImageOps.exif_transpose(image).convert("RGBA")
 
 
+def _has_white_matte(image: Image.Image) -> bool:
+    """Detect a near-opaque white rectangle, not general edge/shadow contamination."""
+    # Inspect the near-opaque bounds so transparent padding/soft edges don't hide
+    # a matte. This threshold is for detection only; never binarize output alpha.
+    bounds = image.getchannel("A").point(lambda a: 255 if a >= 245 else 0).getbbox()
+    if bounds is None:
+        return False
+    left, top, right, bottom = bounds
+    sides = (
+        (left, top, right, top + 1),
+        (left, bottom - 1, right, bottom),
+        (left, top, left + 1, bottom),
+        (right - 1, top, right, bottom),
+    )
+    white_sides = 0
+    for box in sides:
+        edge = image.crop(box)
+        # All RGBA channels must be >=245: hidden white RGB is not a matte.
+        white = sum(min(pixel) >= 245 for pixel in edge.get_flattened_data())
+        white_sides += white >= 0.8 * edge.width * edge.height
+    return white_sides >= 3
+
+
 def prepare_cutout(path: Path, remove_background) -> tuple[Image.Image, str]:
     image = decode_full(path)
     alpha_source = "existing"
-    if image.getchannel("A").getextrema()[0] == 255:
+    if image.getchannel("A").getextrema()[0] == 255 or _has_white_matte(image):
         image = remove_background(image).convert("RGBA")
         alpha_source = "rembg"
     bounds = image.getchannel("A").getbbox()

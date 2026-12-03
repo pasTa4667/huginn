@@ -428,8 +428,13 @@ Output must be a separate new/empty directory. Relative paths are retained with
 Per-image errors continue the batch but give a nonzero exit; setup failures abort.
 
 The original goes to the existing classifier while a second thread prepares the
-full-resolution cutout. Existing transparency bypasses rembg; opaque images use
-an explicitly selected local CPU model (`--model u2net`, or lighter `u2netp`).
+full-resolution cutout. Existing transparency normally bypasses rembg; opaque
+images and detected white mattes use an explicitly selected local CPU model
+(`--model u2net`, or lighter `u2netp`). The conservative matte check looks for
+near-opaque near-white pixels (RGBA channels >=245) covering at least 80% of
+three sides of the near-opaque bounds, including inside transparent padding.
+It routes the original through rembg once, not through a second export pass.
+This is not a general transparency validator or halo/shadow cleanup.
 Models load at most once per invocation. Weights download on first opaque input;
 images are not uploaded. [rembg](https://github.com/danielgatis/rembg) is MIT;
 [U-2-Net](https://github.com/xuebinqin/U-2-Net/blob/master/LICENSE) is Apache-2.0.
@@ -450,7 +455,11 @@ some nominally transparent inputs retained white backgrounds/halos in dark mode.
 The prototype is operational, **not approved for bulk website assets**. Inspect
 cutouts on light/dark backgrounds before expanding processing. Review images and
 results are under `data/vehicles/normalized/prototype-review/`; tracked findings
-and timing are in [tasks/todo.md](tasks/todo.md).
+and timing are in [tasks/todo.md](tasks/todo.md). A bounded 40-image comparison in
+`data/vehicles/normalized/white-matte-review/comparison.png` confirms the new check
+removes rank 1's white rectangle; the other 39 exports are pixel-identical.
+That car's original ground shadow is also removed by U²-Net. Existing halos and
+nonrectangular white patches remain; quality approval is still pending.
 
 ## Generic classification reports
 
