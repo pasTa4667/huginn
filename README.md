@@ -428,7 +428,8 @@ Output must be a separate new/empty directory. Relative paths are retained with
 Per-image errors continue the batch but give a nonzero exit; setup failures abort.
 
 The original goes to the existing classifier while a second thread prepares the
-full-resolution cutout. Existing transparency normally bypasses rembg; opaque
+full-resolution cutout. By default (`--shadow-mode off`), existing transparency
+normally bypasses rembg; opaque
 images and detected white mattes use an explicitly selected local CPU model
 (`--model u2net`, or lighter `u2netp`). The conservative matte check looks for
 near-opaque near-white pixels (RGBA channels >=245) covering at least 80% of
@@ -460,6 +461,54 @@ and timing are in [tasks/todo.md](tasks/todo.md). A bounded 40-image comparison 
 removes rank 1's white rectangle; the other 39 exports are pixel-identical.
 That car's original ground shadow is also removed by U²-Net. Existing halos and
 nonrectangular white patches remain; quality approval is still pending.
+
+### Experimental automatic shadow recovery
+
+Opt in when testing white/off-white catalogue images:
+
+```sh
+uv run huginn vehicles normalize path/to/images --run "$RUN" \
+  --output data/vehicles/normalized/shadow-review --shadow-mode auto --limit 40
+```
+
+This promotes the automatic concept's fixed rules: infer a vehicle-body mask,
+locate the ground from its lower outline, estimate the surrounding light floor,
+and extract the **observed** neutral shadow as partial transparency. No per-image
+coordinates, generated shadow shapes, new model families or classifier changes.
+Default mode remains unchanged. Images and exports are never uploaded.
+
+Auto mode requests one mask per evaluated original, including existing-alpha
+inputs, and reuses a single lazy local CPU session. Existing-alpha images without
+a detected white matte are composited onto white **only for mask inference**;
+recovery uses original RGBA pixels. The first evaluated image can initialize or
+download rembg weights. CPU/memory costs are higher than an alpha bypass.
+Native-resolution automatic analysis is limited to **4 million pixels** per
+image; larger inputs skip for review before mask inference. This does not change
+the default mode's safe-decode limits. There is no automatic downsampling fallback.
+
+The manifest and stdout include `shadow_mode` and, in auto mode, `shadow_counts`:
+
+- `candidate`: treatment generated; check `status` for export success. Eligibility
+  is **not visual approval**.
+- `preserved`: existing RGBA preserved before the normal crop/flip/resize; this is
+  **not** a certificate that the original alpha or shadow is good.
+- `rejected`: `status=skipped`, explicit review reason, **no exported fallback**.
+- `not_evaluated`: no recorded decision, e.g. unknown orientation or an error
+  before eligibility was recorded. Parallel background work can still have run
+  for unknowns.
+
+Each evaluated image includes `shadow` diagnostics and `algorithm_version: 1`.
+Timing `skipped` includes both unknown orientations and shadow rejections;
+`shadow_counts.rejected` distinguishes the latter. Any rejection **or** image error
+makes the CLI exit nonzero while other images continue; setup failures abort.
+A zero exit does not imply website-quality approval.
+
+The concept's 40-image development sample produced 17 candidates, 20 preserved
+and 3 rejected. Those are decisions, **not an accuracy score**. Thin edge halos,
+hard ground footprints and some existing contaminated alpha remain unresolved.
+Coloured floors/reflections and complex backgrounds are not supported. Larger
+visual validation is pending; this remains **unapproved for bulk website assets**.
+See `data/vehicles/normalized/automated-shadow-review/FINDINGS.md` for local evidence.
 
 ## Generic classification reports
 

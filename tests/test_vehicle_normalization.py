@@ -467,3 +467,265 @@ def test_cli_returns_nonzero_on_image_error(tmp_path, fake_models):
         )
         == 1
     )
+
+
+@pytest.fixture
+def shadow_models(monkeypatch, fake_models):
+    sessions, seen = [], []
+    mask = Image.new("L", (160, 100))
+    ImageDraw.Draw(mask).rectangle((30, 20, 130, 73), fill=255)
+
+    def new_session(model, **kwargs):
+        sessions.append((model, kwargs))
+        return "shared"
+
+    def remove(image, *, session, only_mask=False):
+        assert session == "shared" and only_mask
+        seen.append(image.copy())
+        return mask.copy()
+
+    monkeypatch.setattr(n, "create_remover", fake_models)
+    monkeypatch.setitem(
+        sys.modules, "rembg", SimpleNamespace(new_session=new_session, remove=remove)
+    )
+    return sessions, seen
+
+
+def shadow_source(path, kind="opaque"):
+    colour = (0, 0, 0, 0) if kind == "alpha" else "white"
+    image = Image.new("RGBA", (160, 100), colour)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse(
+        (25, 68, 140, 91),
+        fill=(0, 0, 0, 96) if kind == "alpha" else (160, 160, 160, 255),
+    )
+    draw.rectangle((30, 20, 130, 73), fill=(220, 30, 30, 255))
+    if kind == "matte":
+        image.putpixel((0, 0), (255, 255, 255, 0))
+    image.save(path)
+    return image
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("kind", ["opaque", "alpha", "matte"])
+def test_auto_shadow_original_mask_routing_and_manifest(
+    tmp_path, monkeypatch, shadow_models, sequential, kind
+):
+    source = tmp_path / "car.png"
+    original = shadow_source(source, kind)
+    before = source.read_bytes()
+    classified = []
+
+    def predict(model, manifest, path):
+        assert path == source and path.read_bytes() == before
+        classified.append(path)
+        return dict(label="left", scores={"left": 0.9, "right": 0.1}, reason="test")
+
+    monkeypatch.setattr(training, "predict_loaded", predict)
+    result = n.normalize(
+        source,
+        run=tmp_path / "run",
+        output=tmp_path / "out",
+        shadow_mode="auto",
+        sequential=sequential,
+    )
+    record = result["images"][0]
+    expected_decision = "preserved" if kind == "alpha" else "candidate"
+    assert record["status"] == "exported" and record["flipped"]
+    assert record["shadow"]["decision"] == expected_decision
+    assert record["shadow"]["algorithm_version"] == 1
+    assert result["shadow_mode"] == "auto"
+    assert result["shadow_counts"][expected_decision] == 1
+    assert result["shadow_counts"]["not_evaluated"] == 0
+    assert classified == [source] and source.read_bytes() == before
+    sessions, seen = shadow_models
+    assert sessions == [("u2net", {"providers": ["CPUExecutionProvider"]})]
+    assert len(seen) == 1 and seen[0].size == original.size
+    if kind == "alpha":
+        expected = Image.alpha_composite(Image.new("RGBA", original.size, "white"), original)
+        assert seen[0].tobytes() == expected.convert("RGB").tobytes()
+        assert record["alpha_source"] == "existing"
+        n.export_image(n.prepare_cutout(source, None)[0], "left", 200, tmp_path / "expected.png")
+        with Image.open(tmp_path / "expected.png") as a, Image.open(record["output"]) as b:
+            assert a.tobytes() == b.tobytes() and a.size == b.size
+    else:
+        assert seen[0].tobytes() == original.tobytes()
+        assert record["alpha_source"] == "rembg"
+    with Image.open(record["output"]) as exported:
+        assert exported.height == 200 and exported.mode == "RGBA"
+        assert any(0 < a < 255 for a in exported.getchannel("A").tobytes())
+    disk = json.loads((tmp_path / "out/manifest.json").read_text())
+    assert disk["shadow_counts"] == result["shadow_counts"]
+    assert disk["images"] == result["images"]
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_auto_shadow_rejection_continues_batch_without_baseline_fallback(
+    tmp_path, shadow_models, sequential
+):
+    source = tmp_path / "inputs"
+    source.mkdir()
+    Image.new("RGBA", (160, 100), "#808080").save(source / "a.png")
+    shadow_source(source / "b.png")
+    result = n.normalize(
+        source,
+        run=tmp_path / "run",
+        output=tmp_path / "out",
+        shadow_mode="auto",
+        sequential=sequential,
+    )
+    rejected, exported = result["images"]
+    assert rejected["status"] == "skipped" and rejected["output"] is None
+    assert rejected["shadow"]["decision"] == "rejected"
+    assert rejected["reason"] == rejected["shadow"]["reason"]
+    assert rejected["label"] == "right" and rejected["scores"]
+    assert not (tmp_path / "out/a.png.png").exists()
+    assert exported["status"] == "exported"
+    assert result["timing"]["skipped"] == 1 and result["timing"]["errors"] == 0
+    assert result["shadow_counts"] == dict(candidate=1, preserved=0, rejected=1, not_evaluated=0)
+    assert len(shadow_models[0]) == 1 and len(shadow_models[1]) == 2
+
+
+def test_auto_cli_rejected_images_are_nonzero_and_summary_is_explicit(
+    tmp_path, shadow_models, capsys
+):
+    source = tmp_path / "grey.png"
+    Image.new("RGBA", (160, 100), "grey").save(source)
+    assert (
+        main(
+            [
+                "vehicles",
+                "normalize",
+                str(source),
+                "--run",
+                str(tmp_path / "run"),
+                "--output",
+                str(tmp_path / "out"),
+                "--shadow-mode",
+                "auto",
+            ]
+        )
+        == 1
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["shadow_mode"] == "auto"
+    assert summary["shadow_counts"]["rejected"] == 1
+    assert "first evaluated image" in summary["note"]
+
+
+def test_invalid_shadow_mode_aborts_before_output_or_model_loading(tmp_path, monkeypatch):
+    source = tmp_path / "car.png"
+    shadow_source(source)
+    monkeypatch.setattr(training, "load_run", lambda *a: pytest.fail("model loaded"))
+    with pytest.raises(ValueError, match="shadow_mode"):
+        n.normalize(source, run=tmp_path / "run", output=tmp_path / "out", shadow_mode="guess")
+    assert not (tmp_path / "out").exists()
+
+
+def test_auto_large_image_requires_review_before_mask_inference(
+    tmp_path, monkeypatch, shadow_models
+):
+    from huginn.vehicles import shadows
+
+    source = tmp_path / "car.png"
+    shadow_source(source)
+    monkeypatch.setattr(shadows, "MAX_ANALYSIS_PIXELS", 100)
+    result = n.normalize(source, run=tmp_path / "run", output=tmp_path / "out", shadow_mode="auto")
+    assert result["images"][0]["shadow"]["decision"] == "rejected"
+    assert "pixels" in result["images"][0]["reason"]
+    assert shadow_models == ([], [])
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_auto_unknown_orientation_skips_and_joins_background(
+    tmp_path, monkeypatch, shadow_models, sequential
+):
+    source = tmp_path / "car.png"
+    shadow_source(source)
+    classifier_started, background_started, background_done = Event(), Event(), Event()
+    original_prepare = n.prepare_shadow_cutout
+
+    def predict(*args):
+        classifier_started.set()
+        if not sequential:
+            assert background_started.wait(5)
+        return dict(label="unknown", scores={"left": 0.5, "right": 0.5}, reason="score_tie")
+
+    def prepare(*args):
+        background_started.set()
+        assert classifier_started.wait(5)
+        value = original_prepare(*args)
+        background_done.set()
+        return value
+
+    monkeypatch.setattr(training, "predict_loaded", predict)
+    monkeypatch.setattr(n, "prepare_shadow_cutout", prepare)
+    result = n.normalize(
+        source,
+        run=tmp_path / "run",
+        output=tmp_path / "out",
+        shadow_mode="auto",
+        sequential=sequential,
+    )
+    assert result["images"][0]["status"] == "skipped"
+    assert result["shadow_counts"] == dict(candidate=0, preserved=0, rejected=0, not_evaluated=1)
+    assert background_done.is_set() is not sequential
+
+
+def test_auto_modes_match_and_cli_success_is_zero(tmp_path, shadow_models, capsys):
+    source = tmp_path / "car.png"
+    shadow_source(source)
+    results = [
+        n.normalize(
+            source,
+            run=tmp_path / "run",
+            output=tmp_path / name,
+            shadow_mode="auto",
+            sequential=sequential,
+        )
+        for name, sequential in (("parallel", False), ("sequential", True))
+    ]
+    with (
+        Image.open(results[0]["images"][0]["output"]) as a,
+        Image.open(results[1]["images"][0]["output"]) as b,
+    ):
+        assert a.size == b.size and a.tobytes() == b.tobytes()
+    assert results[0]["shadow_counts"] == results[1]["shadow_counts"]
+    assert (
+        main(
+            [
+                "vehicles",
+                "normalize",
+                str(source),
+                "--run",
+                str(tmp_path / "run"),
+                "--output",
+                str(tmp_path / "cli"),
+                "--shadow-mode",
+                "auto",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["shadow_counts"]["candidate"] == 1
+
+
+def test_auto_model_setup_failure_aborts_and_bad_mask_retains_prediction(
+    tmp_path, monkeypatch, shadow_models
+):
+    source = tmp_path / "car.png"
+    shadow_source(source)
+    import rembg
+
+    def fail(*args, **kwargs):
+        raise OSError("missing weights")
+
+    monkeypatch.setattr(rembg, "new_session", fail)
+    with pytest.raises(n.ModelSetupError, match="missing weights"):
+        n.normalize(source, run=tmp_path / "run", output=tmp_path / "out", shadow_mode="auto")
+    monkeypatch.setattr(rembg, "new_session", lambda *a, **k: "shared")
+    monkeypatch.setattr(rembg, "remove", lambda *a, **k: Image.new("RGB", (2, 2)))
+    result = n.normalize(source, run=tmp_path / "run", output=tmp_path / "out2", shadow_mode="auto")
+    row = result["images"][0]
+    assert row["status"] == "error" and row["label"] == "right"
+    assert "mask" in row["reason"]

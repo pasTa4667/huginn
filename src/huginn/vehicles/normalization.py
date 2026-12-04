@@ -20,7 +20,7 @@ class ModelSetupError(RuntimeError):
     """A shared model could not start; abort rather than failing every image."""
 
 
-def create_remover(model: str):
+def create_remover(model: str, *, only_mask: bool = False):
     """Reuse a lazily created local CPU session; never select a remote backend."""
     session = None
 
@@ -33,7 +33,8 @@ def create_remover(model: str):
                 session = new_session(model, providers=["CPUExecutionProvider"])
         except Exception as exc:
             raise ModelSetupError(f"cannot initialize rembg {model}: {exc}") from exc
-        return remove(image, session=session)
+        options = {"only_mask": True} if only_mask else {}
+        return remove(image, session=session, **options)
 
     return remove_background
 
@@ -86,6 +87,39 @@ def prepare_cutout(path: Path, remove_background) -> tuple[Image.Image, str]:
     if image.getchannel("A").getextrema()[0] == 255 or _has_white_matte(image):
         image = remove_background(image).convert("RGBA")
         alpha_source = "rembg"
+    return _crop_cutout(image), alpha_source
+
+
+def prepare_shadow_cutout(path: Path, predict_mask) -> tuple[Image.Image | None, dict]:
+    """Evaluate one original; rejected eligibility never becomes a fallback export."""
+    from . import shadows
+
+    image = decode_full(path)
+    if image.width * image.height > shadows.MAX_ANALYSIS_PIXELS:
+        return None, dict(
+            shadow=dict(
+                algorithm_version=shadows.ALGORITHM_VERSION,
+                decision="rejected",
+                reason=(
+                    f"automatic shadow analysis is limited to {shadows.MAX_ANALYSIS_PIXELS} pixels"
+                ),
+            )
+        )
+    existing = image.getchannel("A").getextrema()[0] < 255 and not _has_white_matte(image)
+    model_input = image
+    if existing:
+        white = Image.new("RGBA", image.size, "white")
+        model_input = Image.alpha_composite(white, image).convert("RGB")
+    mask = predict_mask(model_input)
+    result, info = shadows.recover_shadow(image, mask, existing_alpha=existing)
+    metadata = dict(
+        alpha_source="existing" if info["decision"] == "preserved" else "rembg",
+        shadow=info,
+    )
+    return (_crop_cutout(result) if result is not None else None), metadata
+
+
+def _crop_cutout(image: Image.Image) -> Image.Image:
     bounds = image.getchannel("A").getbbox()
     if bounds is None:
         raise ValueError("empty foreground mask")
@@ -98,7 +132,7 @@ def prepare_cutout(path: Path, remove_background) -> tuple[Image.Image, str]:
             min(image.height, bottom + 2),
         )
     )
-    return image, alpha_source
+    return image
 
 
 def export_image(image: Image.Image, label: str, height: int, destination: Path) -> None:
@@ -131,12 +165,12 @@ def _paths(source, run, output, height, model):
     return source, run, output
 
 
-def _branches(path, predict, remove_background, executor, record):
+def _branches(path, predict, prepare, executor, record):
     if executor is None:
         prediction = predict(path)
     else:
         classification = executor.submit(predict, path)
-        background = executor.submit(prepare_cutout, path, remove_background)
+        background = executor.submit(prepare, path)
         # Settle both even when a branch fails: no orphan work between images.
         wait((classification, background))
         if isinstance(background.exception(), ModelSetupError):
@@ -149,29 +183,28 @@ def _branches(path, predict, remove_background, executor, record):
     if prediction["label"] == "unknown":
         return None
     if executor is None:
-        return prepare_cutout(path, remove_background)
+        return prepare(path)
     return background.result()
 
 
-def _process_image(path, destination, predict, remove_background, executor, height):
+def _process_image(path, destination, predict, prepare, executor, height):
     started = perf_counter()
     record = dict(input=str(path), output=None, status="error", flipped=False)
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError("input must be a regular file, not a symlink")
-        cutout = _branches(path, predict, remove_background, executor, record)
+        cutout = _branches(path, predict, prepare, executor, record)
         label = record["label"]
         if label == "unknown":
             record["status"] = "skipped"
         elif label in ("left", "right"):
-            image, alpha_source = cutout
-            export_image(image, label, height, destination)
-            record.update(
-                output=str(destination),
-                status="exported",
-                alpha_source=alpha_source,
-                flipped=label == "left",
-            )
+            image, metadata = cutout
+            record.update(metadata)
+            if image is None:
+                record.update(status="skipped", reason=record["shadow"]["reason"])
+            else:
+                export_image(image, label, height, destination)
+                record.update(output=str(destination), status="exported", flipped=label == "left")
         else:
             raise ValueError(f"invalid classifier label: {label}")
     except ModelSetupError:
@@ -206,11 +239,14 @@ def normalize(
     output,
     height: int = 200,
     model: str = "u2net",
+    shadow_mode: str = "off",
     limit: int | None = None,
     sequential: bool = False,
     started: float | None = None,
 ) -> dict:
     started = perf_counter() if started is None else started
+    if shadow_mode not in ("off", "auto"):
+        raise ValueError("shadow_mode must be off or auto")
     source, run, output = _paths(source, run, output, height, model)
     if limit is not None and limit <= 0:
         raise ValueError("limit must be positive")
@@ -233,7 +269,17 @@ def normalize(
         if any(parent in occupied for parent in destination.parents):
             raise ValueError(f"output path conflict: {destination.relative_to(output)}")
     classifier, classifier_manifest = training.load_run(run)
-    remove_background = create_remover(model)
+    if shadow_mode == "auto":
+        predict_mask = create_remover(model, only_mask=True)
+
+        def prepare(path):
+            return prepare_shadow_cutout(path, predict_mask)
+    else:
+        remove_background = create_remover(model)
+
+        def prepare(path):
+            image, alpha_source = prepare_cutout(path, remove_background)
+            return image, dict(alpha_source=alpha_source)
 
     def predict(path):
         return training.predict_loaded(classifier, classifier_manifest, path)
@@ -243,17 +289,22 @@ def normalize(
     pool = nullcontext(None) if sequential else ThreadPoolExecutor(max_workers=2)
     with pool as executor:
         for path, destination in zip(paths, destinations, strict=True):
-            records.append(
-                _process_image(path, destination, predict, remove_background, executor, height)
-            )
+            records.append(_process_image(path, destination, predict, prepare, executor, height))
     manifest = dict(
         run=str(run),
         run_id=classifier_manifest["run_id"],
         model=model,
         height=height,
+        shadow_mode=shadow_mode,
         mode="sequential" if sequential else "parallel",
         images=records,
     )
+    if shadow_mode == "auto":
+        decisions = [row.get("shadow", {}).get("decision", "not_evaluated") for row in records]
+        manifest["shadow_counts"] = {
+            key: decisions.count(key)
+            for key in ("candidate", "preserved", "rejected", "not_evaluated")
+        }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     # Aggregate timing is printed after the manifest write, not recursively written
     # into the measured file. Redirect CLI stdout to retain the complete summary.

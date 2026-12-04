@@ -212,6 +212,7 @@ def _vehicles_normalize(args: argparse.Namespace) -> int:
             output=args.output,
             height=args.height,
             model=args.model,
+            shadow_mode=args.shadow_mode,
             limit=args.limit,
             sequential=args.sequential,
             started=started,
@@ -219,21 +220,29 @@ def _vehicles_normalize(args: argparse.Namespace) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"vehicles normalize: {exc}", file=sys.stderr)
         return 1
-    print(
-        json.dumps(
-            dict(
-                output=str(args.output),
-                mode=result["mode"],
-                timing=result["timing"],
-                note=(
-                    "Total includes startup; first opaque image may include "
-                    "rembg initialization/download."
-                ),
-            ),
-            allow_nan=False,
-        )
+    summary = dict(
+        output=str(args.output),
+        mode=result["mode"],
+        shadow_mode=result["shadow_mode"],
+        timing=result["timing"],
+        note=(
+            "Total includes startup; first opaque image may include rembg initialization/download."
+        ),
     )
-    return int(result["timing"]["errors"] > 0)
+    if args.shadow_mode == "auto":
+        summary.update(
+            shadow_counts=result["shadow_counts"],
+            note=(
+                "Experimental shadow eligibility is not visual approval; "
+                "rejections require review and have no exported fallback. "
+                "Total includes startup; first evaluated image may include "
+                "rembg initialization/download."
+            ),
+        )
+    print(json.dumps(summary, allow_nan=False))
+    return int(
+        result["timing"]["errors"] > 0 or result.get("shadow_counts", {}).get("rejected", 0) > 0
+    )
 
 
 def _vehicles_predict(args: argparse.Namespace) -> int:
@@ -511,6 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--height", type=int, default=200, help="height in pixels (default 200)"
     )
     vehicle_normalize.add_argument("--model", choices=["u2net", "u2netp"], default="u2net")
+    vehicle_normalize.add_argument(
+        "--shadow-mode",
+        choices=["off", "auto"],
+        default="off",
+        help="experimental automatic white-floor shadow recovery; uncertain images skip for review",
+    )
     vehicle_normalize.add_argument("--limit", type=int, help="maximum images to attempt")
     vehicle_normalize.add_argument(
         "--sequential", action="store_true", help="disable parallel branches"
