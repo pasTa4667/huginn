@@ -496,3 +496,188 @@ def load_frozen_set(frozen: str | Path) -> tuple[dict, list[dict]]:
             if _sha256(frozen / folder / name) != checksum:
                 raise ValueError(f"{folder} checksum mismatch: {name}")
     return manifest, manifest["items"]
+
+
+# --- benchmark: metrics ---------------------------------------------------------
+
+WORST_COUNT = 10
+
+
+def _pair(alpha, reference) -> tuple[np.ndarray, np.ndarray]:
+    alpha, reference = np.asarray(alpha), np.asarray(reference)
+    if alpha.shape != reference.shape:
+        raise ValueError(f"alpha shape {alpha.shape} does not match reference {reference.shape}")
+    return alpha, reference
+
+
+def iou(alpha, reference) -> float:
+    """Intersection over union of the vehicle at alpha >= 0.5."""
+    alpha, reference = _pair(alpha, reference)
+    found, wanted = alpha >= 128, reference >= 128
+    union = (found | wanted).sum()
+    return float((found & wanted).sum() / union) if union else 1.0
+
+
+def alpha_mae(alpha, reference) -> float:
+    """Mean absolute alpha error on a 0–1 scale."""
+    alpha, reference = _pair(alpha, reference)
+    return float(np.abs(alpha.astype(np.int16) - reference.astype(np.int16)).mean() / 255)
+
+
+def background_leakage(alpha, reference) -> float:
+    """Share of reference-background pixels the candidate keeps visible (alpha > 0.1)."""
+    alpha, reference = _pair(alpha, reference)
+    background_pixels = reference < 128
+    if not background_pixels.any():
+        return 0.0
+    return float((alpha[background_pixels] > 25).mean())
+
+
+def _mean(values: list[float]) -> float | None:
+    return float(np.mean(values)) if values else None
+
+
+def aggregate(images: list[dict]) -> dict:
+    """Mean IoU, MAE and leakage overall, per category and per tag."""
+
+    def summary(rows):
+        return {
+            "count": len(rows),
+            **{key: _mean([row[key] for row in rows]) for key in ("iou", "mae", "leakage")},
+        }
+
+    return {
+        "overall": summary(images),
+        "category": {
+            name: summary([row for row in images if row["category"] == name]) for name in CATEGORIES
+        },
+        "tag": {name: summary([row for row in images if name in row["tags"]]) for name in TAGS},
+    }
+
+
+def worst(images: list[dict], count: int = WORST_COUNT) -> list[dict]:
+    """Lowest IoU first; ties broken by higher leakage."""
+    ranked = sorted(images, key=lambda row: (row["iou"], -row["leakage"], row["name"]))
+    return [
+        {key: row[key] for key in ("name", "category", "tags", "iou", "mae", "leakage")}
+        for row in ranked[:count]
+    ]
+
+
+# --- benchmark: runs ------------------------------------------------------------
+
+WARMUP = 3
+
+
+def _mask_name(item: dict) -> str:
+    return f"{PurePosixPath(item['name']).stem}.png"
+
+
+def run_candidate(frozen: Path, items, name, threads, mask_dir: Path, factory, clock) -> dict:
+    """Load, warm up on 3 images, then time bytes → PNG per image and save each alpha."""
+    raws = [(frozen / "images" / item["name"]).read_bytes() for item in items]
+    started = clock()
+    remover = factory(name, threads)
+    for raw in raws[:WARMUP]:
+        background.remove_background(raw, remover)
+    setup_s = clock() - started
+    mask_dir.mkdir(parents=True)
+    latencies = []
+    for item, raw in zip(items, raws, strict=True):
+        begin = clock()
+        _, alpha = background.remove_background(raw, remover)
+        latencies.append((clock() - begin) * 1000)
+        alpha.save(mask_dir / _mask_name(item), format="PNG")  # outside the timed region
+    return {"setup_s": setup_s, "latencies_ms": latencies}
+
+
+def score_masks(frozen: Path, items, mask_dir: Path, latencies) -> list[dict]:
+    images = []
+    for item, latency in zip(items, latencies, strict=True):
+        with Image.open(frozen / "references" / item["reference"]) as reference:
+            reference = np.asarray(reference.convert("L"))
+        with Image.open(mask_dir / _mask_name(item)) as alpha:
+            alpha = np.asarray(alpha.convert("L"))
+        images.append(
+            {
+                "name": item["name"],
+                "category": item["category"],
+                "tags": item["tags"],
+                "iou": iou(alpha, reference),
+                "mae": alpha_mae(alpha, reference),
+                "leakage": background_leakage(alpha, reference),
+                "latency_ms": latency,
+            }
+        )
+    return images
+
+
+def benchmark(
+    frozen: str | Path,
+    *,
+    candidates: list[str] | None = None,
+    threads: list[int] = (2, 4),
+    output_root: str | Path = "data/vehicles/background/reports",
+    factory=None,
+    isolate: bool = False,
+    clock=None,
+) -> Path:
+    """Score candidates against a frozen set and publish ``results.json`` under a new id."""
+    from time import perf_counter
+
+    frozen = _safe_absolute(frozen)
+    frozen_manifest, items = load_frozen_set(frozen)
+    if not items:
+        raise ValueError("frozen set has no accepted images")
+    candidates = list(candidates or background.candidates())
+    if factory is None:
+        for name in candidates:
+            background.model_spec(name, role="candidate")
+        factory = background.create_remover
+    if isolate:
+        raise NotImplementedError("process isolation arrives with task 7")
+    clock = clock or perf_counter
+    root = _safe_absolute(output_root)
+    created, report_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".benchmark-", dir=root) as temporary:
+        staged = Path(temporary) / "report"
+        staged.mkdir()
+        runs = []
+        for name in candidates:
+            for count in threads:
+                mask_dir = staged / "masks" / f"{name}-t{count}"
+                timing = run_candidate(frozen, items, name, count, mask_dir, factory, clock)
+                images = score_masks(frozen, items, mask_dir, timing["latencies_ms"])
+                runs.append(
+                    {
+                        "candidate": name,
+                        "threads": count,
+                        "status": "ok",
+                        "setup_s": timing["setup_s"],
+                        "quality": aggregate(images),
+                        "worst": worst(images),
+                        "images": images,
+                    }
+                )
+        _json(
+            staged / "results.json",
+            {
+                "format_version": 1,
+                "report_id": report_id,
+                "created_at": created.isoformat(),
+                "frozen_set": {
+                    "path": str(frozen),
+                    "frozen_id": frozen_manifest["frozen_id"],
+                    "manifest_sha256": _sha256(frozen / "manifest.json"),
+                    "counts": frozen_manifest["counts"],
+                },
+                "candidates": candidates,
+                "threads": list(threads),
+                "runs": runs,
+                **_code_provenance(),
+            },
+        )
+        destination = root / report_id
+        _publish(staged, destination)
+    return destination

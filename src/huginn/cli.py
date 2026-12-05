@@ -330,6 +330,23 @@ def _background_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _background_benchmark(args: argparse.Namespace) -> int:
+    from huginn.vehicles.background_eval import benchmark
+
+    try:
+        report = benchmark(
+            args.frozen_set,
+            candidates=args.candidates,
+            threads=args.threads,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles background benchmark: {exc}", file=sys.stderr)
+        return 1
+    print(f"benchmark report: {report}")
+    return 0
+
+
 def _add_background_commands(vehicles) -> None:
     background = vehicles.add_parser(
         "background", help="background-removal evaluation set and benchmark (local CPU)"
@@ -368,6 +385,19 @@ def _add_background_commands(vehicles) -> None:
     freeze.add_argument("eval_set", help="sampled set with reviewed references/review.csv")
     freeze.add_argument("--output-root", default="data/vehicles/background/eval-sets")
     freeze.set_defaults(func=_background_freeze)
+    bench = background.add_parser(
+        "benchmark",
+        help="score candidates on a frozen set: quality, latency and peak RSS",
+        description=(
+            "Single-image CPU inference per candidate and thread count; quality against "
+            "the frozen references. Local thread-limited latencies are estimates."
+        ),
+    )
+    bench.add_argument("frozen_set", help="frozen evaluation set directory")
+    bench.add_argument("--candidates", nargs="+", help="default: every allowlisted candidate")
+    bench.add_argument("--threads", nargs="+", type=int, default=[2, 4])
+    bench.add_argument("--output-root", default="data/vehicles/background/reports")
+    bench.set_defaults(func=_background_benchmark)
 
 
 def build_parser() -> argparse.ArgumentParser:

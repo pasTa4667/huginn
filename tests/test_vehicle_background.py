@@ -2,6 +2,7 @@
 
 import io
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -615,3 +616,116 @@ def test_freeze_cli(referenced, tmp_path, capsys):
     (referenced / "references/review.csv").write_text("row,name\n")
     assert main([*args, "--output-root", str(tmp_path / "frozen")]) == 1
     assert "vehicles background freeze:" in capsys.readouterr().err
+
+
+# --- benchmark: quality --------------------------------------------------------
+
+
+def test_metrics_on_hand_built_masks():
+    from huginn.vehicles import background_eval as ev
+
+    reference = np.zeros((4, 4), np.uint8)
+    reference[:2] = 255  # top half is vehicle
+    alpha = np.zeros((4, 4), np.uint8)
+    alpha[:2, :2] = 255  # half the vehicle
+    alpha[3, 3] = 30  # faint leak (> 0.1)
+    alpha[3, 2] = 20  # invisible noise (<= 0.1)
+    assert ev.iou(alpha, reference) == pytest.approx(0.5)
+    assert ev.alpha_mae(alpha, reference) == pytest.approx((4 * 255 + 30 + 20) / 16 / 255)
+    assert ev.background_leakage(alpha, reference) == pytest.approx(1 / 8)
+    assert ev.iou(reference, reference) == 1.0
+    assert ev.alpha_mae(reference, reference) == 0.0
+
+
+def test_metrics_edge_cases():
+    from huginn.vehicles import background_eval as ev
+
+    empty = np.zeros((3, 3), np.uint8)
+    full = np.full((3, 3), 255, np.uint8)
+    assert ev.iou(empty, empty) == 1.0  # nothing to find, nothing found
+    assert ev.iou(full, empty) == 0.0
+    assert ev.background_leakage(full, full) == 0.0  # reference has no background
+    assert ev.background_leakage(full, empty) == 1.0
+    assert ev.iou(empty, full) == 0.0
+    with pytest.raises(ValueError, match="shape"):
+        ev.iou(empty, np.zeros((2, 3), np.uint8))
+
+
+@pytest.fixture
+def frozen(referenced, tmp_path):
+    from huginn.vehicles import background_eval
+
+    _review_all(referenced)
+    return background_eval.freeze_eval_set(referenced, output_root=tmp_path / "frozen")
+
+
+def _stub_factory(name, threads):
+    """'good' reproduces the reference; 'leaky' also keeps a background strip."""
+
+    def leaky(image):
+        mask = _body_remover(image)
+        mask.paste(255, (0, 0, image.width, 2))
+        return mask
+
+    return {"good": _body_remover, "leaky": leaky}[name]
+
+
+def test_benchmark_quality_slice_writes_results(frozen, tmp_path):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    report = background_eval.benchmark(
+        frozen,
+        candidates=["good", "leaky"],
+        threads=[2],
+        output_root=tmp_path / "reports",
+        factory=_stub_factory,
+        isolate=False,
+    )
+    results = json.loads((report / "results.json").read_text())
+    assert results["frozen_set"]["frozen_id"] == frozen.name
+    assert [(run["candidate"], run["threads"]) for run in results["runs"]] == [
+        ("good", 2),
+        ("leaky", 2),
+    ]
+    good, leaky = results["runs"]
+    assert good["status"] == "ok"
+    assert good["quality"]["overall"]["iou"] == pytest.approx(1.0)
+    assert good["quality"]["overall"]["leakage"] == 0.0
+    assert good["quality"]["overall"]["count"] == 7
+    assert set(good["quality"]["category"]) == set(background_eval.CATEGORIES)
+    assert set(good["quality"]["tag"]) == set(background_eval.TAGS)
+    assert good["quality"]["tag"]["large"]["count"] == 0
+    assert good["quality"]["tag"]["large"]["iou"] is None
+    assert leaky["quality"]["overall"]["leakage"] > 0.05
+    assert leaky["quality"]["overall"]["iou"] < 1.0
+    assert len(leaky["worst"]) == 7  # at most 10
+    assert leaky["worst"][0]["iou"] <= leaky["worst"][-1]["iou"]
+    image = leaky["images"][0]
+    assert set(image) >= {"name", "category", "tags", "iou", "mae", "leakage", "latency_ms"}
+    assert (report / "masks/leaky-t2" / f"{Path(image['name']).stem}.png").exists()
+
+
+def test_benchmark_accepts_only_frozen_sets(referenced, tmp_path):
+    from huginn.vehicles import background_eval
+
+    with pytest.raises(ValueError, match="not a frozen"):
+        background_eval.benchmark(
+            referenced,
+            candidates=["good"],
+            threads=[1],
+            output_root=tmp_path / "reports",
+            factory=_stub_factory,
+            isolate=False,
+        )
+
+
+def test_benchmark_cli_rejects_non_candidates(frozen, tmp_path, capsys):
+    from huginn.cli import main
+
+    args = ["vehicles", "background", "benchmark", str(frozen), "--threads", "2"]
+    assert main([*args, "--candidates", background.TEACHER]) == 1
+    assert "teacher, not a candidate" in capsys.readouterr().err
+    assert main([*args, "--candidates", "bria-rmbg"]) == 1
+    assert "non-commercial" in capsys.readouterr().err

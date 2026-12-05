@@ -207,13 +207,13 @@ and per tag, and list the 10 worst images. Write `results.json`. The CLI is
 `background benchmark --candidates ... --threads ...`.
 
 **Acceptance criteria:**
-- [ ] Metrics are tested on hand-built masks, including empty foreground and
+- [x] Metrics are tested on hand-built masks, including empty foreground and
       empty background.
-- [ ] With a stub candidate, `results.json` has the documented per-image and
+- [x] With a stub candidate, `results.json` has the documented per-image and
       aggregate fields. Only frozen sets are accepted.
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
 - [ ] Manual: `--candidates u2netp --threads 2` on the real frozen set finishes
       with plausible numbers
 
