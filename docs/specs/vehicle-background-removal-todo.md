@@ -1,6 +1,6 @@
 # Todo: Vehicle background-removal evaluation
 
-Spec: [SPEC.md](../SPEC.md). Plan: [plan.md](plan.md).
+Spec: [spec](vehicle-background-removal.md). Plan: [plan](vehicle-background-removal-plan.md).
 Focused tests: `uv run --group background pytest tests/test_vehicle_background.py`.
 Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`.
 

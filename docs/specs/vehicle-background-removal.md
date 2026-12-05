@@ -2,8 +2,8 @@
 
 Status: **Done — recommended `u2net-aspect`** (revised bars, see Decisions 6–7).
 Its 20 worst images passed visual review; remaining defects are mostly ground
-shadows. Follow-up: reject images with more than one vehicle (Decision 9). Plan: [tasks/plan.md](tasks/plan.md), tasks:
-[tasks/todo.md](tasks/todo.md).
+shadows. Follow-up: reject images with more than one vehicle (Decision 9). Plan: [plan](vehicle-background-removal-plan.md), tasks:
+[tasks](vehicle-background-removal-todo.md).
 
 ## Outcome
 
@@ -36,7 +36,7 @@ Notes:
 - References are accepted teacher drafts (birefnet-general), so the set leans
   towards cases the teacher handles.
 
-Background: [docs/vehicle-mask-head.md](docs/vehicle-mask-head.md). The earlier
+Background: [docs/vehicle-mask-head.md](../vehicle-mask-head.md). The earlier
 rembg/shadow prototype is preserved on branch `backup/rembg-shadows`.
 
 ## Objective

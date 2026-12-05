@@ -409,7 +409,7 @@ artifacts were removed. The current workflow uses supplier images from
 ## Vehicle background-removal evaluation
 
 Chooses a local CPU background remover for supplier vehicle images from evidence
-([SPEC](SPEC.md)). The result must contain only the vehicle: no ground shadows,
+([spec](docs/specs/vehicle-background-removal.md)). The result must contain only the vehicle: no ground shadows,
 banners, badges, white mattes or halos. Every model sees the image flattened onto
 white; inputs that already have alpha keep `min(model, original)` alpha. The
 optional `background` group (rembg 2.0.88, onnxruntime, onnx) stays out of the
@@ -456,7 +456,7 @@ Otherwise it says "none qualifies → mask-head spec next"
 
 `huginn vehicles background rescore <report>` recomputes metrics, decision, summary
 and sheets from a report's saved masks without rerunning models, under a new id.
-Current result: `u2net-aspect` (see [SPEC](SPEC.md) "Outcome").
+Current result: `u2net-aspect` (see the [spec](docs/specs/vehicle-background-removal.md) "Outcome").
 
 Caveats: thread-limited local latencies only estimate the future VM; confirm there
 before production. References are accepted or excluded teacher drafts, so the set
