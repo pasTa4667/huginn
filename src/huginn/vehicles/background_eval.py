@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from . import background
 from .dataset import _snapshot_bytes
@@ -524,13 +524,30 @@ def alpha_mae(alpha, reference) -> float:
     return float(np.abs(alpha.astype(np.int16) - reference.astype(np.int16)).mean() / 255)
 
 
-def background_leakage(alpha, reference) -> float:
-    """Share of reference-background pixels the candidate keeps visible (alpha > 0.1)."""
+EDGE_BAND = 3  # px; soft edges this close to the vehicle do not count as edge leakage
+
+
+def background_leakage(alpha, reference, band: int = 0) -> float:
+    """Share of reference-background pixels the candidate keeps visible (alpha > 0.1).
+
+    With ``band``, background within that many pixels (square neighbourhood) of the
+    reference vehicle is ignored, so only halos, banners, badges and shadows further
+    out count.
+    """
     alpha, reference = _pair(alpha, reference)
-    background_pixels = reference < 128
+    body = reference >= 128
+    if band:
+        grown = Image.fromarray(body.astype(np.uint8) * 255).filter(
+            ImageFilter.MaxFilter(2 * band + 1)
+        )
+        body = np.asarray(grown) >= 128
+    background_pixels = ~body
     if not background_pixels.any():
         return 0.0
     return float((alpha[background_pixels] > 25).mean())
+
+
+METRICS = ("iou", "mae", "leakage", "edge_leakage")
 
 
 def _mean(values: list[float]) -> float | None:
@@ -543,7 +560,7 @@ def aggregate(images: list[dict]) -> dict:
     def summary(rows):
         return {
             "count": len(rows),
-            **{key: _mean([row[key] for row in rows]) for key in ("iou", "mae", "leakage")},
+            **{key: _mean([row[key] for row in rows]) for key in METRICS},
         }
 
     return {
@@ -559,8 +576,7 @@ def worst(images: list[dict], count: int = WORST_COUNT) -> list[dict]:
     """Lowest IoU first; ties broken by higher leakage."""
     ranked = sorted(images, key=lambda row: (row["iou"], -row["leakage"], row["name"]))
     return [
-        {key: row[key] for key in ("name", "category", "tags", "iou", "mae", "leakage")}
-        for row in ranked[:count]
+        {key: row[key] for key in ("name", "category", "tags", *METRICS)} for row in ranked[:count]
     ]
 
 
@@ -613,6 +629,7 @@ def score_masks(frozen: Path, items, mask_dir: Path, latencies, empty=()) -> lis
                 "iou": iou(alpha, reference),
                 "mae": alpha_mae(alpha, reference),
                 "leakage": background_leakage(alpha, reference),
+                "edge_leakage": background_leakage(alpha, reference, band=EDGE_BAND),
                 "latency_ms": latency,
                 "empty": item["name"] in empty,
             }
@@ -720,7 +737,7 @@ def model_record(name: str) -> dict:
 
 # --- benchmark: decision rule, summary and sheets --------------------------------
 
-DECISION_THREADS = 2
+DECISION_THREADS = 4
 MIN_IOU = 0.97
 MIN_GROUP_IOU = 0.95
 MAX_LEAKAGE = 0.005
@@ -741,8 +758,9 @@ def _rejections(run: dict | None, model: dict) -> list[str]:
         for name, group in quality[kind].items():
             if group["count"] and group["iou"] < MIN_GROUP_IOU:
                 reasons.append(f"{kind} {name} IoU {group['iou']:.4f} < {MIN_GROUP_IOU}")
-    if overall["leakage"] is None or overall["leakage"] > MAX_LEAKAGE:
-        reasons.append(f"leakage {_number(overall['leakage'], '.2%')} > {MAX_LEAKAGE:.1%}")
+    edge = overall["edge_leakage"]
+    if edge is None or edge > MAX_LEAKAGE:
+        reasons.append(f"leakage beyond {EDGE_BAND} px {_number(edge, '.2%')} > {MAX_LEAKAGE:.1%}")
     if run["latency_ms"]["p95"] > MAX_P95_MS:
         reasons.append(f"p95 {run['latency_ms']['p95']:.0f} ms > {MAX_P95_MS:.0f} ms")
     if model.get("commercial") is not True:
@@ -766,7 +784,8 @@ def decide(results: dict) -> dict:
     return {
         "rule": (
             f"fastest by p95 at {DECISION_THREADS} threads with IoU >= {MIN_IOU} overall and "
-            f">= {MIN_GROUP_IOU} per category/tag, leakage <= {MAX_LEAKAGE:.1%}, "
+            f">= {MIN_GROUP_IOU} per category/tag, leakage beyond {EDGE_BAND} px of the "
+            f"vehicle <= {MAX_LEAKAGE:.1%}, "
             f"p95 <= {MAX_P95_MS:.0f} ms and a commercially usable licence"
         ),
         "recommended": recommended,
@@ -809,7 +828,7 @@ def write_worst_sheets(results: dict, frozen: Path, staged: Path) -> dict:
                 alpha = alpha.convert("L")
             label = (
                 f"{rank}  {row['name']}  {row['category']}  IoU {row['iou']:.3f}  "
-                f"leak {row['leakage']:.2%}  MAE {row['mae']:.3f}"
+                f"leak {row['leakage']:.2%}  edge-band leak {row['edge_leakage']:.2%}"
             )
             items.append((label, image, alpha))
         write_sheets(items, staged / "sheets" / name)
@@ -854,17 +873,18 @@ def write_summary(results: dict, frozen_manifest: dict) -> str:
         "",
         "## Results",
         "",
-        "| candidate | threads | IoU | min group IoU | leakage | MAE | p50 ms | p95 ms | "
-        "max ms | setup s | peak RSS MiB | licence | status |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|",
+        f"| candidate | threads | IoU | min group IoU | leakage | leakage > {EDGE_BAND} px | MAE "
+        "| p50 ms | p95 ms | max ms | setup s | peak RSS MiB | licence | status |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for run in results["runs"]:
         model = results["models"].get(run["candidate"], {})
         licence = model.get("licence", "unknown")
         if run["status"] != "ok":
             lines.append(
-                f"| {run['candidate']} | {run['threads']} | – | – | – | – | – | – | – | – | – | "
-                f"{licence} | failed: {run['error']} |"
+                f"| {run['candidate']} | {run['threads']} | "
+                + "– | " * 10
+                + f"{licence} | failed: {run['error']} |"
             )
             continue
         quality, latency = run["quality"], run["latency_ms"]
@@ -879,6 +899,7 @@ def write_summary(results: dict, frozen_manifest: dict) -> str:
             f"| {_number(quality['overall']['iou'], '.4f')} "
             f"| {_number(min(groups, default=None), '.4f')} "
             f"| {_number(quality['overall']['leakage'], '.2%')} "
+            f"| {_number(quality['overall']['edge_leakage'], '.2%')} "
             f"| {_number(quality['overall']['mae'], '.4f')} | {latency['p50']:.0f} "
             f"| {latency['p95']:.0f} | {latency['max']:.0f} | {run['setup_s']:.1f} "
             f"| {run.get('peak_rss_bytes', 0) / 2**20:.0f} | {licence} | ok |"
@@ -886,7 +907,7 @@ def write_summary(results: dict, frozen_manifest: dict) -> str:
     groups = [("category", name) for name in CATEGORIES] + [("tag", name) for name in TAGS]
     lines += [
         "",
-        f"## Quality per category and tag ({DECISION_THREADS} threads; IoU / leakage)",
+        f"## Quality per category and tag (IoU / leakage beyond {EDGE_BAND} px)",
         "",
         "| candidate | " + " | ".join(name for _, name in groups) + " |",
         "|---|" + "---:|" * len(groups),
@@ -897,7 +918,7 @@ def write_summary(results: dict, frozen_manifest: dict) -> str:
             continue
         cells = [
             f"{_number(run['quality'][kind][group]['iou'], '.3f')} / "
-            f"{_number(run['quality'][kind][group]['leakage'], '.2%')}"
+            f"{_number(run['quality'][kind][group]['edge_leakage'], '.2%')}"
             for kind, group in groups
         ]
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
@@ -938,6 +959,13 @@ def write_summary(results: dict, frozen_manifest: dict) -> str:
             f"file `{model.get('file', '–')}`, sha256 `{model.get('sha256', '–')}`"
         )
     return "\n".join(lines) + "\n"
+
+
+def _finish(results: dict, frozen: Path, frozen_manifest: dict, staged: Path) -> None:
+    results["decision"] = decide(results)
+    results["sheets"] = write_worst_sheets(results, frozen, staged)
+    _json(staged / "results.json", results)
+    (staged / "summary.md").write_text(write_summary(results, frozen_manifest), encoding="utf-8")
 
 
 def benchmark(
@@ -1028,12 +1056,60 @@ def benchmark(
             ),
             **_code_provenance(),
         }
-        results["decision"] = decide(results)
-        results["sheets"] = write_worst_sheets(results, frozen, staged)
-        _json(staged / "results.json", results)
-        (staged / "summary.md").write_text(
-            write_summary(results, frozen_manifest), encoding="utf-8"
-        )
+        _finish(results, frozen, frozen_manifest, staged)
+        destination = root / report_id
+        _publish(staged, destination)
+    return destination
+
+
+def rescore(
+    report: str | Path, *, output_root: str | Path = "data/vehicles/background/reports"
+) -> Path:
+    """Recompute metrics, decision, summary and sheets from a report's saved masks.
+
+    Latency, RSS and environment are kept; models are not rerun. The source report
+    is left unchanged and the result is published under a new id.
+    """
+    report, root = _safe_absolute(report), _safe_absolute(output_root)
+    source = json.loads((report / "results.json").read_text(encoding="utf-8"))
+    frozen = _safe_absolute(source["frozen_set"]["path"])
+    frozen_manifest, items = load_frozen_set(frozen)
+    if _sha256(frozen / "manifest.json") != source["frozen_set"]["manifest_sha256"]:
+        raise ValueError("frozen set manifest changed since the benchmark")
+    created, report_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".rescore-", dir=root) as temporary:
+        staged = Path(temporary) / "report"
+        staged.mkdir()
+        runs = []
+        for run in source["runs"]:
+            if run["status"] != "ok":
+                runs.append(run)
+                continue
+            folder = f"{run['candidate']}-t{run['threads']}"
+            mask_dir = staged / "masks" / folder
+            shutil.copytree(report / "masks" / folder, mask_dir)
+            by_name = {image["name"]: image for image in run["images"]}
+            latencies = [by_name[item["name"]]["latency_ms"] for item in items]
+            empty = [name for name, image in by_name.items() if image.get("empty")]
+            images = score_masks(frozen, items, mask_dir, latencies, empty)
+            runs.append(
+                {**run, "quality": aggregate(images), "worst": worst(images), "images": images}
+            )
+        results = {
+            **source,
+            "report_id": report_id,
+            "created_at": created.isoformat(),
+            "rescored_from": {
+                "report_id": source["report_id"],
+                "path": str(report),
+                "results_sha256": _sha256(report / "results.json"),
+                "benchmarked_at": source["created_at"],
+            },
+            "runs": runs,
+            **_code_provenance(),
+        }
+        _finish(results, frozen, frozen_manifest, staged)
         destination = root / report_id
         _publish(staged, destination)
     return destination

@@ -347,6 +347,18 @@ def _background_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _background_rescore(args: argparse.Namespace) -> int:
+    from huginn.vehicles.background_eval import rescore
+
+    try:
+        report = rescore(args.report, output_root=args.output_root)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles background rescore: {exc}", file=sys.stderr)
+        return 1
+    print(f"rescored report: {report}")
+    return 0
+
+
 def _add_background_commands(vehicles) -> None:
     background = vehicles.add_parser(
         "background", help="background-removal evaluation set and benchmark (local CPU)"
@@ -398,6 +410,14 @@ def _add_background_commands(vehicles) -> None:
     bench.add_argument("--threads", nargs="+", type=int, default=[2, 4])
     bench.add_argument("--output-root", default="data/vehicles/background/reports")
     bench.set_defaults(func=_background_benchmark)
+    rescore = background.add_parser(
+        "rescore",
+        help="recompute metrics, decision, summary and sheets from a report's saved masks",
+        description="No models run; latencies are reused. Publishes a new report id.",
+    )
+    rescore.add_argument("report", help="benchmark report directory")
+    rescore.add_argument("--output-root", default="data/vehicles/background/reports")
+    rescore.set_defaults(func=_background_rescore)
 
 
 def build_parser() -> argparse.ArgumentParser:

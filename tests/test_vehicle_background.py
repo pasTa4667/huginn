@@ -811,16 +811,25 @@ def test_model_records_include_licence_and_weights(monkeypatch, tmp_path):
 # --- benchmark: decision rule, summary and sheets -------------------------------
 
 
-def _run(candidate, *, threads=2, iou=0.99, leakage=0.001, p95=100.0, low_group=None):
+def _run(
+    candidate, *, threads=4, iou=0.99, leakage=0.001, edge_leakage=None, p95=100.0, low_group=None
+):
     from huginn.vehicles import background_eval
 
-    group = {"count": 5, "iou": iou, "mae": 0.01, "leakage": leakage}
+    edge = leakage if edge_leakage is None else edge_leakage
+    group = {"count": 5, "iou": iou, "mae": 0.01, "leakage": leakage, "edge_leakage": edge}
     quality = {
         "overall": dict(group),
         "category": {name: dict(group) for name in background_eval.CATEGORIES},
         "tag": {name: dict(group) for name in background_eval.TAGS},
     }
-    quality["tag"]["large"] = {"count": 0, "iou": None, "mae": None, "leakage": None}
+    quality["tag"]["large"] = {
+        "count": 0,
+        "iou": None,
+        "mae": None,
+        "leakage": None,
+        "edge_leakage": None,
+    }
     if low_group:
         kind, name = low_group
         quality[kind][name]["iou"] = 0.94
@@ -844,20 +853,22 @@ def _results(runs, commercial=None):
     }
 
 
-def test_decision_picks_fastest_passing_candidate_at_two_threads():
+def test_decision_picks_fastest_passing_candidate_at_four_threads():
     from huginn.vehicles import background_eval
 
     results = _results(
         [
             _run("slow", p95=250.0),
             _run("fast", p95=120.0),
-            _run("fast", threads=4, p95=60.0),
+            _run("fast", threads=2, p95=60.0),  # 2-thread runs are reported, not decisive
+            _run("soft-edges", p95=200.0, leakage=0.03, edge_leakage=0.001),
             _run("fastest-but-leaky", p95=50.0, leakage=0.02),
         ]
     )
     decision = background_eval.decide(results)
     assert decision["recommended"] == "fast"
     assert "mask-head" not in decision["outcome"]
+    assert "soft-edges" not in decision["rejected"]  # leakage inside the edge band is allowed
     assert any("leakage" in reason for reason in decision["rejected"]["fastest-but-leaky"])
 
 
@@ -869,8 +880,9 @@ def test_decision_picks_fastest_passing_candidate_at_two_threads():
         (_run("a", iou=0.96), True, "overall IoU"),
         (_run("a", p95=301.0), True, "p95"),
         (_run("a"), None, "licence"),
-        (_run("a", threads=4), True, "no successful 2-thread run"),
-        ({**_run("a"), "status": "failed"}, True, "no successful 2-thread run"),
+        (_run("a", threads=2), True, "no successful 4-thread run"),
+        ({**_run("a"), "status": "failed"}, True, "no successful 4-thread run"),
+        (_run("a", leakage=0.001, edge_leakage=0.006), True, "leakage beyond 3 px"),
     ],
 )
 def test_decision_rejects_single_failures(run, commercial, reason):
@@ -886,7 +898,15 @@ def test_sheet_selection_sizes():
     from huginn.vehicles import background_eval
 
     images = [
-        {"name": f"{i}.png", "category": "white", "tags": [], "iou": i / 30, "mae": 0, "leakage": 0}
+        {
+            "name": f"{i}.png",
+            "category": "white",
+            "tags": [],
+            "iou": i / 30,
+            "mae": 0,
+            "leakage": 0,
+            "edge_leakage": 0,
+        }
         for i in range(25)
     ]
     assert len(background_eval.sheet_selection(images, recommended=True)) == 20
@@ -907,7 +927,7 @@ def test_benchmark_writes_summary_decision_and_sheets(frozen, tmp_path, monkeypa
     report = background_eval.benchmark(
         frozen,
         candidates=["good", "leaky"],
-        threads=[2],
+        threads=[4],
         output_root=tmp_path / "reports",
         factory=_stub_factory,
         isolate=False,
@@ -977,3 +997,74 @@ def test_sheet_cells_enlarge_small_sources():
     fitted = background_eval._fit(small, (400, 230))
     assert fitted.width == 389 or fitted.height == 230
     assert fitted.width > 300
+
+
+def test_edge_band_leakage_ignores_soft_edges_near_the_vehicle():
+    from huginn.vehicles import background_eval as ev
+
+    reference = np.zeros((20, 20), np.uint8)
+    reference[8:12, 8:12] = 255
+    alpha = reference.copy()
+    alpha[5:15, 5:15] = np.maximum(alpha[5:15, 5:15], 120)  # 3-px soft halo around the body
+    assert ev.background_leakage(alpha, reference) > 0.2
+    assert ev.background_leakage(alpha, reference, band=3) == 0.0
+    alpha[0, 0] = 200  # a far-away banner pixel still counts
+    far_background = 20 * 20 - 10 * 10
+    assert ev.background_leakage(alpha, reference, band=3) == pytest.approx(1 / far_background)
+    assert (
+        ev.background_leakage(
+            np.full((3, 3), 255, np.uint8), np.full((3, 3), 255, np.uint8), band=3
+        )
+        == 0.0
+    )
+
+
+def test_rescore_recomputes_decision_from_saved_masks(frozen, tmp_path, monkeypatch):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    monkeypatch.setattr(
+        background_eval,
+        "model_record",
+        lambda name: {"licence": "MIT", "licence_url": "x", "commercial": True},
+    )
+    source = background_eval.benchmark(
+        frozen,
+        candidates=["good", "leaky"],
+        threads=[2, 4],
+        output_root=tmp_path / "reports",
+        factory=_stub_factory,
+        isolate=False,
+    )
+    before = _tree_hashes(source)
+    original = json.loads((source / "results.json").read_text())
+    rescored = background_eval.rescore(source, output_root=tmp_path / "reports")
+    assert rescored != source and _tree_hashes(source) == before
+    results = json.loads((rescored / "results.json").read_text())
+    assert results["rescored_from"]["report_id"] == original["report_id"]
+    assert results["decision"]["recommended"] == "good"
+    for old, new in zip(original["runs"], results["runs"], strict=True):
+        assert new["latency_ms"] == old["latency_ms"]
+        assert new["quality"]["overall"]["iou"] == pytest.approx(old["quality"]["overall"]["iou"])
+        assert "edge_leakage" in new["quality"]["overall"]
+    assert (rescored / "summary.md").exists() and list((rescored / "sheets/good").glob("*.jpg"))
+    assert len(list((rescored / "masks/good-t4").iterdir())) == 7
+
+
+def test_rescore_cli(frozen, tmp_path, capsys):
+    from huginn.cli import main
+    from huginn.vehicles import background_eval
+
+    source = background_eval.benchmark(
+        frozen,
+        candidates=["good"],
+        threads=[4],
+        output_root=tmp_path / "reports",
+        factory=_stub_factory,
+        isolate=False,
+    )
+    args = ["vehicles", "background", "rescore", str(source), "--output-root"]
+    assert main([*args, str(tmp_path / "reports")]) == 0
+    assert "rescored report:" in capsys.readouterr().out
+    assert main([*args[:3], str(tmp_path / "missing"), "--output-root", str(tmp_path)]) == 1
