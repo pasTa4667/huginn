@@ -1,0 +1,220 @@
+"""Local CPU background removal for vehicle images: body-only alpha, no shadows.
+
+Every model sees the image flattened onto white and returns an L mask at source
+size. For inputs that already carry alpha, the final alpha is
+``min(model, original)``, which drops shadows and white mattes but keeps clean
+existing edges. The optional ``background`` dependency group provides rembg and
+onnxruntime; they are imported lazily so the main install is unaffected.
+"""
+
+import importlib
+import io
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, ImageChops, ImageOps, UnidentifiedImageError
+
+from .images import MAX_BYTES, MAX_PIXELS
+
+Remover = Callable[[Image.Image], Image.Image]
+
+# Alpha at or below this value is invisible in practice; it does not widen the crop.
+CROP_THRESHOLD = 8
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    name: str
+    role: str  # "candidate" or "teacher"
+    backend: str  # "rembg" (session.predict) or "aspect" (direct ORT, dynamic input)
+    weights: str  # rembg model whose weights are used
+    input: str
+    licence: str
+    licence_url: str
+    commercial: bool | None  # None: unknown, which is never recommendable
+
+
+_U2NET_LICENCE = ("Apache-2.0", "https://github.com/xuebinqin/U-2-Net/blob/master/LICENSE", True)
+_BIREFNET_LICENCE = ("MIT", "https://github.com/ZhengPeng7/BiRefNet/blob/main/LICENSE", True)
+
+MODELS = {
+    spec.name: spec
+    for spec in (
+        ModelSpec("u2net", "candidate", "rembg", "u2net", "320x320", *_U2NET_LICENCE),
+        ModelSpec("u2netp", "candidate", "rembg", "u2netp", "320x320", *_U2NET_LICENCE),
+        ModelSpec(
+            "silueta",
+            "candidate",
+            "rembg",
+            "silueta",
+            "320x320",
+            "unknown",
+            "https://github.com/danielgatis/rembg (weights published without a licence)",
+            None,
+        ),
+        ModelSpec(
+            "isnet-general-use",
+            "candidate",
+            "rembg",
+            "isnet-general-use",
+            "1024x1024",
+            "Apache-2.0",
+            "https://github.com/xuebinqin/DIS/blob/main/LICENSE.md",
+            True,
+        ),
+        ModelSpec(
+            "birefnet-general-lite",
+            "candidate",
+            "rembg",
+            "birefnet-general-lite",
+            "1024x1024",
+            *_BIREFNET_LICENCE,
+        ),
+        ModelSpec(
+            "birefnet-general",
+            "teacher",
+            "rembg",
+            "birefnet-general",
+            "1024x1024",
+            *_BIREFNET_LICENCE,
+        ),
+    )
+}
+TEACHER = "birefnet-general"
+BLOCKED = {
+    "bria-rmbg": "non-commercial weights (CC BY-NC 4.0)",
+    "atlascloud": "remote inference sends images off the machine",
+}
+
+
+def model_spec(name: str, *, role: str | None = None) -> ModelSpec:
+    """Return an allowlisted model, rejecting unknown, remote and non-commercial ones."""
+    if name in BLOCKED:
+        raise ValueError(f"model {name!r} is not allowed: {BLOCKED[name]}")
+    if name not in MODELS:
+        raise ValueError(f"unknown model {name!r}; choose from {', '.join(MODELS)}")
+    spec = MODELS[name]
+    if role is not None and spec.role != role:
+        raise ValueError(f"model {name!r} is a {spec.role}, not a {role}")
+    return spec
+
+
+def candidates() -> list[str]:
+    return [name for name, spec in MODELS.items() if spec.role == "candidate"]
+
+
+def _require(module: str):
+    try:
+        return importlib.import_module(module)
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{module} is missing; install the optional group with `uv sync --group background`"
+        ) from exc
+
+
+def session_options(threads: int):
+    """ORT options with explicit intra- and inter-op thread limits."""
+    if threads < 1:
+        raise ValueError("threads must be at least 1")
+    options = _require("onnxruntime").SessionOptions()
+    options.intra_op_num_threads = threads
+    options.inter_op_num_threads = threads
+    return options
+
+
+def _rembg_class(weights: str):
+    sessions = _require("rembg.sessions")
+    for session_class in sessions.sessions_class:
+        if session_class.name() == weights:
+            return session_class
+    raise ValueError(f"rembg has no session for {weights!r}")
+
+
+def model_path(name: str) -> Path:
+    """Local weights file for a model, downloading it once into the rembg cache."""
+    return Path(_rembg_class(model_spec(name).weights).download_models())
+
+
+def create_remover(name: str, threads: int) -> Remover:
+    """Load a local CPU session and return ``remover(rgb) -> L mask at source size``."""
+    spec = model_spec(name)
+    options = session_options(threads)
+    if spec.backend == "aspect":
+        return _aspect_remover(model_path(name), options)
+    session = _require("rembg").new_session(
+        spec.weights, sess_opts=options, providers=["CPUExecutionProvider"]
+    )
+
+    def remover(image: Image.Image) -> Image.Image:
+        return session.predict(image)[0]
+
+    return remover
+
+
+def _aspect_remover(path: Path, options) -> Remover:  # pragma: no cover - added in task 2
+    raise NotImplementedError
+
+
+def decode_full(value: bytes | str | Path) -> Image.Image:
+    """Safely decode at full resolution into RGBA, applying EXIF orientation."""
+    if not isinstance(value, bytes):
+        with Path(value).open("rb") as stream:
+            value = stream.read(MAX_BYTES + 1)
+    if len(value) > MAX_BYTES:
+        raise ValueError("compressed image exceeds 50 MiB")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(value)) as image:
+                if image.width * image.height > MAX_PIXELS:
+                    raise ValueError("decoded image exceeds maximum pixels")
+                if getattr(image, "n_frames", 1) != 1:
+                    raise ValueError("multiframe image")
+                image.load()
+                return ImageOps.exif_transpose(image).convert("RGBA")
+    except (
+        UnidentifiedImageError,
+        OSError,
+        SyntaxError,
+        Image.DecompressionBombWarning,
+        Image.DecompressionBombError,
+    ) as exc:
+        raise ValueError(f"invalid or unsupported image: {exc}") from exc
+
+
+def flatten_on_white(image: Image.Image) -> Image.Image:
+    """Composite onto white; this is the only view any model gets."""
+    rgba = image.convert("RGBA")
+    return Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert("RGB")
+
+
+def combine_alpha(mask: Image.Image, image: Image.Image) -> Image.Image:
+    """Final alpha: ``min(model mask, original alpha)``; identity for opaque inputs."""
+    if mask.size != image.size:
+        raise ValueError(f"mask size {mask.size} does not match image size {image.size}")
+    return ImageChops.darker(mask.convert("L"), image.convert("RGBA").getchannel("A"))
+
+
+def cutout(image: Image.Image, alpha: Image.Image) -> Image.Image:
+    """Apply alpha and crop to its visible bounds; an empty mask is an error."""
+    bounds = alpha.point(lambda value: 255 if value > CROP_THRESHOLD else 0).getbbox()
+    if bounds is None:
+        raise ValueError("empty foreground mask")
+    result = image.convert("RGBA")
+    result.putalpha(alpha)
+    return result.crop(bounds)
+
+
+def encode_png(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def remove_background(raw: bytes, remover: Remover) -> tuple[bytes, Image.Image]:
+    """Encoded bytes → decode → mask → combine → crop → PNG; also return full-size alpha."""
+    image = decode_full(raw)
+    alpha = combine_alpha(remover(flatten_on_white(image)), image)
+    return encode_png(cutout(image, alpha)), alpha

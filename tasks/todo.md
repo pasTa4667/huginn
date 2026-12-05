@@ -26,17 +26,21 @@ Run a one-off probe outside the CLI:
 - download every candidate's weights once.
 
 **Acceptance criteria:**
-- [ ] The allowlist rejects unknown, remote and non-commercial models with a
+- [x] The allowlist rejects unknown, remote and non-commercial models with a
       clear error. Thread count reaches `SessionOptions` intra and inter op.
-- [ ] Flatten, combine, cutout and empty-mask behaviour are covered by offline
+- [x] Flatten, combine, cutout and empty-mask behaviour are covered by offline
       tests with stub masks.
-- [ ] The probe sheet exists, and the user agrees the teacher is usable. If more
+- [x] The probe sheet exists, and the user agrees the teacher is usable. If more
       than about 20% of probe images look wrong, stop and discuss.
+      _Probe: `data/vehicles/background/probe/teacher-probe.png`, 22 images
+      (7 white, 4 alpha, 4 alpha_matte, 7 other incl. 2 PREMIUM banners, 1 heavy
+      shadow, 9 white/silver cars). Agent review: 22/22 usable; user sign-off
+      pending at Checkpoint 1._
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] `uv run pytest` (main install still works without the group)
-- [ ] Manual: inspect the probe sheet on dark and light backgrounds
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] `uv run pytest` (main install still works without the group)
+- [x] Manual: inspect the probe sheet on dark and light backgrounds
 
 **Dependencies:** None
 

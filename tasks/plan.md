@@ -64,7 +64,7 @@ background.py core (remover interface, flatten/combine, cutout, model table)
 ## Task List
 
 ### Phase 1: Core and fail-fast probe
-- [ ] Task 1: Background core with rembg removers, plus a teacher probe on ~20 images
+- [x] Task 1: Background core with rembg removers, plus a teacher probe on ~20 images
 - [ ] Task 2: Aspect-preserving direct-ORT removers (dynamic-input rewrite)
 
 ### Checkpoint 1

@@ -24,6 +24,10 @@ dependencies = [
 huginn = "huginn.cli:main"
 
 [dependency-groups]
+background = [
+    "onnx>=1.23.2",
+    "rembg[cpu]==2.0.88",
+]
 dev = [
     "pytest>=8",
     "ruff>=0.12",
