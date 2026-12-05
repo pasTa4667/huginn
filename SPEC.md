@@ -1,6 +1,36 @@
 # Spec: Vehicle background-removal evaluation
 
-Status: **Approved.** Plan: [tasks/plan.md](tasks/plan.md), tasks: [tasks/todo.md](tasks/todo.md).
+Status: **Done — none qualifies → mask-head spec next.** Plan:
+[tasks/plan.md](tasks/plan.md), tasks: [tasks/todo.md](tasks/todo.md).
+
+## Outcome
+
+Report `data/vehicles/background/reports/20261205T102211.877161Z-8e27e9abfb4f4a6dbccfd4b24f9130e0`
+on frozen set `20261205T102204.681083Z-40970787444d4281b6ab3655a04461ad` (140 accepted,
+0 excluded; teacher `birefnet-general`). Every candidate passes the IoU bar but fails
+the 0.5% leakage bar, so **none qualifies → mask-head spec next**
+([docs/vehicle-mask-head.md](docs/vehicle-mask-head.md)).
+
+| candidate (2 threads) | IoU | min group IoU | leakage | p95 ms | licence |
+|---|---:|---:|---:|---:|---|
+| u2net | 0.984 | 0.977 | 2.81% | 1210 | Apache-2.0 |
+| u2netp | 0.977 | 0.966 | 3.82% | 457 | Apache-2.0 |
+| u2net-aspect | 0.982 | 0.975 | 2.90% | 588 | Apache-2.0 |
+| u2netp-aspect | 0.973 | 0.957 | 4.06% | 217 | Apache-2.0 |
+| silueta | 0.981 | 0.976 | 2.16% | 304 | unknown |
+| isnet-general-use | 0.984 | 0.978 | 3.02% | 3063 | Apache-2.0 |
+| birefnet-general-lite | 0.987 | 0.975 | 1.87% | 8964 | MIT |
+
+Notes for the next spec:
+- Most leakage sits within 3 px of the vehicle edge. Beyond that band it is
+  0.25–1.19%: the worst sheets show kept PREMIUM banners and ground shadows for
+  the u2netp variants. Whether soft edges should count fully is an open question;
+  the bar was not changed after seeing results.
+- Local latency on the M3 Pro is noisy: an earlier smoke run measured u2netp p95
+  at 294 ms and u2net at 715 ms (2 threads). The decision does not depend on it,
+  because leakage fails for every candidate.
+- References are accepted teacher drafts (birefnet-general), so the set leans
+  towards cases the teacher handles.
 Background: [docs/vehicle-mask-head.md](docs/vehicle-mask-head.md). The earlier
 rembg/shadow prototype is preserved on branch `backup/rembg-shadows`.
 
@@ -239,23 +269,25 @@ unit tests.
 
 ## Success Criteria
 
-- [ ] A frozen evaluation set of **≥120 reviewed images**, each category with
+- [x] A frozen evaluation set of **≥120 reviewed images**, each category with
   ≥10 non-excluded images, and the `light_vehicle` tag with ≥15.
-- [ ] A benchmark report for all candidates at 2 and 4 threads, containing:
+- [x] A benchmark report for all candidates at 2 and 4 threads, containing:
   - quality overall and per category/tag;
   - latency and peak RSS;
   - environment and licences;
   - worst-image sheets.
-- [ ] **Quality bar**, against reviewed references:
+- [ ] **Quality bar**, against reviewed references (_no candidate met it: all
+  fail leakage; this is the valid "mask-head next" outcome_):
   - mean IoU ≥ 0.97 overall and ≥ 0.95 in every category/tag;
   - mean background leakage ≤ 0.5%;
   - the recommended candidate's 20 worst images pass visual review on dark and
     light backgrounds.
 - [ ] **Latency bar**: p95 processing ≤ 300 ms per image at
-  **2 threads** locally, to be confirmed on the target VM.
-- [ ] `summary.md` states the decision-rule outcome: a recommended candidate,
+  **2 threads** locally, to be confirmed on the target VM (_only u2netp-aspect
+  met it in the final run_).
+- [x] `summary.md` states the decision-rule outcome: a recommended candidate,
   or "none qualifies → mask-head spec next".
-- [ ] All tests and Ruff pass; README documents usage.
+- [x] All tests and Ruff pass; README documents usage.
 
 ## Out of Scope
 

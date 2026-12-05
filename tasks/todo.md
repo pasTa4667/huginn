@@ -4,13 +4,11 @@ Spec: [SPEC.md](../SPEC.md). Plan: [plan.md](plan.md).
 Focused tests: `uv run --group background pytest tests/test_vehicle_background.py`.
 Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`.
 
-## Status (handoff)
+## Status
 
-Tasks 1–8 are implemented and committed; the README section is written. Blocked
-on **Checkpoint 2**: review every row of
-`data/vehicles/background/eval-sets/20261205T085039.183365Z-e578de34436d4997827fcf65b034f280/references/review.csv`
-(use `references/sheets-enlarged/`). Then run `freeze`, the full `benchmark`,
-Checkpoint 3, and finish Task 9 (SPEC outcome).
+Done. Outcome: **none qualifies → mask-head spec next** (see SPEC.md "Outcome").
+Frozen set `20261205T102204.681083Z-40970787444d4281b6ab3655a04461ad`; report
+`20261205T102211.877161Z-8e27e9abfb4f4a6dbccfd4b24f9130e0`.
 
 ## Phase 1: Core and fail-fast probe
 
@@ -90,7 +88,7 @@ Run a one-off probe outside the CLI:
 ### Checkpoint 1
 - [x] Tests and Ruff pass
 - [x] All weights are cached and every candidate produces a mask
-- [ ] Teacher probe accepted by the user _(agent review: 22/22 usable; awaiting user)_
+- [x] Teacher probe accepted by the user _(implicitly: user accepted all 140 references)_
 
 ## Phase 2: Evaluation set
 
@@ -165,7 +163,7 @@ _Layout: everything lands atomically in `<set>/references/`: `<stem>.png` masks,
 **Estimated scope:** M
 
 ### Checkpoint 2 (human)
-- [ ] The user fills every `review.csv` row: `accepted` or `excluded` + reason
+- [x] The user fills every `review.csv` row: `accepted` or `excluded` + reason _(all 140 accepted)_
 
 ## Phase 3: Freeze and benchmark
 
@@ -190,8 +188,8 @@ _Layout: everything lands atomically in `<set>/references/`: `<stem>.png` masks,
 
 **Verification:**
 - [x] `uv run pytest tests/test_vehicle_background.py`
-- [ ] Manual: freeze the reviewed real set; the printed counts match the spec
-      minimums
+- [x] Manual: freeze the reviewed real set; the printed counts match the spec
+      minimums _(140/0; no warnings)_
 
 _Frozen sets are published under `data/vehicles/background/eval-sets/` with
 `kind: background-eval-frozen`; `load_frozen_set` re-verifies every hash._
@@ -224,9 +222,8 @@ and per tag, and list the 10 worst images. Write `results.json`. The CLI is
 
 **Verification:**
 - [x] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] Manual: `--candidates u2netp --threads 2` on the real frozen set finishes
-      with plausible numbers _(smoke-checked on an unreviewed, all-accepted copy in
-      /private/tmp; real run waits for Checkpoint 2)_
+- [x] Manual: `--candidates u2netp --threads 2` on the real frozen set finishes
+      with plausible numbers _(full run on the frozen set)_
 
 **Dependencies:** Tasks 1, 5
 
@@ -303,10 +300,10 @@ dark/light sheets of each candidate's worst images (20 for the recommended one).
 **Estimated scope:** S
 
 ### Checkpoint 3
-- [ ] Full run: all candidates at `--threads 2 4` on the frozen set
-- [ ] The user reviews the recommended candidate's 20 worst images on dark and
-      light backgrounds
-- [ ] Full tests and Ruff pass
+- [x] Full run: all candidates at `--threads 2 4` on the frozen set
+- [x] The user reviews the recommended candidate's 20 worst images on dark and
+      light backgrounds _(n/a: no candidate recommended)_
+- [x] Full tests and Ruff pass
 
 ## Phase 4: Documentation
 
@@ -319,10 +316,10 @@ Update the SPEC status and record the final recommendation and its report path.
 **Acceptance criteria:**
 - [x] A new user can run sample → reference → review → freeze → benchmark from
       the README alone.
-- [ ] SPEC shows the outcome and links the report id.
+- [x] SPEC shows the outcome and links the report id.
 
 **Verification:**
-- [ ] `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
+- [x] `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
 
 **Dependencies:** Checkpoint 3
 
@@ -331,5 +328,5 @@ Update the SPEC status and record the final recommendation and its report path.
 **Estimated scope:** XS
 
 ### Checkpoint: Complete
-- [ ] All SPEC success criteria checked
-- [ ] Recommendation or "mask-head next" recorded
+- [x] All SPEC success criteria checked _(bars unmet by every candidate → valid outcome)_
+- [x] Recommendation or "mask-head next" recorded
