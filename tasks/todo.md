@@ -4,6 +4,14 @@ Spec: [SPEC.md](../SPEC.md). Plan: [plan.md](plan.md).
 Focused tests: `uv run --group background pytest tests/test_vehicle_background.py`.
 Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`.
 
+## Status (handoff)
+
+Tasks 1–8 are implemented and committed; the README section is written. Blocked
+on **Checkpoint 2**: review every row of
+`data/vehicles/background/eval-sets/20261205T085039.183365Z-e578de34436d4997827fcf65b034f280/references/review.csv`
+(use `references/sheets-enlarged/`). Then run `freeze`, the full `benchmark`,
+Checkpoint 3, and finish Task 9 (SPEC outcome).
+
 ## Phase 1: Core and fail-fast probe
 
 ## Task 1: Background core with rembg removers + teacher probe
@@ -80,9 +88,9 @@ Run a one-off probe outside the CLI:
 **Estimated scope:** S
 
 ### Checkpoint 1
-- [ ] Tests and Ruff pass
-- [ ] All weights are cached and every candidate produces a mask
-- [ ] Teacher probe accepted by the user
+- [x] Tests and Ruff pass
+- [x] All weights are cached and every candidate produces a mask
+- [ ] Teacher probe accepted by the user _(agent review: 22/22 usable; awaiting user)_
 
 ## Phase 2: Evaluation set
 
@@ -141,7 +149,9 @@ overwrites.
 
 **Verification:**
 - [x] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] Manual: run on the real set; sheets are readable at a glance
+- [x] Manual: run on the real set; sheets are readable at a glance
+      _(Small sources are now enlarged; for the drafted set use
+      `references/sheets-enlarged/`, regenerated from the unchanged masks.)_
 
 _Layout: everything lands atomically in `<set>/references/`: `<stem>.png` masks,
 `references.json` (hashes, tags, teacher + weights hash), `sheets/NNN.jpg`, and
@@ -215,7 +225,8 @@ and per tag, and list the 10 worst images. Write `results.json`. The CLI is
 **Verification:**
 - [x] `uv run --group background pytest tests/test_vehicle_background.py`
 - [ ] Manual: `--candidates u2netp --threads 2` on the real frozen set finishes
-      with plausible numbers
+      with plausible numbers _(smoke-checked on an unreviewed, all-accepted copy in
+      /private/tmp; real run waits for Checkpoint 2)_
 
 **Dependencies:** Tasks 1, 5
 
@@ -243,8 +254,9 @@ and per tag, and list the 10 worst images. Write `results.json`. The CLI is
 
 **Verification:**
 - [x] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] Manual: `--candidates u2net u2netp --threads 2 4` shows lower latency at
-      4 threads and sensible RSS
+- [x] Manual: `--candidates u2net u2netp --threads 2 4` shows lower latency at
+      4 threads and sensible RSS _(smoke copy: u2net p95 715→400 ms, u2netp
+      294→166 ms; peak RSS 0.7–0.95 GiB)_
 
 **Dependencies:** Task 6
 
@@ -281,7 +293,7 @@ dark/light sheets of each candidate's worst images (20 for the recommended one).
 
 **Verification:**
 - [x] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] Manual: `summary.md` reads clearly on its own
+- [x] Manual: `summary.md` reads clearly on its own _(smoke copy)_
 
 **Dependencies:** Task 7
 
@@ -305,7 +317,7 @@ step, where artifacts land, and the caveats (local estimates, teacher bias).
 Update the SPEC status and record the final recommendation and its report path.
 
 **Acceptance criteria:**
-- [ ] A new user can run sample → reference → review → freeze → benchmark from
+- [x] A new user can run sample → reference → review → freeze → benchmark from
       the README alone.
 - [ ] SPEC shows the outcome and links the report id.
 
