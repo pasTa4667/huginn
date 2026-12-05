@@ -406,6 +406,58 @@ An earlier `left`/`right`/`unknown` run on 600 Wikimedia Commons images reached
 artifacts were removed. The current workflow uses supplier images from
 `ac-assets/public/vehicles` and two classes.
 
+## Vehicle background-removal evaluation
+
+Chooses a local CPU background remover for supplier vehicle images from evidence
+([SPEC](SPEC.md)). The result must contain only the vehicle: no ground shadows,
+banners, badges, white mattes or halos. Every model sees the image flattened onto
+white; inputs that already have alpha keep `min(model, original)` alpha. The
+optional `background` group (rembg 2.0.88, onnxruntime, onnx) stays out of the
+main install:
+
+```sh
+uv sync --group background
+# 1. Seeded, SHA-256-deduplicated sample: white/alpha/alpha_matte/other = 60/30/15/35.
+uv run --group background huginn vehicles background sample \
+  data/vehicles/sources/<snapshot-id>
+# 2. Teacher (birefnet-general, ~1 GB download once) drafts body-only reference masks.
+uv run --group background huginn vehicles background reference \
+  data/vehicles/background/eval-sets/<set-id> --threads 8
+```
+
+`reference` writes `<set-id>/references/` once: one mask per image, `references.json`
+(hashes, tags `light_vehicle`/`large`), numbered sheets (`sheets/NNN.jpg`: original,
+cutout on dark, cutout on light) and a blank `review.csv`. **Review every row by
+eye** and set `status` to `accepted` or `excluded` with a `reason`. Never edit a
+mask; exclude it instead. Then freeze and benchmark:
+
+```sh
+# 3. Validates the review and hashes; publishes a new frozen set (the draft is unchanged).
+uv run huginn vehicles background freeze data/vehicles/background/eval-sets/<set-id>
+# 4. Each candidate × thread count runs in a fresh spawned process.
+uv run --group background huginn vehicles background benchmark \
+  data/vehicles/background/eval-sets/<frozen-id> --threads 2 4
+# Subsets: --candidates u2netp u2netp-aspect
+```
+
+Candidates: `u2net`, `u2netp`, their aspect-preserving `-aspect` variants (dynamic
+ONNX input, long side 320), `silueta` (licence unknown, so never recommended),
+`isnet-general-use` and `birefnet-general-lite`. Remote (`atlascloud`) and
+non-commercial (`bria-rmbg`) models are rejected. A report under
+`data/vehicles/background/reports/<report-id>/` holds `results.json` (per-image
+IoU, alpha MAE and background leakage; aggregates per category and tag; latency
+mean/p50/p95/max over bytes → PNG; setup time; peak RSS; environment; licences and
+weight hashes), `masks/`, worst-image `sheets/`, and `summary.md`. The summary
+applies the decision rule: the fastest candidate by p95 at 2 threads with IoU ≥ 0.97
+overall and ≥ 0.95 in every category/tag, leakage ≤ 0.5%, p95 ≤ 300 ms and a
+commercial licence. Otherwise it says "none qualifies → mask-head spec next"
+([idea](docs/vehicle-mask-head.md)).
+
+Caveats: thread-limited local latencies only estimate the future VM; confirm there
+before production. References are accepted or excluded teacher drafts, so the set
+leans towards cases the teacher handles; excluded counts are reported per category
+and tag. Keep the frozen manifest's `eval_hashes` out of any future mask training.
+
 ## Generic classification reports
 
 `build_classification_report()` works with ordinary integer or string labels,
