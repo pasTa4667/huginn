@@ -85,15 +85,22 @@ label columns and never `checked_by`. Re-render a "flagged by agent" sheet set s
 the user can check unusable rows first.
 
 **Acceptance criteria:**
-- [ ] Every row has an agent label; unusable rows have ≥ 1 reason; `other` has a
+- [x] Every row has an agent label; unusable rows have ≥ 1 reason; `other` has a
       note.
-- [ ] The helper refuses to touch `checked_by` / `checked_at` and rejects unknown
+- [x] The helper refuses to touch `checked_by` / `checked_at` and rejects unknown
       names or reasons (tested).
-- [ ] A summary of counts per reason goes to the user.
+- [x] A summary of counts per reason goes to the user.
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: the agent-flagged sheets show the expected kinds of problems
+- [x] `uv run pytest tests/test_vehicle_usability.py`
+- [x] Manual: the agent-flagged sheets show the expected kinds of problems
+
+**Outcome:** batch `data/vehicles/usability/labeling/20261205T192037.948986Z-a40acc31fbf840679b59d5ef0146a86f`
+(2,142 rows: 255 mining, 910 orientation, 1,000 random; 2 undecodable excluded).
+Agent: 2,059 usable, 83 unusable — `too_small` 40, `no_vehicle` 22, `multiple_vehicles` 19,
+`cut_off` 2, `artifacts` 0. All unusable rows are mining candidates; the 1,887 grid rows
+(orientation + random) were all judged usable. `too_small` used the larger of the detector
+box and the non-white extent (≥ 120 px stays usable). Flagged rows: `agent-sheets/`.
 
 **Dependencies:** Task 2
 

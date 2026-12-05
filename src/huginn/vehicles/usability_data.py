@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import random
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -423,3 +424,100 @@ def prepare_batch(
         destination = root / batch_id
         _publish(staged, destination)
     return destination
+
+
+# --- agent review ---------------------------------------------------------------------
+
+AGENT_FIELDS = ("label", "reasons", "note")
+
+
+def read_review(batch: Path) -> list[dict]:
+    with (batch / "review.csv").open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if tuple(reader.fieldnames or ()) != REVIEW_FIELDS:
+            raise ValueError("review.csv header does not match the review fields")
+        return list(reader)
+
+
+def check_decision(label: str, reasons: list[str], note: str) -> None:
+    """One review decision is consistent: known label/reasons, reasons iff unusable."""
+    if label not in LABELS:
+        raise ValueError(f"unknown label {label!r}")
+    unknown = set(reasons) - set(REVIEW_REASONS)
+    if unknown:
+        raise ValueError(f"unknown reasons {sorted(unknown)}")
+    if len(set(reasons)) != len(reasons):
+        raise ValueError("repeated reason")
+    if label == "unusable" and not reasons:
+        raise ValueError("unusable needs at least one reason")
+    if label == "usable" and reasons:
+        raise ValueError("usable cannot have reasons")
+    if OTHER in reasons and not note.strip():
+        raise ValueError("'other' needs a note")
+
+
+def apply_agent_review(batch: str | Path, decisions: dict[str, dict]) -> dict:
+    """Write the agent's first pass into review.csv and render agent-sheets/.
+
+    ``decisions`` maps every row name to ``{"label", "reasons", "note"}``. Only the
+    label, agent and annotator columns are written; ``checked_by``/``checked_at`` are
+    never touched, and a batch with any checked row is refused.
+    """
+    batch = _safe_absolute(batch)
+    rows = read_review(batch)
+    names = {row["name"] for row in rows}
+    if decisions.keys() - names:
+        raise ValueError(f"unknown names: {sorted(decisions.keys() - names)[:5]}")
+    if names - decisions.keys():
+        raise ValueError(f"{len(names - decisions.keys())} rows have no agent decision")
+    if any(row["checked_by"] or row["checked_at"] for row in rows):
+        raise ValueError("review already has human-checked rows; agent review refused")
+    for name, decision in decisions.items():
+        if set(decision) - set(AGENT_FIELDS):
+            raise ValueError(f"{name}: agent decisions may only set {', '.join(AGENT_FIELDS)}")
+        check_decision(
+            decision["label"], list(decision.get("reasons", [])), decision.get("note", "")
+        )
+    for row in rows:
+        decision = decisions[row["name"]]
+        reasons = " ".join(decision.get("reasons", []))
+        row |= {
+            "label": decision["label"],
+            "reasons": reasons,
+            "note": decision.get("note", ""),
+            "agent_label": decision["label"],
+            "agent_reasons": reasons,
+            "annotator": "agent",
+        }
+    staged = batch / ".review.csv.tmp"
+    staged.unlink(missing_ok=True)
+    _write_csv(staged, REVIEW_FIELDS, rows)
+    staged.replace(batch / "review.csv")
+
+    manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
+    pool = {row["name"]: row for row in json.loads((batch / "pool.json").read_text())}
+    flagged = [row for row in rows if row["label"] == "unusable"]
+    sheets = batch / "agent-sheets"
+    if sheets.exists():
+        shutil.rmtree(sheets)
+    items = []
+    snapshot = Path(manifest["snapshot_path"])
+    for row in flagged:
+        entry = pool[row["name"]]
+        image = decode_full(_snapshot_bytes(snapshot, entry))
+        text = (
+            f"{row['sheet_row']} {row['name']} {entry['width']}x{entry['height']} {row['reasons']}"
+        )
+        items.append((text, image))
+    write_large_sheets(items, sheets)
+    counts = {
+        "rows": len(rows),
+        "usable": len(rows) - len(flagged),
+        "unusable": len(flagged),
+        "reasons": {
+            reason: sum(reason in row["reasons"].split() for row in flagged)
+            for reason in REVIEW_REASONS
+        },
+    }
+    _json(sheets / "summary.json", counts)
+    return counts

@@ -205,3 +205,65 @@ def test_prepare_cli(sources, capsys):
     assert main(args) == 0  # copies the repository's labeling guide
     assert "pool: 6 unique images" in capsys.readouterr().out
     assert main([*args[:-1], str(sources.mining / "x")]) == 1
+
+
+# --- agent review ----------------------------------------------------------------------
+
+
+def _review(batch):
+    with (batch / "review.csv").open(newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def test_agent_review_fills_agent_columns_only(sources):
+    batch = _prepare(sources)
+    rows = _review(batch)
+    decisions = {row["name"]: {"label": "usable"} for row in rows}
+    first, second = rows[0]["name"], rows[1]["name"]
+    decisions[first] = {"label": "unusable", "reasons": ["multiple_vehicles"]}
+    decisions[second] = {"label": "unusable", "reasons": ["other"], "note": "odd crop"}
+    counts = data.apply_agent_review(batch, decisions)
+    assert counts["unusable"] == 2 and counts["reasons"]["other"] == 1
+    after = _review(batch)
+    assert [r["name"] for r in after] == [r["name"] for r in rows]
+    assert after[0]["label"] == after[0]["agent_label"] == "unusable"
+    assert after[0]["reasons"] == after[0]["agent_reasons"] == "multiple_vehicles"
+    assert after[1]["note"] == "odd crop"
+    assert all(r["annotator"] == "agent" and not r["checked_by"] for r in after)
+    assert len(list((batch / "agent-sheets").glob("*.jpg"))) == 1
+
+    after[0]["checked_by"] = "felix"  # a human started checking: the agent must not overwrite
+    (batch / "review.csv").unlink()
+    data._write_csv(batch / "review.csv", data.REVIEW_FIELDS, after)
+    with pytest.raises(ValueError, match="human-checked"):
+        data.apply_agent_review(batch, decisions)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"label": "maybe"}, "unknown label"),
+        ({"label": "unusable", "reasons": ["blurry"]}, "unknown reasons"),
+        ({"label": "unusable"}, "at least one reason"),
+        ({"label": "usable", "reasons": ["cut_off"]}, "cannot have reasons"),
+        ({"label": "unusable", "reasons": ["other"]}, "needs a note"),
+        ({"label": "usable", "checked_by": "agent"}, "may only set"),
+    ],
+)
+def test_agent_review_rejects_bad_decisions(sources, change, message):
+    batch = _prepare(sources)
+    decisions = {row["name"]: {"label": "usable"} for row in _review(batch)}
+    decisions[next(iter(decisions))] = change
+    with pytest.raises(ValueError, match=message):
+        data.apply_agent_review(batch, decisions)
+    assert not any(r["label"] for r in _review(batch))
+
+
+def test_agent_review_rejects_unknown_and_missing_names(sources):
+    batch = _prepare(sources)
+    decisions = {row["name"]: {"label": "usable"} for row in _review(batch)}
+    with pytest.raises(ValueError, match="unknown names"):
+        data.apply_agent_review(batch, {**decisions, "nope.png": {"label": "usable"}})
+    decisions.popitem()
+    with pytest.raises(ValueError, match="no agent decision"):
+        data.apply_agent_review(batch, decisions)
