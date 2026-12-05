@@ -351,3 +351,124 @@ def test_sample_cli(snapshot, tmp_path, capsys):
     args = ["vehicles", "background", "sample", str(snapshot), "--output-root", str(output)]
     assert main([*args, "--seed", "3"]) == 1  # default targets (~140) are unreachable here
     assert "vehicles background sample:" in capsys.readouterr().err
+
+
+# --- evaluation set: references ------------------------------------------------
+
+
+def _body_remover(image):
+    """Stub teacher: the non-background body of the synthetic vehicles."""
+    pixels = np.asarray(image.convert("RGB")).astype(int)
+    corner = pixels[0, 0]
+    body = np.abs(pixels - corner).sum(axis=2) > 30
+    return Image.fromarray((body * 255).astype(np.uint8), "L")
+
+
+@pytest.fixture
+def eval_set(snapshot, tmp_path):
+    from huginn.vehicles import background_eval
+
+    return background_eval.sample_eval_set(
+        snapshot, seed=7, targets=TARGETS, output_root=tmp_path / "eval-sets"
+    )
+
+
+def _read_review(path):
+    import csv
+
+    with path.open(encoding="utf-8", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def test_reference_drafts_masks_tags_sheets_and_blank_review(eval_set):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    samples = json.loads((eval_set / "samples.json").read_text())
+    calls = []
+
+    def teacher(image):
+        calls.append(image.mode)
+        return _body_remover(image)
+
+    references = background_eval.draft_references(eval_set, remover=teacher)
+    assert references == eval_set / "references"
+    assert calls == ["RGB"] * len(samples)
+    rows = _read_review(references / "review.csv")
+    assert list(rows[0]) == ["row", "name", "category", "tags", "status", "reason"]
+    assert [row["name"] for row in rows] == [row["name"] for row in samples]
+    assert [row["row"] for row in rows] == [str(i) for i in range(1, len(rows) + 1)]
+    assert all(row["status"] == "" and row["reason"] == "" for row in rows)
+    meta = json.loads((references / "references.json").read_text())
+    assert meta["teacher"] == background.TEACHER
+    for row, sample in zip(meta["references"], samples, strict=True):
+        mask = Image.open(references / row["reference"])
+        assert mask.mode == "L" and mask.size == (sample["width"], sample["height"])
+        assert row["reference_sha256"] == background_eval._sha256(references / row["reference"])
+        assert row["image_sha256"] == sample["sha256"]
+    sheets = sorted((references / "sheets").iterdir())
+    assert sheets and sheets[0].suffix == ".jpg"
+    with pytest.raises(ValueError, match="already has references"):
+        background_eval.draft_references(eval_set, remover=teacher)
+
+
+def test_reference_teacher_must_have_teacher_role(eval_set, monkeypatch):
+    from huginn.vehicles import background_eval
+
+    requested = []
+    monkeypatch.setattr(
+        background_eval.background,
+        "create_remover",
+        lambda name, threads: requested.append(name) or _body_remover,
+    )
+    background_eval.draft_references(eval_set, threads=2)
+    assert requested == [background.TEACHER]
+    assert background.MODELS[requested[0]].role == "teacher"
+
+
+def test_reference_rejects_tampered_images(eval_set):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    name = json.loads((eval_set / "samples.json").read_text())[0]["name"]
+    (eval_set / "images" / name).write_bytes(_png(_vehicle("white", size=(41, 25))))
+    with pytest.raises(ValueError, match="checksum"):
+        background_eval.draft_references(eval_set, remover=_body_remover)
+    assert not (eval_set / "references").exists()
+
+
+@pytest.mark.parametrize(("body", "light"), [((235, 235, 240), True), ((40, 45, 60), False)])
+def test_light_vehicle_tag(body, light):
+    from huginn.vehicles import background_eval
+
+    image = Image.new("RGB", (60, 30), "white")
+    image.paste(body, (10, 5, 50, 25))
+    reference = _box_mask((60, 30), (10, 5, 50, 25))
+    tags = background_eval.tags_for(image, reference)
+    assert ("light_vehicle" in tags) is light
+    assert "large" not in tags
+
+
+def test_large_tag():
+    from huginn.vehicles import background_eval
+
+    image = Image.new("RGB", (1001, 1000), "white")
+    assert "large" in background_eval.tags_for(image, _box_mask(image.size, (10, 10, 20, 20)))
+    small = Image.new("RGB", (1000, 1000), "white")
+    assert "large" not in background_eval.tags_for(small, _box_mask(small.size, (1, 1, 5, 5)))
+
+
+def test_reference_cli(eval_set, monkeypatch, capsys):
+    from huginn.cli import main
+    from huginn.vehicles import background_eval
+
+    monkeypatch.setattr(background_eval.background, "create_remover", lambda *_: _body_remover)
+    monkeypatch.setattr(
+        background_eval.background, "model_path", lambda _: eval_set / "manifest.json"
+    )
+    assert main(["vehicles", "background", "reference", str(eval_set), "--threads", "2"]) == 0
+    assert "review.csv" in capsys.readouterr().out
+    assert main(["vehicles", "background", "reference", str(eval_set)]) == 1
+    assert "already has references" in capsys.readouterr().err

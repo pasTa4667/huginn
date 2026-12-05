@@ -288,6 +288,26 @@ def _background_sample(args: argparse.Namespace) -> int:
     return 0
 
 
+def _background_reference(args: argparse.Namespace) -> int:
+    from huginn.vehicles.background_eval import draft_references
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    try:
+        references = draft_references(args.eval_set, threads=args.threads, log=log)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles background reference: {exc}", file=sys.stderr)
+        return 1
+    print(f"drafted teacher references: {references}")
+    print(f"review sheets: {references / 'sheets'}")
+    print(
+        f"Stop: fill {references / 'review.csv'} with accepted or excluded (+ reason) "
+        "for every row, judging each cutout on dark and light; never fix masks."
+    )
+    return 0
+
+
 def _add_background_commands(vehicles) -> None:
     background = vehicles.add_parser(
         "background", help="background-removal evaluation set and benchmark (local CPU)"
@@ -304,6 +324,17 @@ def _add_background_commands(vehicles) -> None:
     sample.add_argument("--seed", type=int, default=42)
     sample.add_argument("--output-root", default="data/vehicles/background/eval-sets")
     sample.set_defaults(func=_background_sample)
+    reference = background.add_parser(
+        "reference",
+        help="draft teacher reference masks, tags, review sheets and a blank review.csv",
+        description=(
+            "Runs the birefnet-general teacher (download ~1 GB on first use) on every sampled "
+            "image flattened onto white. Writes <set>/references once; never overwrites."
+        ),
+    )
+    reference.add_argument("eval_set", help="sampled evaluation set directory")
+    reference.add_argument("--threads", type=int, default=8, help="ORT intra/inter-op threads")
+    reference.set_defaults(func=_background_reference)
 
 
 def build_parser() -> argparse.ArgumentParser:

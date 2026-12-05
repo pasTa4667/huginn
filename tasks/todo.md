@@ -133,15 +133,19 @@ The command is idempotent only into an empty references dir and never
 overwrites.
 
 **Acceptance criteria:**
-- [ ] Uses only the teacher-role model. A stub teacher in tests produces
+- [x] Uses only the teacher-role model. A stub teacher in tests produces
       references, tags and a CSV with blank statuses.
-- [ ] Sheets show the original, the cutout on dark and the cutout on light,
+- [x] Sheets show the original, the cutout on dark and the cutout on light,
       with the review-row number visible.
-- [ ] Tag thresholds are tested on synthetic light and dark bodies.
+- [x] Tag thresholds are tested on synthetic light and dark bodies.
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
 - [ ] Manual: run on the real set; sheets are readable at a glance
+
+_Layout: everything lands atomically in `<set>/references/`: `<stem>.png` masks,
+`references.json` (hashes, tags, teacher + weights hash), `sheets/NNN.jpg`, and
+`review.csv`._
 
 **Dependencies:** Tasks 1, 3
 

@@ -6,6 +6,7 @@ Every artifact is staged and published atomically under a unique id; sources and
 earlier artifacts are never modified.
 """
 
+import csv
 import json
 import random
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from . import background
 from .dataset import _snapshot_bytes
@@ -163,5 +164,157 @@ def sample_eval_set(
             },
         )
         destination = root / set_id
+        _publish(staged, destination)
+    return destination
+
+
+# --- references ---------------------------------------------------------------
+
+REVIEW_FIELDS = ("row", "name", "category", "tags", "status", "reason")
+TAGS = ("light_vehicle", "large")
+LIGHT_LUMINANCE = 160  # median body luminance above this: white/silver vehicle
+LARGE_PIXELS = 1_000_000
+SHEET_ROWS = 8
+SHEET_CELL = (420, 260)
+DARK, LIGHT = (24, 24, 28), (250, 250, 250)
+
+
+def load_sample_set(eval_set: Path) -> tuple[dict, list[dict]]:
+    """Read a sampled set and verify the sample list and every image hash."""
+    manifest = json.loads((eval_set / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("kind") != "background-eval-sample":
+        raise ValueError(f"not a sampled background evaluation set: {eval_set}")
+    if _sha256(eval_set / "samples.json") != manifest["samples_sha256"]:
+        raise ValueError("samples.json checksum mismatch")
+    samples = json.loads((eval_set / "samples.json").read_text(encoding="utf-8"))
+    for row in samples:
+        if PurePosixPath(row["name"]).name != row["name"]:
+            raise ValueError(f"unsafe sample name: {row['name']!r}")
+        if _sha256(eval_set / "images" / row["name"]) != row["sha256"]:
+            raise ValueError(f"image checksum mismatch: {row['name']}")
+    return manifest, samples
+
+
+def tags_for(image: Image.Image, reference: Image.Image) -> list[str]:
+    """``light_vehicle``: median body luminance is high; ``large``: more than 1 Mpx."""
+    tags = []
+    body = np.asarray(reference) >= 128
+    luminance = np.asarray(background.flatten_on_white(image).convert("L"))
+    if body.any() and float(np.median(luminance[body])) > LIGHT_LUMINANCE:
+        tags.append("light_vehicle")
+    if image.width * image.height > LARGE_PIXELS:
+        tags.append("large")
+    return tags
+
+
+def _fit(image: Image.Image, box: tuple[int, int]) -> Image.Image:
+    image = image.copy()
+    image.thumbnail(box, Image.Resampling.LANCZOS)
+    return image
+
+
+def write_sheets(items: list[tuple[str, Image.Image, Image.Image]], directory: Path) -> None:
+    """Numbered sheets: per row the original, the cutout on dark and on light backgrounds.
+
+    ``items`` holds ``(label, original RGBA, alpha)``; the label starts with the row number.
+    """
+    directory.mkdir(parents=True)
+    width, height = SHEET_CELL
+    inner = (width - 12, height - 30)
+    for start in range(0, len(items), SHEET_ROWS):
+        chunk = items[start : start + SHEET_ROWS]
+        sheet = Image.new("RGB", (3 * width, len(chunk) * height), (128, 128, 128))
+        draw = ImageDraw.Draw(sheet)
+        for offset, (label, original, alpha) in enumerate(chunk):
+            y = offset * height
+            cut = original.convert("RGBA")
+            cut.putalpha(alpha)
+            for column, (backdrop, shown) in enumerate(
+                [((128, 128, 128), original), (DARK, cut), (LIGHT, cut)]
+            ):
+                x = column * width
+                sheet.paste(backdrop, (x, y, x + width, y + height))
+                thumb = _fit(shown.convert("RGBA"), inner)
+                sheet.paste(thumb, (x + 6, y + 24), thumb)
+            draw.rectangle((0, y, 3 * width, y + 20), fill=(0, 0, 0))
+            draw.text((6, y + 4), label, fill=(255, 220, 0))
+        sheet.save(directory / f"{start // SHEET_ROWS + 1:03}.jpg", quality=92)
+
+
+def _write_csv(path: Path, fields, rows) -> None:
+    with path.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({key: row.get(key, "") for key in fields} for row in rows)
+
+
+def draft_references(eval_set: str | Path, *, threads: int = 4, remover=None, log=None) -> Path:
+    """Draft teacher reference masks, tags, review sheets and a blank review.csv.
+
+    Writes ``<set>/references/`` atomically and refuses if it already exists.
+    Only the teacher-role model is used; ``remover`` overrides it in tests.
+    """
+    eval_set = _safe_absolute(eval_set)
+    _, samples = load_sample_set(eval_set)
+    destination = eval_set / "references"
+    if destination.exists():
+        raise ValueError(f"set already has references: {destination}")
+    teacher = background.model_spec(background.TEACHER, role="teacher")
+    weights = {}
+    if remover is None:
+        remover = background.create_remover(teacher.name, threads)
+        path = background.model_path(teacher.name)
+        weights = {"teacher_file": path.name, "teacher_sha256": _sha256(path)}
+    created = datetime.now(UTC)
+    with TemporaryDirectory(prefix=".reference-", dir=eval_set) as temporary:
+        staged = Path(temporary) / "references"
+        staged.mkdir()
+        rows, review, items = [], [], []
+        for number, sample in enumerate(samples, start=1):
+            image = background.decode_full(eval_set / "images" / sample["name"])
+            mask = background.combine_alpha(remover(background.flatten_on_white(image)), image)
+            reference = f"{PurePosixPath(sample['name']).stem}.png"
+            mask.save(staged / reference, format="PNG")
+            tags = tags_for(image, mask)
+            rows.append(
+                {
+                    "name": sample["name"],
+                    "image_sha256": sample["sha256"],
+                    "reference": reference,
+                    "reference_sha256": _sha256(staged / reference),
+                    "category": sample["category"],
+                    "tags": tags,
+                }
+            )
+            review.append(
+                {
+                    "row": number,
+                    "name": sample["name"],
+                    "category": sample["category"],
+                    "tags": " ".join(tags),
+                }
+            )
+            label = f"{number}  {sample['name']}  {sample['category']}  {' '.join(tags)}"
+            items.append((label, image, mask))
+            if log is not None:
+                log(f"{number}/{len(samples)} {sample['name']}")
+        _write_csv(staged / "review.csv", REVIEW_FIELDS, review)
+        write_sheets(items, staged / "sheets")
+        _json(
+            staged / "references.json",
+            {
+                "format_version": 1,
+                "created_at": created.isoformat(),
+                "teacher": teacher.name,
+                "teacher_licence": teacher.licence,
+                **weights,
+                "tag_rules": {
+                    "light_vehicle": f"median body luminance > {LIGHT_LUMINANCE}",
+                    "large": f"more than {LARGE_PIXELS} pixels",
+                },
+                "references": rows,
+                **_code_provenance(),
+            },
+        )
         _publish(staged, destination)
     return destination
