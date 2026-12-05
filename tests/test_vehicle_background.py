@@ -968,3 +968,12 @@ def test_empty_mask_error_carries_alpha():
         background.remove_background(source, lambda image: Image.new("L", image.size, 0))
     assert raised.value.alpha.size == (6, 4)
     assert isinstance(raised.value, ValueError)
+
+
+def test_sheet_cells_enlarge_small_sources():
+    from huginn.vehicles import background_eval
+
+    small = Image.new("RGBA", (22, 13), "red")
+    fitted = background_eval._fit(small, (400, 230))
+    assert fitted.width == 389 or fitted.height == 230
+    assert fitted.width > 300

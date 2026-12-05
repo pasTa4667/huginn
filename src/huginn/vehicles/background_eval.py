@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from . import background
 from .dataset import _snapshot_bytes
@@ -209,9 +209,8 @@ def tags_for(image: Image.Image, reference: Image.Image) -> list[str]:
 
 
 def _fit(image: Image.Image, box: tuple[int, int]) -> Image.Image:
-    image = image.copy()
-    image.thumbnail(box, Image.Resampling.LANCZOS)
-    return image
+    """Scale up or down to fit, so edges of small sources are visible on review sheets."""
+    return ImageOps.contain(image, box, Image.Resampling.LANCZOS)
 
 
 def write_sheets(items: list[tuple[str, Image.Image, Image.Image]], directory: Path) -> None:
