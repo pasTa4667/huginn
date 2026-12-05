@@ -1,0 +1,362 @@
+# Todo: Vehicle image usability
+
+Spec: [SPEC.md](../SPEC.md). Plan: [plan.md](plan.md).
+Focused tests: `uv run pytest tests/test_vehicle_usability.py`.
+Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`.
+
+## Phase 1: Real data and early risk check
+
+## Task 1: Taxonomy and extra mining signals
+
+**Description:** Create `usability_data.py` with the taxonomy (`REASONS`,
+`OUTPUTS`, `other`, label values) and pure mining-signal functions:
+- `edge_touch(box, size)`: the vehicle box touches the left or right image
+  edge;
+- `too_small(box)`: the detected vehicle is narrower than 120 px;
+- `jpeg_quality(image)`: estimated from the quantisation tables, `None` for
+  non-JPEG;
+- `blur_score(image)`: Laplacian variance on grey.
+
+`scripts/mine_vehicle_issues.py` imports them and adds the flags `cut_off`,
+`too_small` and `artifacts` (JPEG quality < 30 or blur below a fixed value). Re-run
+the flags from the saved detections (`--detections`) with no model run.
+
+**Acceptance criteria:**
+- [ ] Signal functions are tested on generated images: edge-touching vs centred
+      boxes, widths around 120 px, JPEG saved at q=10 vs q=90, sharp vs blurred.
+- [ ] A new mining run (reusing detections) lists candidate counts for all flags.
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: inspect the `cut_off`, `too_small` and `artifacts` candidate sheets
+
+**Dependencies:** None
+
+**Files likely touched:** `src/huginn/vehicles/usability_data.py`,
+`scripts/mine_vehicle_issues.py`, `tests/test_vehicle_usability.py`
+
+**Estimated scope:** S
+
+## Task 2: `usability prepare`
+
+**Description:** `prepare_batch(snapshot, mining, random, seed, output_root)`
+builds the review pool, unique by SHA-256:
+- every mining candidate;
+- every image in orientation dataset `…d280e2e0`;
+- `random` further seeded images.
+
+It publishes a batch with:
+- `pool.json`: per image, hash, path, source size, mining flags and origin;
+- `review.csv` with the spec's columns, labels blank;
+- sheets: mining-flagged rows first, large, on dark and light backgrounds; then
+  the rest in a compact numbered grid;
+- a copy of `docs/vehicle-usability-labeling-guide.md` (written in this task)
+  with its hash;
+- a manifest.
+
+CLI: `vehicles usability prepare`.
+
+**Acceptance criteria:**
+- [ ] Deterministic for a seed; no duplicate hashes; sources and the mining run
+      unchanged; never overwrites.
+- [ ] Every mining candidate and orientation image is in the pool; `review.csv`
+      starts blank.
+- [ ] The labeling guide defines each reason with examples, lists the usable
+      edge cases (front/rear, small on canvas, banners beside) and explains the
+      check flow.
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: real batch of about 2,100 rows; sheets readable
+
+**Dependencies:** Task 1
+
+**Files likely touched:** `src/huginn/vehicles/usability_data.py`, `src/huginn/cli.py`,
+`docs/vehicle-usability-labeling-guide.md`, `tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+## Task 3: Agent first review
+
+**Description:** Review every sheet by eye and fill `label`, `reasons`, `note`,
+`agent_label`, `agent_reasons` and `annotator=agent` through a small helper
+(`apply_agent_review(batch, decisions)`). The helper writes only the agent and
+label columns and never `checked_by`. Re-render a "flagged by agent" sheet set so
+the user can check unusable rows first.
+
+**Acceptance criteria:**
+- [ ] Every row has an agent label; unusable rows have ≥ 1 reason; `other` has a
+      note.
+- [ ] The helper refuses to touch `checked_by` / `checked_at` and rejects unknown
+      names or reasons (tested).
+- [ ] A summary of counts per reason goes to the user.
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: the agent-flagged sheets show the expected kinds of problems
+
+**Dependencies:** Task 2
+
+**Files likely touched:** `src/huginn/vehicles/usability_data.py`, `tests/test_vehicle_usability.py`
+
+**Estimated scope:** M (mostly review time)
+
+## Task 4: Head, feature cache and frozen-feature probe
+
+**Description:** In `usability_model.py`:
+- load the orientation run read-only (`training.load_run`) and expose its
+  `layer4` map and orientation logits from one forward pass;
+- implement `UsabilityHead` as in the spec (layer4 + log2 source size → 6
+  logits);
+- add a feature cache keyed by image hash and preprocessing version.
+
+Probe: on provisional data (agent labels, ~200 usable plus all agent-unusable
+images, plus a few hundred quick synthetic composites), run 5-fold
+cross-validated training of the head only. Report recall at ≤ 1% false
+rejection per reason.
+
+**Acceptance criteria:**
+- [ ] Orientation logits are bit-identical with and without the head; encoder
+      parameters are unchanged after a head training step (tested with a tiny
+      model).
+- [ ] The cache returns identical features to a fresh forward pass and is keyed
+      by hash and preprocessing version.
+- [ ] The probe report exists. If the frozen features clearly fail (e.g. recall
+      < 50% at ≤ 1% false rejection on real positives), stop and discuss.
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: probe numbers reviewed at Checkpoint 1
+
+**Dependencies:** Task 3 (provisional labels)
+
+**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+### Checkpoint 1 (human)
+- [ ] Probe result accepted (or approach changed)
+- [ ] The user checks every row of `review.csv` and sets `checked_by`
+
+## Phase 2: Dataset and synthetic examples
+
+## Task 5: `usability freeze`
+
+**Description:** `freeze_dataset(batch, approve_review, output_root)` validates
+`review.csv`:
+- every row has `checked_by` and `checked_at`;
+- `label` is usable or unusable;
+- unusable rows have known reasons, usable rows have none, and `other` has a
+  note;
+- hashes match `pool.json`.
+
+It then assigns splits (orientation membership kept, otherwise grouped 70/15/15
+by SHA-256 and pixel hash, stratified, seed 42). It copies images and publishes
+`examples.json`, `splits.json`, the review copy, and a manifest with counts per
+split, label and reason plus agent-vs-human agreement.
+
+**Acceptance criteria:**
+- [ ] Rejects unchecked rows, bad labels or reasons, a usable row with a reason,
+      `other` without a note, hash mismatches and missing `--approve-review`.
+- [ ] Orientation splits are preserved; groups never cross splits; counts are
+      correct (tested).
+- [ ] Warns when the spec minimums are not met (≥ 1,500 usable, ≥ 40 unusable,
+      ≥ 8 unusable in validation and in test).
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: freeze the checked real batch; counts printed
+
+**Dependencies:** Task 3 + Checkpoint 1
+
+**Files likely touched:** `src/huginn/vehicles/usability_data.py`, `src/huginn/cli.py`,
+`tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+## Task 6: Synthetic `multiple_vehicles`, `no_vehicle` + `synthesize`
+
+**Description:** `usability_synthetic.py` with:
+- a variant table (training vs held-out: text strings, fonts, colours,
+  backgrounds, parameter ranges);
+- recipe functions `(rng, sources, variant) -> (image, reasons, params)`;
+- `synthesize(dataset, per_reason, seed, output_root)`, which builds `train`
+  (training variants), `validation` and `test` (held-out variants, ≥ 50 per
+  reason), each from that split's sources only, and publishes images, an items
+  manifest and sample sheets.
+
+Recipes:
+- `multiple_vehicles`: 2–3 alpha cutouts side by side, overlapping or staggered,
+  on varied canvases;
+- `no_vehicle`: a grey silhouette (± "?"), text cards, blank or gradient
+  canvases.
+
+**Acceptance criteria:**
+- [ ] Deterministic for a seed; every item records its recipe, variant,
+      parameters and source hashes; sources come only from the item's split
+      (tested).
+- [ ] `multiple_vehicles` output has ≥ 2 separate alpha blobs; `no_vehicle`
+      contains no source RGB pixels (tested on generated cutouts).
+- [ ] Training and held-out variants share no strings, fonts, colours or
+      backgrounds (tested).
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: sample sheets per recipe look like the real mined examples
+
+**Dependencies:** Task 5
+
+**Files likely touched:** `src/huginn/vehicles/usability_synthetic.py`, `src/huginn/cli.py`,
+`tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+## Task 7: Synthetic `cut_off`, `too_small`, `artifacts`
+
+**Description:** Add three recipes:
+- `cut_off`: crop so 25–60% of the alpha bounds is outside the frame (left,
+  right or top);
+- `too_small`: the vehicle is 40–115 px wide, optionally on a larger canvas;
+- `artifacts`: JPEG quality 3–12, down- and upscaling, blur, text across the
+  body, a banner over the body.
+
+Opaque sources need vehicle bounds: use alpha sources or the frozen mining
+detection box (recorded).
+
+**Acceptance criteria:**
+- [ ] `cut_off` bounds really cross the frame edge; `too_small` vehicle width
+      < 120 px; `artifacts` JPEG items decode with the intended quality (tested).
+- [ ] Every recipe has training and held-out variants; counts meet the spec
+      (≥ 500 training per reason, ≥ 50 per reason for validation and test).
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: real `synthesize` run; sample sheets for all recipes
+
+**Dependencies:** Task 6
+
+**Files likely touched:** `src/huginn/vehicles/usability_synthetic.py`, `tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+### Checkpoint 2 (human)
+- [ ] The user approves one sample sheet per recipe and variant set
+
+## Phase 3: Model
+
+## Task 8: `usability train`
+
+**Description:** `train_head(dataset, synthetic, orientation_run, output_root)`:
+- cache features for real and synthetic training and validation images;
+- train the head with AdamW and BCE over the 6 outputs, seeded, on CPU;
+- select the epoch by validation loss;
+- set the threshold with `choose_threshold` on real validation usable images
+  (≤ 0.5%).
+
+The run stores head weights, config (reasons, threshold, preprocessing,
+orientation run id and model hash), history and manifest. The orientation weights
+are never copied or modified, only referenced by hash.
+
+**Acceptance criteria:**
+- [ ] `choose_threshold` edge cases are tested (no usable images, all equal
+      scores, the 0.5% boundary).
+- [ ] A toy separable set trains to high accuracy; the encoder hash is unchanged
+      after training.
+- [ ] The run records the threshold and validation false rejection and recall
+      (real-only and with synthetic).
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: real training run finishes on CPU; history looks sane
+
+**Dependencies:** Tasks 4, 5, 7
+
+**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `src/huginn/cli.py`,
+`tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+## Task 9: `usability evaluate`
+
+**Description:** `evaluate(run, split, approve_final_test, output_root)`
+reports on real and synthetic images:
+- false rejection (real usable);
+- recall overall, real-only and per reason;
+- Wilson 95% intervals;
+- confusion counts;
+- the detector-rule baseline on the same real images;
+- error sheets (false rejections and misses, dark and light).
+
+Test requires `--approve-final-test` and a ledger entry written before
+inference, so it can be used only once per dataset.
+
+**Acceptance criteria:**
+- [ ] Metrics and Wilson intervals are tested on hand-built scores.
+- [ ] Test without approval fails; a second test use fails (tested).
+- [ ] The report states pass or fail against both bars.
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: validation report on the real run
+
+**Dependencies:** Task 8
+
+**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `src/huginn/cli.py`,
+`tests/test_vehicle_usability.py`
+
+**Estimated scope:** M
+
+## Task 10: `usability predict`
+
+**Description:** `predict(run, image)` runs one encoder forward and returns:
+- orientation, identical to `vehicles predict`;
+- usability: the decision, the unusable score, the threshold and the reason
+  scores.
+
+Measure the head's added CPU latency on 100 real images.
+
+**Acceptance criteria:**
+- [ ] The orientation part equals `training.predict` for the same image
+      (tested).
+- [ ] Invalid images fail clearly; the JSON schema is documented.
+- [ ] Added latency is reported (spec expects < 5 ms).
+
+**Verification:**
+- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: predict on a few real usable and unusable images
+
+**Dependencies:** Task 8
+
+**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `src/huginn/cli.py`,
+`tests/test_vehicle_usability.py`
+
+**Estimated scope:** S
+
+### Checkpoint 3 (human)
+- [ ] Validation report and error sheets reviewed with the user
+- [ ] Decide whether to mine and review more real positives before the single test run
+
+## Phase 4: Final test and docs
+
+## Task 11: Test evaluation, README, SPEC outcome
+
+**Description:** After explicit user approval, run the single test evaluation.
+Add a README usage section (prepare → agent review → human check → freeze →
+synthesize → train → evaluate → predict). Record the outcome and report id in
+SPEC.
+
+**Acceptance criteria:**
+- [ ] The test report exists and states the result against both bars.
+- [ ] README lets a new user run the flow; SPEC records the outcome.
+
+**Verification:**
+- [ ] `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
+
+**Dependencies:** Checkpoint 3
+
+**Files likely touched:** `README.md`, `SPEC.md`
+
+**Estimated scope:** XS
+
+### Checkpoint: Complete
+- [ ] All SPEC success criteria checked
