@@ -45,6 +45,12 @@ MODELS = {
         ModelSpec("u2net", "candidate", "rembg", "u2net", "320x320", *_U2NET_LICENCE),
         ModelSpec("u2netp", "candidate", "rembg", "u2netp", "320x320", *_U2NET_LICENCE),
         ModelSpec(
+            "u2net-aspect", "candidate", "aspect", "u2net", "long side 320, /32", *_U2NET_LICENCE
+        ),
+        ModelSpec(
+            "u2netp-aspect", "candidate", "aspect", "u2netp", "long side 320, /32", *_U2NET_LICENCE
+        ),
+        ModelSpec(
             "silueta",
             "candidate",
             "rembg",
@@ -133,8 +139,13 @@ def _rembg_class(weights: str):
 
 
 def model_path(name: str) -> Path:
-    """Local weights file for a model, downloading it once into the rembg cache."""
-    return Path(_rembg_class(model_spec(name).weights).download_models())
+    """Local weights file for a model, downloading it once into the rembg cache.
+
+    Aspect variants return the dynamic-input rewrite of the rembg weights.
+    """
+    spec = model_spec(name)
+    path = Path(_rembg_class(spec.weights).download_models())
+    return dynamic_model(path) if spec.backend == "aspect" else path
 
 
 def create_remover(name: str, threads: int) -> Remover:
@@ -153,8 +164,75 @@ def create_remover(name: str, threads: int) -> Remover:
     return remover
 
 
-def _aspect_remover(path: Path, options) -> Remover:  # pragma: no cover - added in task 2
-    raise NotImplementedError
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
+
+
+def aspect_size(size: tuple[int, int], long_side: int = 320) -> tuple[int, int]:
+    """Scale the long side to ``long_side``; round both sides to multiples of 32 (min 32)."""
+    scale = long_side / max(size)
+    width, height = (max(32, round(side * scale / 32) * 32) for side in size)
+    return width, height
+
+
+def dynamic_model(path: Path, cache_dir: Path | None = None) -> Path:
+    """Rewrite a fixed-size ONNX model's input/output H and W as dynamic, cached by hash.
+
+    u2net/u2netp are fully convolutional, so only the declared shapes change.
+    """
+    import hashlib
+    import os
+
+    onnx = _require("onnx")
+    path = Path(path)
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    target = (cache_dir or path.parent) / f"{path.stem}-dynamic-{digest[:12]}.onnx"
+    if target.exists():
+        return target
+    model = onnx.load(str(path))
+    for value in [model.graph.input[0], *model.graph.output]:
+        for dim, name in zip(value.type.tensor_type.shape.dim[2:], "hw", strict=True):
+            dim.ClearField("dim_value")
+            dim.dim_param = name
+    del model.graph.value_info[:]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f".{target.name}.{os.getpid()}")
+    onnx.save(model, str(staged))
+    os.replace(staged, target)
+    return target
+
+
+def normalise(image: Image.Image, size: tuple[int, int]):
+    """rembg's u2net preprocessing: Lanczos resize, divide by max, ImageNet mean/std, NCHW."""
+    import numpy as np
+
+    pixels = np.asarray(image.convert("RGB").resize(size, Image.Resampling.LANCZOS), np.float64)
+    pixels = pixels / max(float(pixels.max()), 1e-6)
+    pixels = (pixels - np.array(MEAN)) / np.array(STD)
+    return pixels.transpose(2, 0, 1)[None].astype(np.float32)
+
+
+def mask_from_prediction(prediction, size: tuple[int, int]) -> Image.Image:
+    """Min-max normalise a 2-D prediction and resize it to the source size (as rembg)."""
+    import numpy as np
+
+    low, high = float(prediction.min()), float(prediction.max())
+    scaled = (prediction - low) / max(high - low, 1e-6)
+    mask = Image.fromarray((np.clip(scaled, 0, 1) * 255).astype(np.uint8), mode="L")
+    return mask.resize(size, Image.Resampling.LANCZOS)
+
+
+def _aspect_remover(path: Path, options) -> Remover:
+    ort = _require("onnxruntime")
+    session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+    input_name = session.get_inputs()[0].name
+
+    def remover(image: Image.Image) -> Image.Image:
+        prediction = session.run(None, {input_name: normalise(image, aspect_size(image.size))})
+        return mask_from_prediction(prediction[0][0, 0], image.size)
+
+    return remover
 
 
 def decode_full(value: bytes | str | Path) -> Image.Image:

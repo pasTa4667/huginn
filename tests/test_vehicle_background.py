@@ -147,3 +147,72 @@ def test_remove_background_end_to_end_with_stub_remover():
 def test_decode_rejects_invalid_bytes():
     with pytest.raises(ValueError, match="invalid or unsupported"):
         background.decode_full(b"not an image")
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        ((640, 400), (320, 192)),  # landscape: 200 rounds to 192
+        ((400, 640), (192, 320)),  # portrait
+        ((320, 320), (320, 320)),
+        ((10, 6), (320, 192)),  # tiny inputs are enlarged like the fixed model
+        ((8000, 3000), (320, 128)),  # huge
+        ((5000, 40), (320, 32)),  # extreme aspect keeps the minimum of 32
+    ],
+)
+def test_aspect_size(size, expected):
+    assert background.aspect_size(size) == expected
+
+
+def test_aspect_variants_are_licensed_candidates():
+    for name, weights in (("u2net-aspect", "u2net"), ("u2netp-aspect", "u2netp")):
+        spec = background.model_spec(name, role="candidate")
+        assert (spec.backend, spec.weights, spec.licence) == ("aspect", weights, "Apache-2.0")
+
+
+def test_normalise_and_mask_from_prediction():
+    tensor = background.normalise(Image.new("RGB", (40, 20), (255, 0, 0)), (64, 32))
+    assert tensor.shape == (1, 3, 32, 64) and tensor.dtype == np.float32
+    assert tensor[0, 0, 0, 0] == pytest.approx((1 - 0.485) / 0.229, rel=1e-5)
+    prediction = np.zeros((4, 4), np.float32)
+    prediction[1:3, 1:3] = 7.0
+    mask = background.mask_from_prediction(prediction, (4, 4))
+    assert mask.mode == "L" and mask.size == (4, 4)
+    assert mask.getpixel((1, 1)) == 255 and mask.getpixel((0, 0)) == 0
+
+
+def _fixed_conv_model(path):
+    """A tiny fully convolutional model declared with a fixed 1x3x320x320 input."""
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+
+    weights = np.random.default_rng(0).normal(size=(1, 3, 3, 3)).astype(np.float32)
+    graph = helper.make_graph(
+        [helper.make_node("Conv", ["input", "w"], ["output"], pads=[1, 1, 1, 1])],
+        "fixed",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 320, 320])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, 320, 320])],
+        [numpy_helper.from_array(weights, "w")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, str(path))
+    return path
+
+
+def test_dynamic_rewrite_accepts_non_square_and_matches_fixed(tmp_path):
+    ort = pytest.importorskip("onnxruntime")
+    fixed = _fixed_conv_model(tmp_path / "tiny.onnx")
+    dynamic = background.dynamic_model(fixed, tmp_path / "cache")
+    assert dynamic.parent == tmp_path / "cache" and "dynamic" in dynamic.name
+    assert background.dynamic_model(fixed, tmp_path / "cache") == dynamic  # cached
+    square = np.random.default_rng(1).normal(size=(1, 3, 320, 320)).astype(np.float32)
+    expected = ort.InferenceSession(str(fixed)).run(None, {"input": square})[0]
+    session = ort.InferenceSession(str(dynamic))
+    np.testing.assert_allclose(session.run(None, {"input": square})[0], expected, atol=1e-5)
+    wide = np.zeros((1, 3, 128, 320), np.float32)
+    assert session.run(None, {"input": wide})[0].shape == (1, 1, 128, 320)
+
+    remover = background._aspect_remover(dynamic, background.session_options(1))
+    mask = remover(Image.new("RGB", (300, 100), "white"))
+    assert mask.mode == "L" and mask.size == (300, 100)

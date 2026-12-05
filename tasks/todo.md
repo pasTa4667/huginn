@@ -60,16 +60,17 @@ Run a one-off probe outside the CLI:
   source size.
 
 **Acceptance criteria:**
-- [ ] `aspect_size` is correct for landscape, portrait, tiny and huge inputs,
+- [x] `aspect_size` is correct for landscape, portrait, tiny and huge inputs,
       with a minimum of 32.
-- [ ] The rewritten model accepts non-square inputs and matches the fixed model
+- [x] The rewritten model accepts non-square inputs and matches the fixed model
       at 320×320 within a small tolerance. This test is skipped without `onnx`
       or cached weights.
-- [ ] Both variants are in the model table with licences.
+- [x] Both variants are in the model table with licences.
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] Manual: one real image through each variant produces a plausible mask
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] Manual: one real image through each variant produces a plausible mask
+      _(2 images × all 7 candidates; u2netp-aspect keeps a PREMIUM banner.)_
 
 **Dependencies:** Task 1
 
