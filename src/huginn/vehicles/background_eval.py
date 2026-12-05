@@ -580,19 +580,26 @@ def run_candidate(frozen: Path, items, name, threads, mask_dir: Path, factory, c
     started = clock()
     remover = factory(name, threads)
     for raw in raws[:WARMUP]:
-        background.remove_background(raw, remover)
+        try:
+            background.remove_background(raw, remover)
+        except background.EmptyMaskError:
+            pass
     setup_s = clock() - started
     mask_dir.mkdir(parents=True)
-    latencies = []
+    latencies, empty = [], []
     for item, raw in zip(items, raws, strict=True):
         begin = clock()
-        _, alpha = background.remove_background(raw, remover)
+        try:
+            _, alpha = background.remove_background(raw, remover)
+        except background.EmptyMaskError as error:  # a miss to score, not a failed run
+            alpha = error.alpha
+            empty.append(item["name"])
         latencies.append((clock() - begin) * 1000)
         alpha.save(mask_dir / _mask_name(item), format="PNG")  # outside the timed region
-    return {"setup_s": setup_s, "latencies_ms": latencies}
+    return {"setup_s": setup_s, "latencies_ms": latencies, "empty": empty}
 
 
-def score_masks(frozen: Path, items, mask_dir: Path, latencies) -> list[dict]:
+def score_masks(frozen: Path, items, mask_dir: Path, latencies, empty=()) -> list[dict]:
     images = []
     for item, latency in zip(items, latencies, strict=True):
         with Image.open(frozen / "references" / item["reference"]) as reference:
@@ -608,6 +615,7 @@ def score_masks(frozen: Path, items, mask_dir: Path, latencies) -> list[dict]:
                 "mae": alpha_mae(alpha, reference),
                 "leakage": background_leakage(alpha, reference),
                 "latency_ms": latency,
+                "empty": item["name"] in empty,
             }
         )
     return images
@@ -956,6 +964,7 @@ def benchmark(
             background.model_spec(name, role="candidate")
         factory = background.create_remover
     clock = clock or perf_counter
+    models = {name: model_record(name) for name in candidates}  # fail fast on missing weights
     root = _safe_absolute(output_root)
     created, report_id = _new_id()
     root.mkdir(parents=True, exist_ok=True)
@@ -984,7 +993,9 @@ def benchmark(
                         {**run, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
                     )
                     continue
-                images = score_masks(frozen, items, mask_dir, timing["latencies_ms"])
+                images = score_masks(
+                    frozen, items, mask_dir, timing["latencies_ms"], timing["empty"]
+                )
                 runs.append(
                     {
                         **run,
@@ -1010,7 +1021,7 @@ def benchmark(
             "candidates": candidates,
             "threads": list(threads),
             "runs": runs,
-            "models": {name: model_record(name) for name in candidates},
+            "models": models,
             "environment": environment(),
             "caveat": (
                 "Local thread-limited numbers estimate the target VM; confirm the chosen "

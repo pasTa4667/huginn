@@ -938,3 +938,33 @@ def test_summary_states_mask_head_outcome(frozen, tmp_path):
     summary = (report / "summary.md").read_text()
     assert "none qualifies → mask-head spec next" in summary
     assert "licence" in summary
+
+
+def test_empty_mask_scores_as_a_miss_not_a_failed_run(frozen, tmp_path):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    def factory(name, threads):
+        return lambda image: Image.new("L", image.size, 0)
+
+    report = background_eval.benchmark(
+        frozen,
+        candidates=["blank"],
+        threads=[2],
+        output_root=tmp_path / "reports",
+        factory=factory,
+        isolate=False,
+    )
+    (run,) = json.loads((report / "results.json").read_text())["runs"]
+    assert run["status"] == "ok"
+    assert run["quality"]["overall"]["iou"] == 0.0
+    assert all(image["empty"] for image in run["images"])
+
+
+def test_empty_mask_error_carries_alpha():
+    source = _png(Image.new("RGB", (6, 4), "white"))
+    with pytest.raises(background.EmptyMaskError) as raised:
+        background.remove_background(source, lambda image: Image.new("L", image.size, 0))
+    assert raised.value.alpha.size == (6, 4)
+    assert isinstance(raised.value, ValueError)

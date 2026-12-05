@@ -27,6 +27,14 @@ Remover = Callable[[Image.Image], Image.Image]
 CROP_THRESHOLD = 8
 
 
+class EmptyMaskError(ValueError):
+    """The mask has no visible pixels; ``alpha`` keeps it for scoring."""
+
+    def __init__(self, alpha: Image.Image):
+        super().__init__("empty foreground mask")
+        self.alpha = alpha
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     name: str
@@ -275,7 +283,7 @@ def cutout(image: Image.Image, alpha: Image.Image) -> Image.Image:
     """Apply alpha and crop to its visible bounds; an empty mask is an error."""
     bounds = alpha.point(lambda value: 255 if value > CROP_THRESHOLD else 0).getbbox()
     if bounds is None:
-        raise ValueError("empty foreground mask")
+        raise EmptyMaskError(alpha)
     result = image.convert("RGBA")
     result.putalpha(alpha)
     return result.crop(bounds)
