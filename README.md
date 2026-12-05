@@ -448,10 +448,15 @@ non-commercial (`bria-rmbg`) models are rejected. A report under
 IoU, alpha MAE and background leakage; aggregates per category and tag; latency
 mean/p50/p95/max over bytes → PNG; setup time; peak RSS; environment; licences and
 weight hashes), `masks/`, worst-image `sheets/`, and `summary.md`. The summary
-applies the decision rule: the fastest candidate by p95 at 2 threads with IoU ≥ 0.97
-overall and ≥ 0.95 in every category/tag, leakage ≤ 0.5%, p95 ≤ 300 ms and a
-commercial licence. Otherwise it says "none qualifies → mask-head spec next"
+applies the decision rule: the fastest candidate by p95 at 4 threads with IoU ≥ 0.97
+overall and ≥ 0.95 in every category/tag, leakage ≤ 0.5% beyond 3 px of the vehicle
+(soft edges inside that band don't count), p95 ≤ 300 ms and a commercial licence.
+Otherwise it says "none qualifies → mask-head spec next"
 ([idea](docs/vehicle-mask-head.md)).
+
+`huginn vehicles background rescore <report>` recomputes metrics, decision, summary
+and sheets from a report's saved masks without rerunning models, under a new id.
+Current result: `u2net-aspect` (see [SPEC](SPEC.md) "Outcome").
 
 Caveats: thread-limited local latencies only estimate the future VM; confirm there
 before production. References are accepted or excluded teacher drafts, so the set

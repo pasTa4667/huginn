@@ -6,9 +6,9 @@ Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format
 
 ## Status
 
-Done. Outcome: **none qualifies → mask-head spec next** (see SPEC.md "Outcome").
-Frozen set `20261205T102204.681083Z-40970787444d4281b6ab3655a04461ad`; report
-`20261205T102211.877161Z-8e27e9abfb4f4a6dbccfd4b24f9130e0`.
+Recommended **u2net-aspect** under the revised bars (SPEC Decisions 6–7):
+rescored report `20261205T133340.339855Z-12b8785efb5842e290ff9c018ee3faa2`.
+Pending: user visual review of `sheets/u2net-aspect/` (20 worst images, dark/light).
 
 ## Phase 1: Core and fail-fast probe
 
@@ -301,8 +301,8 @@ dark/light sheets of each candidate's worst images (20 for the recommended one).
 
 ### Checkpoint 3
 - [x] Full run: all candidates at `--threads 2 4` on the frozen set
-- [x] The user reviews the recommended candidate's 20 worst images on dark and
-      light backgrounds _(n/a: no candidate recommended)_
+- [ ] The user reviews the recommended candidate's 20 worst images on dark and
+      light backgrounds _(u2net-aspect, after the bar revision)_
 - [x] Full tests and Ruff pass
 
 ## Phase 4: Documentation

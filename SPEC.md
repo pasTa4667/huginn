@@ -1,36 +1,40 @@
 # Spec: Vehicle background-removal evaluation
 
-Status: **Done — none qualifies → mask-head spec next.** Plan:
-[tasks/plan.md](tasks/plan.md), tasks: [tasks/todo.md](tasks/todo.md).
+Status: **Recommended `u2net-aspect`** (revised bars, see Decisions 6–7); pending
+visual review of its 20 worst images. Plan: [tasks/plan.md](tasks/plan.md), tasks:
+[tasks/todo.md](tasks/todo.md).
 
 ## Outcome
 
-Report `data/vehicles/background/reports/20261205T102211.877161Z-8e27e9abfb4f4a6dbccfd4b24f9130e0`
+Benchmark `data/vehicles/background/reports/20261205T102211.877161Z-8e27e9abfb4f4a6dbccfd4b24f9130e0`
 on frozen set `20261205T102204.681083Z-40970787444d4281b6ab3655a04461ad` (140 accepted,
-0 excluded; teacher `birefnet-general`). Every candidate passes the IoU bar but fails
-the 0.5% leakage bar, so **none qualifies → mask-head spec next**
-([docs/vehicle-mask-head.md](docs/vehicle-mask-head.md)).
+0 excluded; teacher `birefnet-general`). Under the original bars every candidate
+failed leakage (none qualifies). After the bar revision the masks were rescored,
+without rerunning models, into
+`data/vehicles/background/reports/20261205T133340.339855Z-12b8785efb5842e290ff9c018ee3faa2`:
+**recommended `u2net-aspect`**.
 
-| candidate (2 threads) | IoU | min group IoU | leakage | p95 ms | licence |
-|---|---:|---:|---:|---:|---|
-| u2net | 0.984 | 0.977 | 2.81% | 1210 | Apache-2.0 |
-| u2netp | 0.977 | 0.966 | 3.82% | 457 | Apache-2.0 |
-| u2net-aspect | 0.982 | 0.975 | 2.90% | 588 | Apache-2.0 |
-| u2netp-aspect | 0.973 | 0.957 | 4.06% | 217 | Apache-2.0 |
-| silueta | 0.981 | 0.976 | 2.16% | 304 | unknown |
-| isnet-general-use | 0.984 | 0.978 | 3.02% | 3063 | Apache-2.0 |
-| birefnet-general-lite | 0.987 | 0.975 | 1.87% | 8964 | MIT |
+| candidate | IoU | min group IoU | leakage | leakage > 3 px | p95 ms, 2 thr | p95 ms, 4 thr | licence |
+|---|---:|---:|---:|---:|---:|---:|---|
+| u2net | 0.984 | 0.977 | 2.81% | 0.37% | 1210 | 681 | Apache-2.0 |
+| u2netp | 0.977 | 0.966 | 3.82% | 1.00% | 457 | 263 | Apache-2.0 |
+| **u2net-aspect** | 0.982 | 0.975 | 2.90% | 0.43% | 588 | 295 | Apache-2.0 |
+| u2netp-aspect | 0.973 | 0.957 | 4.06% | 1.19% | 217 | 117 | Apache-2.0 |
+| silueta | 0.981 | 0.976 | 2.16% | 0.33% | 304 | 206 | unknown |
+| isnet-general-use | 0.984 | 0.978 | 3.02% | 0.47% | 3063 | 1696 | Apache-2.0 |
+| birefnet-general-lite | 0.987 | 0.975 | 1.87% | 0.25% | 8964 | 6123 | MIT |
 
-Notes for the next spec:
-- Most leakage sits within 3 px of the vehicle edge. Beyond that band it is
-  0.25–1.19%: the worst sheets show kept PREMIUM banners and ground shadows for
-  the u2netp variants. Whether soft edges should count fully is an open question;
-  the bar was not changed after seeing results.
-- Local latency on the M3 Pro is noisy: an earlier smoke run measured u2netp p95
-  at 294 ms and u2net at 715 ms (2 threads). The decision does not depend on it,
-  because leakage fails for every candidate.
+Notes:
+- `u2net-aspect` matches u2net's quality (15 vs 11 images with >1% background
+  kept beyond 3 px; 5 vs 6 head-to-head wins) at about half the latency. Roughly
+  10% of images still show a visible defect (kept banner fragment or shadow);
+  the worst IoU is 0.79.
+- Local latency on the M3 Pro is noisy (an earlier smoke run measured u2netp p95 at
+  294 ms vs 457 ms here at 2 threads). u2net-aspect passes the 4-thread bar by only
+  5 ms locally; the target VM will likely need a GPU (Decision 8).
 - References are accepted teacher drafts (birefnet-general), so the set leans
   towards cases the teacher handles.
+
 Background: [docs/vehicle-mask-head.md](docs/vehicle-mask-head.md). The earlier
 rembg/shadow prototype is preserved on branch `backup/rembg-shadows`.
 
@@ -276,15 +280,16 @@ unit tests.
   - latency and peak RSS;
   - environment and licences;
   - worst-image sheets.
-- [ ] **Quality bar**, against reviewed references (_no candidate met it: all
-  fail leakage; this is the valid "mask-head next" outcome_):
+- [x] **Quality bar**, against reviewed references (_met by u2net-aspect under the
+  revised leakage bar; its visual review is pending_):
   - mean IoU ≥ 0.97 overall and ≥ 0.95 in every category/tag;
-  - mean background leakage ≤ 0.5%;
+  - mean background leakage ≤ 0.5%, counted beyond 3 px of the reference
+    vehicle (revised, Decision 6);
   - the recommended candidate's 20 worst images pass visual review on dark and
     light backgrounds.
-- [ ] **Latency bar**: p95 processing ≤ 300 ms per image at
-  **2 threads** locally, to be confirmed on the target VM (_only u2netp-aspect
-  met it in the final run_).
+- [x] **Latency bar**: p95 processing ≤ 300 ms per image at
+  **4 threads** locally (revised, Decision 7), to be confirmed on the target VM
+  (_u2net-aspect: 295 ms_).
 - [x] `summary.md` states the decision-rule outcome: a recommended candidate,
   or "none qualifies → mask-head spec next".
 - [x] All tests and Ruff pass; README documents usage.
@@ -307,3 +312,13 @@ unit tests.
 5. **Target VM:** none chosen yet. Local thread-limited numbers stand in as
    estimates. Re-check on the real instance once it is chosen (not in this
    spec).
+6. **Leakage bar revised after seeing results** (user-approved): mean leakage
+   ≤ 0.5% is measured only beyond 3 px (square neighbourhood) of the reference
+   vehicle. Inside that band, soft edges from low-resolution masks dominated the
+   original metric (80–90% of it). Full leakage is still reported.
+7. **Latency bar revised** (user-approved): p95 ≤ 300 ms at 4 threads instead
+   of 2.
+8. **Target VM:** likely a GPU instance, because CPU latency is borderline for every
+   model that meets the quality bar. GPU inference was not measured here; confirm
+   u2net-aspect (and, if quality matters more, birefnet-general-lite) on the
+   chosen instance.
