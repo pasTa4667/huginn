@@ -98,17 +98,19 @@ targets, output_root)` and the CLI command.
   seed, rules, counts and code provenance. Publish atomically.
 
 **Acceptance criteria:**
-- [ ] Deterministic for a seed; no duplicate hashes; sources unchanged.
-- [ ] Category rules are tested on synthetic images (white border, transparent
+- [x] Deterministic for a seed; no duplicate hashes; sources unchanged.
+- [x] Category rules are tested on synthetic images (white border, transparent
       border, matte, yellow border).
-- [ ] Fails clearly if a category cannot reach its target. Never overwrites an
+- [x] Fails clearly if a category cannot reach its target. Never overwrites an
       existing set.
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
-- [ ] Manual: `uv run --group background huginn vehicles background sample
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] Manual: `uv run --group background huginn vehicles background sample
       data/vehicles/sources/<snapshot-id>` yields ~140 images with the expected
-      counts
+      counts _(set `20261205T085039.183365Z-e578de34436d4997827fcf65b034f280`:
+      60/30/15/35, 1 undecodable skipped; `other` ≈ 15 banners, 3 checkerboards,
+      rest tight crops on white/grey)_
 
 **Dependencies:** Task 1
 

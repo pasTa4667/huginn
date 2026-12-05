@@ -216,3 +216,138 @@ def test_dynamic_rewrite_accepts_non_square_and_matches_fixed(tmp_path):
     remover = background._aspect_remover(dynamic, background.session_options(1))
     mask = remover(Image.new("RGB", (300, 100), "white"))
     assert mask.mode == "L" and mask.size == (300, 100)
+
+
+# --- evaluation set: sampling -------------------------------------------------
+
+
+def _vehicle(kind: str, size=(40, 24), body=(30, 60, 160)) -> Image.Image:
+    """A synthetic 'vehicle' rectangle on a background typical of each category."""
+    backgrounds = {
+        "white": (255, 255, 255, 255),
+        "alpha": (0, 0, 0, 0),
+        "alpha_matte": (255, 255, 255, 255),
+        "other": (255, 204, 0, 255),
+    }
+    image = Image.new("RGBA", size, backgrounds[kind])
+    image.paste((*body, 255), (8, 6, size[0] - 8, size[1] - 4))
+    if kind == "alpha_matte":
+        image.putpixel((size[0] // 2, 2), (255, 255, 255, 120))  # alpha present, border opaque
+    return image
+
+
+@pytest.mark.parametrize("kind", ["white", "alpha", "alpha_matte", "other"])
+def test_category_rules_on_synthetic_borders(kind):
+    from huginn.vehicles import background_eval
+
+    assert background_eval.categorize(_vehicle(kind)) == kind
+
+
+def test_category_rules_edge_cases():
+    from huginn.vehicles import background_eval
+
+    grey = Image.new("RGB", (40, 20), (230, 230, 230))
+    assert background_eval.categorize(grey) == "other"
+    checker = Image.new("RGB", (40, 20), "white")
+    for x in range(0, 40, 2):
+        checker.putpixel((x, 0), (200, 200, 200))
+    assert background_eval.categorize(checker) == "other"
+    opaque_rgba = Image.new("RGBA", (40, 20), (255, 255, 255, 255))
+    assert background_eval.categorize(opaque_rgba) == "white"
+
+
+@pytest.fixture
+def snapshot(tmp_path):
+    from huginn.vehicles import source
+
+    originals = tmp_path / "originals"
+    counts = {"white": 4, "alpha": 3, "alpha_matte": 2, "other": 3}
+    for kind, count in counts.items():
+        for index in range(count):
+            folder = originals / kind
+            folder.mkdir(parents=True, exist_ok=True)
+            image = _vehicle(kind, size=(40 + index, 24), body=(30 + index, 60, 160))
+            (folder / f"{index}.png").write_bytes(_png(image))
+    (originals / "white/copy.png").write_bytes((originals / "white/0.png").read_bytes())
+    (originals / "broken.png").write_bytes(b"not an image")
+    return source.import_snapshot(originals, output_root=tmp_path / "snapshots")
+
+
+TARGETS = {"white": 2, "alpha": 2, "alpha_matte": 1, "other": 2}
+
+
+def _tree_hashes(root):
+    import hashlib
+
+    return {
+        path.relative_to(root): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_sample_is_seeded_stratified_unique_and_leaves_sources(snapshot, tmp_path):
+    import hashlib
+    import json
+
+    from huginn.vehicles import background_eval
+
+    before = _tree_hashes(snapshot)
+    output = tmp_path / "eval-sets"
+    first = background_eval.sample_eval_set(snapshot, seed=7, targets=TARGETS, output_root=output)
+    second = background_eval.sample_eval_set(snapshot, seed=7, targets=TARGETS, output_root=output)
+    assert first != second
+    assert _tree_hashes(snapshot) == before
+
+    samples = json.loads((first / "samples.json").read_text())
+    assert [row["sha256"] for row in samples] == [
+        row["sha256"] for row in json.loads((second / "samples.json").read_text())
+    ]
+    assert len({row["sha256"] for row in samples}) == len(samples) == sum(TARGETS.values())
+    for row in samples:
+        data = (first / "images" / row["name"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == row["sha256"]
+        assert row["category"] == background_eval.categorize(background.decode_full(data))
+    manifest = json.loads((first / "manifest.json").read_text())
+    assert manifest["counts"] == TARGETS
+    assert manifest["seed"] == 7 and manifest["targets"] == TARGETS
+    assert manifest["snapshot_id"] == snapshot.name
+    assert (
+        manifest["samples_sha256"]
+        == hashlib.sha256((first / "samples.json").read_bytes()).hexdigest()
+    )
+    assert manifest["code_revision"]
+
+
+def test_sample_visits_every_unique_file_when_needed(snapshot, tmp_path):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    everything = {"white": 4, "alpha": 3, "alpha_matte": 2, "other": 3}
+    eval_set = background_eval.sample_eval_set(
+        snapshot, seed=0, targets=everything, output_root=tmp_path / "eval-sets"
+    )
+    manifest = json.loads((eval_set / "manifest.json").read_text())
+    assert manifest["unique_files"] == manifest["visited"] == 13  # duplicate copy.png dropped
+    assert manifest["undecodable"] == 1
+
+
+def test_sample_fails_clearly_when_a_category_is_short(snapshot, tmp_path):
+    from huginn.vehicles import background_eval
+
+    output = tmp_path / "eval-sets"
+    with pytest.raises(ValueError, match="alpha_matte: 2 of 5"):
+        background_eval.sample_eval_set(
+            snapshot, seed=1, targets={**TARGETS, "alpha_matte": 5}, output_root=output
+        )
+    assert not output.exists() or not [p for p in output.iterdir() if not p.name.startswith(".")]
+
+
+def test_sample_cli(snapshot, tmp_path, capsys):
+    from huginn.cli import main
+
+    output = tmp_path / "eval-sets"
+    args = ["vehicles", "background", "sample", str(snapshot), "--output-root", str(output)]
+    assert main([*args, "--seed", "3"]) == 1  # default targets (~140) are unreachable here
+    assert "vehicles background sample:" in capsys.readouterr().err

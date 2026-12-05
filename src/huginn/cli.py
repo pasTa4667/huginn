@@ -270,6 +270,42 @@ def _vehicles_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _background_sample(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.background_eval import sample_eval_set
+
+    try:
+        eval_set = sample_eval_set(args.snapshot, seed=args.seed, output_root=args.output_root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"vehicles background sample: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((eval_set / "manifest.json").read_text(encoding="utf-8"))
+    print(f"sampled evaluation set: {eval_set}")
+    print(
+        f"counts: {json.dumps(manifest['counts'])}; undecodable skipped: {manifest['undecodable']}"
+    )
+    return 0
+
+
+def _add_background_commands(vehicles) -> None:
+    background = vehicles.add_parser(
+        "background", help="background-removal evaluation set and benchmark (local CPU)"
+    ).add_subparsers(dest="background_command", required=True)
+    sample = background.add_parser(
+        "sample",
+        help="copy a seeded, stratified, deduplicated evaluation set from a snapshot",
+        description=(
+            "Categories white/alpha/alpha_matte/other with targets 60/30/15/35. "
+            "The snapshot is never modified; the new set is published under a unique id."
+        ),
+    )
+    sample.add_argument("snapshot", help="vehicle source snapshot directory")
+    sample.add_argument("--seed", type=int, default=42)
+    sample.add_argument("--output-root", default="data/vehicles/background/eval-sets")
+    sample.set_defaults(func=_background_sample)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="huginn")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -474,6 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="separate approval; reserves one final test use before inference",
     )
     vehicle_eval.set_defaults(func=_vehicles_evaluate)
+    _add_background_commands(vehicles)
 
     return parser
 
