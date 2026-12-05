@@ -235,14 +235,14 @@ and per tag, and list the 10 worst images. Write `results.json`. The CLI is
   model file hashes and licences.
 
 **Acceptance criteria:**
-- [ ] Latency stats (mean/p50/p95/max) are tested with a fake clock. RSS unit
+- [x] Latency stats (mean/p50/p95/max) are tested with a fake clock. RSS unit
       conversion is tested for macOS and Linux.
-- [ ] A child failure is reported per candidate without aborting other
+- [x] A child failure is reported per candidate without aborting other
       candidates.
-- [ ] Thread settings are recorded per run and reach `SessionOptions`.
+- [x] Thread settings are recorded per run and reach `SessionOptions`.
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
 - [ ] Manual: `--candidates u2net u2netp --threads 2 4` shows lower latency at
       4 threads and sensible RSS
 

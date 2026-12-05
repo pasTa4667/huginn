@@ -729,3 +729,80 @@ def test_benchmark_cli_rejects_non_candidates(frozen, tmp_path, capsys):
     assert "teacher, not a candidate" in capsys.readouterr().err
     assert main([*args, "--candidates", "bria-rmbg"]) == 1
     assert "non-commercial" in capsys.readouterr().err
+
+
+# --- benchmark: isolation, latency and environment ------------------------------
+
+
+def test_latency_stats():
+    from huginn.vehicles import background_eval
+
+    stats = background_eval.latency_stats([10.0, 20.0, 30.0, 40.0, 100.0])
+    assert stats == {"mean": 40.0, "p50": 30.0, "p95": pytest.approx(88.0), "max": 100.0}
+
+
+def test_run_candidate_times_with_fake_clock(frozen, tmp_path):
+    from huginn.vehicles import background_eval
+
+    _, items = background_eval.load_frozen_set(frozen)
+    ticks = iter([0.0, 1.5] + [value for i in range(len(items)) for value in (i, i + 0.05)])
+    timing = background_eval.run_candidate(
+        frozen, items, "good", 2, tmp_path / "masks", _stub_factory, lambda: next(ticks)
+    )
+    assert timing["setup_s"] == 1.5
+    assert timing["latencies_ms"] == pytest.approx([50.0] * len(items))
+    assert len(list((tmp_path / "masks").iterdir())) == len(items)
+
+
+@pytest.mark.parametrize(
+    ("platform", "value", "expected"),
+    [("darwin", 2_000_000, 2_000_000), ("linux", 2_000, 2_048_000)],
+)
+def test_peak_rss_units(platform, value, expected):
+    from huginn.vehicles import background_eval
+
+    assert background_eval.rss_bytes(value, platform) == expected
+
+
+def _failing_factory(name, threads):
+    if name == "broken":
+        raise RuntimeError("weights missing")
+    return _stub_factory(name, threads)
+
+
+def test_isolated_runs_report_failures_without_aborting(frozen, tmp_path):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    report = background_eval.benchmark(
+        frozen,
+        candidates=["broken", "good"],
+        threads=[1],
+        output_root=tmp_path / "reports",
+        factory=_failing_factory,
+    )
+    results = json.loads((report / "results.json").read_text())
+    broken, good = results["runs"]
+    assert broken["status"] == "failed" and "weights missing" in broken["error"]
+    assert not (report / "masks/broken-t1").exists()
+    assert good["status"] == "ok" and good["isolated"] is True
+    assert good["threads"] == 1 and good["session_options"] == {"intra_op": 1, "inter_op": 1}
+    assert good["peak_rss_bytes"] > 10_000_000
+    assert set(good["latency_ms"]) == {"mean", "p50", "p95", "max"}
+    environment = results["environment"]
+    assert {"machine", "cpu", "cpu_count", "os", "python", "onnxruntime", "rembg"} <= set(
+        environment
+    )
+
+
+def test_model_records_include_licence_and_weights(monkeypatch, tmp_path):
+    from huginn.vehicles import background_eval
+
+    weights = tmp_path / "u2netp.onnx"
+    weights.write_bytes(b"weights")
+    monkeypatch.setattr(background_eval.background, "model_path", lambda name: weights)
+    record = background_eval.model_record("u2netp")
+    assert record["licence"] == "Apache-2.0" and record["commercial"] is True
+    assert record["file"] == "u2netp.onnx" and record["sha256"] == background_eval._sha256(weights)
+    assert background_eval.model_record("good") == {"licence": "unknown", "commercial": None}

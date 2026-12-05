@@ -9,6 +9,7 @@ earlier artifacts are never modified.
 import csv
 import json
 import random
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -612,6 +613,104 @@ def score_masks(frozen: Path, items, mask_dir: Path, latencies) -> list[dict]:
     return images
 
 
+def latency_stats(latencies: list[float]) -> dict:
+    values = np.asarray(latencies, dtype=float)
+    return {
+        "mean": float(values.mean()),
+        "p50": float(np.percentile(values, 50)),
+        "p95": float(np.percentile(values, 95)),
+        "max": float(values.max()),
+    }
+
+
+def rss_bytes(max_rss: int, platform: str) -> int:
+    """``ru_maxrss`` is bytes on macOS and KiB on Linux."""
+    return max_rss if platform == "darwin" else max_rss * 1024
+
+
+def _peak_rss() -> int:
+    import resource
+    import sys
+
+    return rss_bytes(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, sys.platform)
+
+
+def measure_run(frozen: Path, items, name, threads, mask_dir: Path, factory) -> dict:
+    """Child-process entry point: one candidate at one thread count."""
+    from time import perf_counter
+
+    timing = run_candidate(frozen, items, name, threads, mask_dir, factory, perf_counter)
+    return {**timing, "peak_rss_bytes": _peak_rss()}
+
+
+def _isolated(frozen: Path, items, name, threads, mask_dir: Path, factory) -> dict:
+    """Run in a fresh spawned process so thread limits and RSS don't leak between runs."""
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+        return pool.submit(measure_run, frozen, items, name, threads, mask_dir, factory).result()
+
+
+def _cpu_name() -> str:
+    import platform
+    import subprocess
+
+    try:
+        if platform.system() == "Darwin":
+            return subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+            ).strip()
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return platform.processor() or "unknown"
+
+
+def environment() -> dict:
+    import os
+    import platform
+    from importlib.metadata import PackageNotFoundError, version
+
+    def package(name):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return None
+
+    return {
+        "machine": platform.machine(),
+        "cpu": _cpu_name(),
+        "cpu_count": os.cpu_count(),
+        "os": platform.platform(),
+        "python": platform.python_version(),
+        "onnxruntime": package("onnxruntime"),
+        "rembg": package("rembg"),
+        "numpy": package("numpy"),
+        "pillow": package("pillow"),
+    }
+
+
+def model_record(name: str) -> dict:
+    """Licence and weights identity for the report; unknown names are never recommendable."""
+    if name not in background.MODELS:
+        return {"licence": "unknown", "commercial": None}
+    spec = background.MODELS[name]
+    path = background.model_path(name)
+    return {
+        "weights": spec.weights,
+        "backend": spec.backend,
+        "input": spec.input,
+        "licence": spec.licence,
+        "licence_url": spec.licence_url,
+        "commercial": spec.commercial,
+        "file": path.name,
+        "sha256": _sha256(path),
+    }
+
+
 def benchmark(
     frozen: str | Path,
     *,
@@ -619,7 +718,7 @@ def benchmark(
     threads: list[int] = (2, 4),
     output_root: str | Path = "data/vehicles/background/reports",
     factory=None,
-    isolate: bool = False,
+    isolate: bool = True,
     clock=None,
 ) -> Path:
     """Score candidates against a frozen set and publish ``results.json`` under a new id."""
@@ -634,8 +733,6 @@ def benchmark(
         for name in candidates:
             background.model_spec(name, role="candidate")
         factory = background.create_remover
-    if isolate:
-        raise NotImplementedError("process isolation arrives with task 7")
     clock = clock or perf_counter
     root = _safe_absolute(output_root)
     created, report_id = _new_id()
@@ -647,14 +744,32 @@ def benchmark(
         for name in candidates:
             for count in threads:
                 mask_dir = staged / "masks" / f"{name}-t{count}"
-                timing = run_candidate(frozen, items, name, count, mask_dir, factory, clock)
+                run = {
+                    "candidate": name,
+                    "threads": count,
+                    "session_options": {"intra_op": count, "inter_op": count},
+                    "isolated": isolate,
+                }
+                try:
+                    if isolate:
+                        timing = _isolated(frozen, items, name, count, mask_dir, factory)
+                    else:
+                        timing = run_candidate(frozen, items, name, count, mask_dir, factory, clock)
+                        timing["peak_rss_bytes"] = _peak_rss()
+                except Exception as exc:  # report per candidate, keep the others running
+                    shutil.rmtree(mask_dir, ignore_errors=True)
+                    runs.append(
+                        {**run, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                    continue
                 images = score_masks(frozen, items, mask_dir, timing["latencies_ms"])
                 runs.append(
                     {
-                        "candidate": name,
-                        "threads": count,
+                        **run,
                         "status": "ok",
                         "setup_s": timing["setup_s"],
+                        "latency_ms": latency_stats(timing["latencies_ms"]),
+                        "peak_rss_bytes": timing["peak_rss_bytes"],
                         "quality": aggregate(images),
                         "worst": worst(images),
                         "images": images,
@@ -675,6 +790,12 @@ def benchmark(
                 "candidates": candidates,
                 "threads": list(threads),
                 "runs": runs,
+                "models": {name: model_record(name) for name in candidates},
+                "environment": environment(),
+                "caveat": (
+                    "Local thread-limited numbers estimate the target VM; confirm the chosen "
+                    "candidate on the real instance type before production use."
+                ),
                 **_code_provenance(),
             },
         )
