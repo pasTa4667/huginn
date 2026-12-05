@@ -34,7 +34,17 @@ KEEP_SCORE = 0.3  # recorded
 VEHICLE_SCORE = 0.5  # counted as a vehicle
 SIGNIFICANT = 0.15  # second vehicle box must be >= this share of the largest box's area
 SMALL = 0.15  # largest vehicle box below this share of the image area
-FLAGS = ("multiple_vehicles", "no_vehicle", "small_vehicle", "undecodable")
+# A box lying mostly inside an already-counted larger box is usually part of the same
+# vehicle (the detector often adds a front/rear-half box), not a second vehicle.
+CONTAINED = 0.6
+UNCERTAIN_CONTAINED = 0.8
+FLAGS = (
+    "multiple_vehicles",
+    "multiple_vehicles_uncertain",
+    "no_vehicle",
+    "small_vehicle",
+    "undecodable",
+)
 
 
 def detect(model, device, image: Image.Image) -> list[dict]:
@@ -55,23 +65,44 @@ def detect(model, device, image: Image.Image) -> list[dict]:
     ]
 
 
+def _area(box) -> float:
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def count_vehicles(boxes: list, contained: float) -> int:
+    """Significant, non-nested vehicle boxes (largest first)."""
+    kept = []
+    for box in sorted(boxes, key=_area, reverse=True):
+        if kept and _area(box) < SIGNIFICANT * _area(kept[0]):
+            continue
+        overlaps = (
+            _area([max(box[0], k[0]), max(box[1], k[1]), min(box[2], k[2]), min(box[3], k[3])])
+            for k in kept
+        )
+        if any(overlap > contained * _area(box) for overlap in overlaps):
+            continue
+        kept.append(box)
+    return len(kept)
+
+
 def signals(row: dict) -> dict:
     width, height = row["width"], row["height"]
-    vehicles = [d for d in row["detections"] if d["score"] >= VEHICLE_SCORE]
-    areas = sorted((d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1]) for d in vehicles)
-    areas.reverse()
-    significant = [a for a in areas if areas and a >= SIGNIFICANT * areas[0]]
-    largest = areas[0] / (width * height) if areas else 0.0
+    vehicles = [d["box"] for d in row["detections"] if d["score"] >= VEHICLE_SCORE]
+    significant = count_vehicles(vehicles, CONTAINED)
+    loose = count_vehicles(vehicles, UNCERTAIN_CONTAINED)
+    largest = max(map(_area, vehicles), default=0.0) / (width * height)
     flags = []
-    if len(significant) >= 2:
+    if significant >= 2:
         flags.append("multiple_vehicles")
+    elif loose >= 2:
+        flags.append("multiple_vehicles_uncertain")
     if not vehicles:
         flags.append("no_vehicle")
     elif largest < SMALL:
         flags.append("small_vehicle")
     return {
         "vehicles": len(vehicles),
-        "significant_vehicles": len(significant),
+        "significant_vehicles": significant,
         "top_score": max((d["score"] for d in row["detections"]), default=0.0),
         "largest_box_share": round(largest, 4),
         "flags": flags,
@@ -107,6 +138,9 @@ def main() -> None:
     parser.add_argument("--output-root", type=Path, default=Path("data/vehicles/usability/mining"))
     parser.add_argument("--limit", type=int, help="only the first N unique images (smoke test)")
     parser.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    parser.add_argument(
+        "--detections", type=Path, help="reuse an earlier detections.jsonl; no model run"
+    )
     args = parser.parse_args()
 
     inventory = json.loads((args.snapshot / "inventory.json").read_text())
@@ -115,7 +149,14 @@ def main() -> None:
         unique.setdefault(row["sha256"], row)
     rows = list(unique.values())[: args.limit]
     weights = detection.FasterRCNN_ResNet50_FPN_V2_Weights.COCO_V1
-    model = detection.fasterrcnn_resnet50_fpn_v2(weights=weights).eval().to(args.device)
+    saved = {}
+    if args.detections:
+        for line in args.detections.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            saved[row["sha256"]] = row
+        model = None
+    else:
+        model = detection.fasterrcnn_resnet50_fpn_v2(weights=weights).eval().to(args.device)
 
     created = datetime.now(UTC)
     output = args.output_root / f"{created:%Y%m%dT%H%M%S.%fZ}-{uuid4().hex}"
@@ -125,6 +166,14 @@ def main() -> None:
     with (output / "detections.jsonl").open("x", encoding="utf-8") as stream:
         for index, source in enumerate(rows, start=1):
             row = {"path": source["path"], "sha256": source["sha256"]}
+            if source["sha256"] in saved:
+                previous = saved[source["sha256"]]
+                row |= {key: previous[key] for key in ("detections", "width", "height", "error")
+                        if key in previous}  # fmt: skip
+                row |= signals(row) if "error" not in row else {"flags": ["undecodable"]}
+                stream.write(json.dumps(row) + "\n")
+                results.append(row)
+                continue
             try:
                 image = flatten_on_white(decode_full(images_root / source["path"]))
             except ValueError as exc:
@@ -160,11 +209,14 @@ def main() -> None:
             sorted(Counter(row.get("significant_vehicles", 0) for row in results).items())
         ),
         "detector": f"torchvision fasterrcnn_resnet50_fpn_v2 {weights.name} (COCO)",
+        "reused_detections": str(args.detections) if args.detections else None,
         "device": args.device,
         "thresholds": {
             "recorded_score": KEEP_SCORE,
             "vehicle_score": VEHICLE_SCORE,
             "significant_area_share_of_largest": SIGNIFICANT,
+            "nested_box_share": CONTAINED,
+            "uncertain_nested_box_share": UNCERTAIN_CONTAINED,
             "small_vehicle_image_share": SMALL,
             "nms_iou_class_agnostic": 0.5,
         },
