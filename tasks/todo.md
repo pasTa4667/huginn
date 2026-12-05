@@ -57,17 +57,17 @@ It publishes a batch with:
 CLI: `vehicles usability prepare`.
 
 **Acceptance criteria:**
-- [ ] Deterministic for a seed; no duplicate hashes; sources and the mining run
+- [x] Deterministic for a seed; no duplicate hashes; sources and the mining run
       unchanged; never overwrites.
-- [ ] Every mining candidate and orientation image is in the pool; `review.csv`
+- [x] Every mining candidate and orientation image is in the pool; `review.csv`
       starts blank.
-- [ ] The labeling guide defines each reason with examples, lists the usable
+- [x] The labeling guide defines each reason with examples, lists the usable
       edge cases (front/rear, small on canvas, banners beside) and explains the
       check flow.
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: real batch of about 2,100 rows; sheets readable
+- [x] `uv run pytest tests/test_vehicle_usability.py`
+- [x] Manual: real batch of about 2,100 rows; sheets readable
 
 **Dependencies:** Task 1
 

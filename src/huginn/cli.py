@@ -359,6 +359,56 @@ def _background_rescore(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usability_prepare(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.usability_data import prepare_batch
+
+    try:
+        batch = prepare_batch(
+            args.snapshot,
+            mining=args.mining,
+            random_count=args.random,
+            seed=args.seed,
+            orientation_dataset=args.orientation_dataset,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles usability prepare: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
+    print(f"review batch: {batch}")
+    print(
+        f"pool: {manifest['pool_size']} unique images; origins "
+        f"{json.dumps(manifest['origin_counts'])}; excluded {len(manifest['exclusions'])}"
+    )
+    print(f"Stop: review {batch / 'sheets'} and fill {batch / 'review.csv'} (see the guide).")
+    return 0
+
+
+def _add_usability_commands(vehicles) -> None:
+    from huginn.vehicles.usability_data import ORIENTATION_DATASET
+
+    usability = vehicles.add_parser(
+        "usability", help="vehicle image usability: review data, synthetic data, model"
+    ).add_subparsers(dest="usability_command", required=True)
+    prepare = usability.add_parser(
+        "prepare",
+        help="publish a review batch: pool, sheets and a blank review.csv",
+        description=(
+            "Pool (unique by SHA-256): every mining candidate, every orientation-dataset "
+            "image and --random further seeded images. Inputs are never modified."
+        ),
+    )
+    prepare.add_argument("snapshot", help="vehicle source snapshot directory")
+    prepare.add_argument("--mining", required=True, help="mining run directory")
+    prepare.add_argument("--random", type=int, default=1000)
+    prepare.add_argument("--seed", type=int, default=42)
+    prepare.add_argument("--orientation-dataset", default=str(ORIENTATION_DATASET))
+    prepare.add_argument("--output-root", default="data/vehicles/usability/labeling")
+    prepare.set_defaults(func=_usability_prepare)
+
+
 def _add_background_commands(vehicles) -> None:
     background = vehicles.add_parser(
         "background", help="background-removal evaluation set and benchmark (local CPU)"
@@ -625,6 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vehicle_eval.set_defaults(func=_vehicles_evaluate)
     _add_background_commands(vehicles)
+    _add_usability_commands(vehicles)
 
     return parser
 

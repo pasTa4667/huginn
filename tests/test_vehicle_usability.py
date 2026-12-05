@@ -1,10 +1,15 @@
 """Offline contracts for vehicle image usability: taxonomy, signals, review, model."""
 
+import csv
+import hashlib
 import io
+import json
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
+from huginn.vehicles import source
 from huginn.vehicles import usability_data as data
 
 
@@ -86,3 +91,117 @@ def test_mining_flags():
     assert data.mining_flags((400, 100), box, **{**sharp, "quality": 20}) == ["artifacts"]
     assert data.mining_flags((400, 100), box, **{**sharp, "blur": 10.0}) == ["artifacts"]
     assert data.mining_flags((400, 100), None, contact=0.0, quality=None, blur=1000.0) == []
+
+
+# --- prepare ---------------------------------------------------------------------------
+
+
+def _digests(root):
+    return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.fixture
+def sources(tmp_path):
+    """Snapshot of 14 generated images (one broken, one duplicate), mining run, orientation set."""
+    original = tmp_path / "original"
+    original.mkdir()
+    for index in range(12):
+        image = _scene((200 + 10 * index, 120))
+        ImageDraw.Draw(image).text((5, 5), str(index), fill="black")
+        image.save(original / f"{index:02}.png")
+    (original / "dup.png").write_bytes((original / "03.png").read_bytes())
+    (original / "broken.jpg").write_bytes(b"not an image")
+    snapshot = source.import_snapshot(original, output_root=tmp_path / "sources")
+    inventory = {
+        r["path"]: r["sha256"] for r in json.loads((snapshot / "inventory.json").read_text())
+    }
+    mining = tmp_path / "mining" / "run"
+    mining.mkdir(parents=True)
+    flags = {"00.png": ["multiple_vehicles"], "01.png": ["cut_off", "artifacts"],
+             "broken.jpg": ["undecodable"]}  # fmt: skip
+    lines = [
+        {"path": path, "sha256": sha, "flags": flags.get(path, []), "blur": 900.0}
+        for path, sha in sorted(inventory.items())
+        if path != "dup.png"
+    ]
+    (mining / "detections.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    orientation = tmp_path / "orientation"
+    orientation.mkdir()
+    examples = [
+        {"image_id": f"id{i}", "sha256": inventory[f"0{i}.png"]} for i in (1, 2, 3)
+    ]  # 01 is also mined
+    (orientation / "examples.json").write_text(json.dumps(examples))
+    splits = {"train": ["id1", "id2"], "validation": ["id3"], "test": []}
+    (orientation / "splits.json").write_text(json.dumps(splits))
+    (orientation / "manifest.json").write_text("{}")
+    guide = tmp_path / "guide.md"
+    guide.write_text("# guide\n")
+    return SimpleNamespace(
+        snapshot=snapshot, mining=mining, orientation=orientation, guide=guide,
+        inventory=inventory, root=tmp_path,
+    )  # fmt: skip
+
+
+def _prepare(sources, **kwargs):
+    return data.prepare_batch(
+        sources.snapshot,
+        mining=sources.mining,
+        orientation_dataset=sources.orientation,
+        guide=sources.guide,
+        **{"random_count": 4, "seed": 42, "output_root": sources.root / "labeling", **kwargs},
+    )
+
+
+def test_prepare_pool_review_and_isolation(sources):
+    inputs = {
+        root: _digests(root) for root in (sources.snapshot, sources.mining, sources.orientation)
+    }
+    first, second = _prepare(sources), _prepare(sources)
+    assert first != second
+    assert (first / "pool.json").read_bytes() == (second / "pool.json").read_bytes()
+    pool = json.loads((first / "pool.json").read_text())
+    hashes = [r["sha256"] for r in pool]
+    assert len(hashes) == len(set(hashes)) == 2 + 2 + 4  # mined, orientation-only, random
+    by_path = {r["path"]: r for r in pool}
+    assert by_path["01.png"]["origins"] == ["mining", "orientation"]
+    assert by_path["01.png"]["orientation_split"] == "train"
+    assert by_path["03.png"]["orientation_split"] == "validation"
+    assert sum("random" in r["origins"] for r in pool) == 4
+    assert [r["sheet_row"] for r in pool] == list(range(1, 9))
+    assert [r["path"] for r in pool[:2]] == ["00.png", "01.png"]  # flagged first, by flag order
+    assert "broken.jpg" not in by_path
+    with (first / "review.csv").open(newline="") as stream:
+        review = list(csv.DictReader(stream))
+    assert tuple(review[0]) == data.REVIEW_FIELDS
+    assert [r["name"] for r in review] == [r["name"] for r in pool]
+    assert all(not r[k] for r in review for k in ("label", "reasons", "agent_label", "checked_by"))
+    manifest = json.loads((first / "manifest.json").read_text())
+    assert manifest["origin_counts"] == {"mining": 2, "orientation": 3, "random": 4}
+    assert manifest["guide_sha256"] == hashlib.sha256(b"# guide\n").hexdigest()
+    assert manifest["pool_sha256"] == hashlib.sha256((first / "pool.json").read_bytes()).hexdigest()
+    assert len(list((first / "sheets").glob("*.jpg"))) == 2  # one large page, one grid page
+    assert {root: _digests(root) for root in inputs} == inputs
+
+
+def test_prepare_seed_changes_random_draw_and_rejects_bad_input(sources):
+    pool = lambda path: {r["sha256"] for r in json.loads((path / "pool.json").read_text())}  # noqa: E731
+    assert pool(_prepare(sources, seed=1)) != pool(_prepare(sources, seed=2))
+    with pytest.raises(ValueError, match="random images are decodable"):
+        _prepare(sources, random_count=50)
+    with pytest.raises(ValueError, match="overlap"):
+        _prepare(sources, output_root=sources.mining / "out")
+    with (sources.mining / "detections.jsonl").open("a") as stream:
+        stream.write(json.dumps({"sha256": "f" * 64, "flags": ["no_vehicle"]}) + "\n")
+    with pytest.raises(ValueError, match="not in the snapshot"):
+        _prepare(sources)
+
+
+def test_prepare_cli(sources, capsys):
+    from huginn.cli import main
+
+    args = ["vehicles", "usability", "prepare", str(sources.snapshot), "--mining",
+            str(sources.mining), "--random", "2", "--orientation-dataset",
+            str(sources.orientation), "--output-root", str(sources.root / "cli")]  # fmt: skip
+    assert main(args) == 0  # copies the repository's labeling guide
+    assert "pool: 6 unique images" in capsys.readouterr().out
+    assert main([*args[:-1], str(sources.mining / "x")]) == 1

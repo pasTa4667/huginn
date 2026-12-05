@@ -76,7 +76,7 @@ mining signals (T1) ──► prepare (T2) ──► agent review (T3) ──►
 
 ### Phase 1: Real data and early risk check
 - [x] Task 1: Taxonomy and extra mining signals (cut_off, too_small, artifacts candidates)
-- [ ] Task 2: `usability prepare`: review pool, sheets, review.csv, labeling guide
+- [x] Task 2: `usability prepare`: review pool, sheets, review.csv, labeling guide
 - [ ] Task 3: Agent first review of the batch
 - [ ] Task 4: Head, feature cache and frozen-feature probe (fail fast)
 

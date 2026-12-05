@@ -3,10 +3,22 @@
 Mining signals only *find* review candidates; labels always come from the review.
 """
 
+import csv
+import hashlib
 import io
+import json
+import random
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageOps
+
+from .background import decode_full
+from .dataset import _snapshot_bytes
+from .source import _code_provenance, _publish, _safe_absolute, _sha256
 
 REASONS = ("multiple_vehicles", "no_vehicle", "cut_off", "too_small", "artifacts")
 OTHER = "other"  # reviewer-only catch-all; trains only the overall output
@@ -127,3 +139,287 @@ def mining_flags(size: tuple[int, int], box, *, contact: float, quality, blur: f
 def open_raw(raw: bytes) -> Image.Image:
     """Open encoded bytes lazily, keeping format metadata such as JPEG tables."""
     return Image.open(io.BytesIO(raw))
+
+
+# --- prepare --------------------------------------------------------------------------
+
+ORIENTATION_DATASET = Path(
+    "data/vehicles/datasets/20261201T201037.383566Z-d280e2e052ca46209d533aa61995e557"
+)
+GUIDE = Path(__file__).resolve().parents[3] / "docs" / "vehicle-usability-labeling-guide.md"
+REVIEW_FIELDS = (
+    "name",
+    "sha256",
+    "sheet_row",
+    "label",
+    "reasons",
+    "note",
+    "agent_label",
+    "agent_reasons",
+    "annotator",
+    "checked_by",
+    "checked_at",
+)
+# Sheet order of mining flags: likeliest unusable first. undecodable never enters the pool.
+FLAG_ORDER = (
+    "no_vehicle",
+    "multiple_vehicles",
+    "cut_off",
+    "artifacts",
+    "too_small",
+    "multiple_vehicles_uncertain",
+    "small_vehicle",
+)
+DARK, LIGHT = (24, 24, 28), (250, 250, 250)
+LARGE_CELL = (480, 300)  # flagged rows: one per row, dark and light panels
+LARGE_ROWS = 6
+GRID_CELL = (200, 160)  # the rest: compact numbered grid
+GRID_COLUMNS, GRID_ROWS = 6, 8
+
+
+def _new_id() -> tuple[datetime, str]:
+    created = datetime.now(UTC)
+    return created, f"{created:%Y%m%dT%H%M%S.%fZ}-{uuid4().hex}"
+
+
+def _json(path: Path, value) -> None:
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _write_csv(path: Path, fields, rows) -> None:
+    with path.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({key: row.get(key, "") for key in fields} for row in rows)
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _panel(image: Image.Image, size: tuple[int, int], backdrop) -> Image.Image:
+    """The image fitted (up or down) into ``size`` and composited on ``backdrop``."""
+    panel = Image.new("RGB", size, backdrop)
+    thumb = ImageOps.contain(image.convert("RGBA"), size, Image.Resampling.LANCZOS)
+    offset = ((size[0] - thumb.width) // 2, (size[1] - thumb.height) // 2)
+    panel.paste(thumb, offset, thumb)
+    return panel
+
+
+def write_large_sheets(items: list[tuple[str, Image.Image]], directory: Path, start: int = 1):
+    """One image per row on dark and on light; ``items`` holds ``(label, RGBA image)``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    width, height = LARGE_CELL
+    inner = (width - 12, height - 30)
+    for first in range(0, len(items), LARGE_ROWS):
+        chunk = items[first : first + LARGE_ROWS]
+        sheet = Image.new("RGB", (2 * width, len(chunk) * height), (128, 128, 128))
+        draw = ImageDraw.Draw(sheet)
+        for offset, (label, image) in enumerate(chunk):
+            y = offset * height
+            for column, backdrop in enumerate((DARK, LIGHT)):
+                sheet.paste(_panel(image, inner, backdrop), (column * width + 6, y + 24))
+            draw.rectangle((0, y, 2 * width, y + 20), fill=(0, 0, 0))
+            draw.text((6, y + 4), label, fill=(255, 220, 0))
+        sheet.save(directory / f"{start + first // LARGE_ROWS:03}.jpg", quality=90)
+    return start + -(-len(items) // LARGE_ROWS)
+
+
+def write_grid_sheets(items: list[tuple[str, Image.Image]], directory: Path, start: int = 1):
+    """Compact numbered grid on light grey for a fast scan of (mostly) usable images."""
+    directory.mkdir(parents=True, exist_ok=True)
+    width, height = GRID_CELL
+    per_sheet = GRID_COLUMNS * GRID_ROWS
+    for first in range(0, len(items), per_sheet):
+        chunk = items[first : first + per_sheet]
+        lines = -(-len(chunk) // GRID_COLUMNS)
+        sheet = Image.new("RGB", (GRID_COLUMNS * width, lines * height), (90, 90, 90))
+        draw = ImageDraw.Draw(sheet)
+        for offset, (label, image) in enumerate(chunk):
+            x, y = offset % GRID_COLUMNS * width, offset // GRID_COLUMNS * height
+            sheet.paste(_panel(image, (width - 6, height - 20), LIGHT), (x + 3, y + 17))
+            draw.text((x + 4, y + 3), label, fill=(255, 220, 0))
+        sheet.save(directory / f"{start + first // per_sheet:03}.jpg", quality=90)
+    return start + -(-len(items) // per_sheet)
+
+
+def _snapshot_inventory(snapshot: Path) -> tuple[dict, dict]:
+    """Manifest and first-path-per-SHA-256 unique inventory rows of a snapshot."""
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    if _sha256(snapshot / "inventory.json") != manifest["inventory_sha256"]:
+        raise ValueError("inventory checksum mismatch")
+    unique = {}
+    for row in sorted(
+        json.loads((snapshot / "inventory.json").read_text(encoding="utf-8")),
+        key=lambda row: row["path"],
+    ):
+        path = PurePosixPath(row["path"])
+        if path.is_absolute() or ".." in path.parts or str(path) != row["path"]:
+            raise ValueError(f"unsafe inventory path: {row['path']!r}")
+        unique.setdefault(row["sha256"], row)
+    return manifest, unique
+
+
+def _orientation_splits(dataset: Path) -> dict[str, str]:
+    """SHA-256 → orientation split for every image of the orientation dataset."""
+    examples = json.loads((dataset / "examples.json").read_text(encoding="utf-8"))
+    splits = json.loads((dataset / "splits.json").read_text(encoding="utf-8"))
+    by_id = {row["image_id"]: row["sha256"] for row in examples}
+    return {by_id[i]: name for name, ids in splits.items() for i in ids}
+
+
+SIGNAL_KEYS = (
+    "vehicles",
+    "significant_vehicles",
+    "top_score",
+    "vehicle_width",
+    "edge_contact",
+    "jpeg_quality",
+    "blur",
+)
+
+
+def prepare_batch(
+    snapshot: str | Path,
+    *,
+    mining: str | Path,
+    random_count: int = 1000,
+    seed: int = 42,
+    orientation_dataset: str | Path = ORIENTATION_DATASET,
+    guide: str | Path = GUIDE,
+    output_root: str | Path = "data/vehicles/usability/labeling",
+) -> Path:
+    """Publish a review batch: pool.json, blank review.csv, sheets, guide copy, manifest.
+
+    The pool is unique by SHA-256: every mining candidate, every orientation-dataset
+    image and ``random_count`` further seeded images. Undecodable images are listed
+    in the manifest, never pooled. Sources, the mining run and the dataset are only read.
+    """
+    if random_count < 0:
+        raise ValueError("random count must not be negative")
+    snapshot, root = _safe_absolute(snapshot), _safe_absolute(output_root)
+    mining, orientation = _safe_absolute(mining), _safe_absolute(orientation_dataset)
+    guide = _safe_absolute(guide)
+    for other in (snapshot, mining, orientation):
+        if root == other or root in other.parents or other in root.parents:
+            raise ValueError(f"input and output trees overlap: {other}")
+    snapshot_manifest, unique = _snapshot_inventory(snapshot)
+    detections = {row["sha256"]: row for row in _read_jsonl(mining / "detections.jsonl")}
+    orientation_split = _orientation_splits(orientation)
+    unknown = (detections.keys() | orientation_split.keys()) - unique.keys()
+    if unknown:
+        raise ValueError(f"{len(unknown)} mining/orientation images are not in the snapshot")
+
+    entries: dict[str, dict] = {}
+
+    def add(sha: str, origin: str) -> None:
+        entries.setdefault(sha, {"origins": []})["origins"].append(origin)
+
+    for sha in sorted(detections):
+        if detections[sha]["flags"]:
+            add(sha, "mining")
+    for sha in sorted(orientation_split):
+        add(sha, "orientation")
+    order = sorted(unique)
+    random.Random(seed).shuffle(order)
+    rows, images, exclusions, drawn = [], {}, [], 0
+    for sha in [*entries, *order]:
+        if sha in images or any(e["sha256"] == sha for e in exclusions):
+            continue
+        is_random = sha not in entries
+        if is_random and drawn >= random_count:
+            continue
+        source = unique[sha]
+        try:
+            image = decode_full(_snapshot_bytes(snapshot, source))
+        except ValueError as exc:
+            exclusions.append({"sha256": sha, "path": source["path"], "reason": str(exc)})
+            continue
+        if is_random:
+            add(sha, "random")
+            drawn += 1
+        mined = detections.get(sha, {})
+        rows.append(
+            {
+                "name": f"{sha[:16]}{PurePosixPath(source['path']).suffix.lower()}",
+                "sha256": sha,
+                "path": source["path"],
+                "size_bytes": source["size_bytes"],
+                "width": image.width,
+                "height": image.height,
+                "origins": entries[sha]["origins"],
+                "orientation_split": orientation_split.get(sha),
+                "mining_flags": [f for f in mined.get("flags", []) if f != "undecodable"],
+                **{key: mined.get(key) for key in SIGNAL_KEYS},
+            }
+        )
+        images[sha] = image
+    if drawn < random_count:
+        raise ValueError(f"only {drawn} of {random_count} random images are decodable")
+
+    def rank(row):
+        flags = [FLAG_ORDER.index(f) for f in row["mining_flags"] if f in FLAG_ORDER]
+        return (min(flags), row["sha256"]) if flags else (len(FLAG_ORDER), "")
+
+    flagged = sorted((r for r in rows if rank(r)[0] < len(FLAG_ORDER)), key=rank)
+    rest = [r for r in rows if rank(r)[0] == len(FLAG_ORDER)]
+    random.Random(seed + 1).shuffle(rest)  # interleave orientation and random images
+    rows = flagged + rest
+    for number, row in enumerate(rows, start=1):
+        row["sheet_row"] = number
+
+    def label(row, long):
+        text = f"{row['sheet_row']} {row['name']} {row['width']}x{row['height']}"
+        return f"{text} {' '.join(row['mining_flags'])}" if long else str(row["sheet_row"])
+
+    created, batch_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".prepare-", dir=root) as temporary:
+        staged = Path(temporary) / "batch"
+        staged.mkdir()
+        _json(staged / "pool.json", rows)
+        _write_csv(staged / "review.csv", REVIEW_FIELDS, rows)
+        raw_guide = guide.read_bytes()
+        (staged / "labeling-guide.md").write_bytes(raw_guide)
+        sheets = staged / "sheets"
+        page = write_large_sheets([(label(r, True), images[r["sha256"]]) for r in flagged], sheets)
+        write_grid_sheets([(label(r, False), images[r["sha256"]]) for r in rest], sheets, page)
+        counts = {
+            origin: sum(origin in r["origins"] for r in rows)
+            for origin in ("mining", "orientation", "random")
+        }
+        _json(
+            staged / "manifest.json",
+            {
+                "format_version": 1,
+                "kind": "usability-review-batch",
+                "batch_id": batch_id,
+                "created_at": created.isoformat(),
+                "snapshot_path": str(snapshot),
+                "snapshot_manifest_sha256": _sha256(snapshot / "manifest.json"),
+                "inventory_sha256": snapshot_manifest["inventory_sha256"],
+                "mining_path": str(mining),
+                "mining_detections_sha256": _sha256(mining / "detections.jsonl"),
+                "orientation_dataset_path": str(orientation),
+                "orientation_manifest_sha256": _sha256(orientation / "manifest.json"),
+                "seed": seed,
+                "random_requested": random_count,
+                "pool_size": len(rows),
+                "flagged_rows": len(flagged),
+                "origin_counts": counts,
+                "flag_counts": {
+                    flag: sum(flag in r["mining_flags"] for r in rows) for flag in FLAG_ORDER
+                },
+                "exclusions": exclusions,
+                "sheets": {
+                    "flagged": f"rows 1-{len(flagged)}: one per row on dark and light",
+                    "rest": f"rows {len(flagged) + 1}-{len(rows)}: compact numbered grid",
+                },
+                "guide_sha256": hashlib.sha256(raw_guide).hexdigest(),
+                "pool_sha256": _sha256(staged / "pool.json"),
+                **_code_provenance(),
+            },
+        )
+        destination = root / batch_id
+        _publish(staged, destination)
+    return destination
