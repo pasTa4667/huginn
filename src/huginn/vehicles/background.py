@@ -7,13 +7,16 @@ existing edges. The optional ``background`` dependency group provides rembg and
 onnxruntime; they are imported lazily so the main install is unaffected.
 """
 
+import hashlib
 import importlib
 import io
+import os
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageChops, ImageOps, UnidentifiedImageError
 
 from .images import MAX_BYTES, MAX_PIXELS
@@ -180,9 +183,6 @@ def dynamic_model(path: Path, cache_dir: Path | None = None) -> Path:
 
     u2net/u2netp are fully convolutional, so only the declared shapes change.
     """
-    import hashlib
-    import os
-
     onnx = _require("onnx")
     path = Path(path)
     with path.open("rb") as stream:
@@ -205,8 +205,6 @@ def dynamic_model(path: Path, cache_dir: Path | None = None) -> Path:
 
 def normalise(image: Image.Image, size: tuple[int, int]):
     """rembg's u2net preprocessing: Lanczos resize, divide by max, ImageNet mean/std, NCHW."""
-    import numpy as np
-
     pixels = np.asarray(image.convert("RGB").resize(size, Image.Resampling.LANCZOS), np.float64)
     pixels = pixels / max(float(pixels.max()), 1e-6)
     pixels = (pixels - np.array(MEAN)) / np.array(STD)
@@ -215,8 +213,6 @@ def normalise(image: Image.Image, size: tuple[int, int]):
 
 def mask_from_prediction(prediction, size: tuple[int, int]) -> Image.Image:
     """Min-max normalise a 2-D prediction and resize it to the source size (as rembg)."""
-    import numpy as np
-
     low, high = float(prediction.min()), float(prediction.max())
     scaled = (prediction - low) / max(high - low, 1e-6)
     mask = Image.fromarray((np.clip(scaled, 0, 1) * 255).astype(np.uint8), mode="L")
