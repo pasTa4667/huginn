@@ -22,13 +22,13 @@ Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format
 the flags from the saved detections (`--detections`) with no model run.
 
 **Acceptance criteria:**
-- [ ] Signal functions are tested on generated images: edge-touching vs centred
+- [x] Signal functions are tested on generated images: edge-touching vs centred
       boxes, widths around 120 px, JPEG saved at q=10 vs q=90, sharp vs blurred.
-- [ ] A new mining run (reusing detections) lists candidate counts for all flags.
+- [x] A new mining run (reusing detections) lists candidate counts for all flags.
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: inspect the `cut_off`, `too_small` and `artifacts` candidate sheets
+- [x] `uv run pytest tests/test_vehicle_usability.py`
+- [x] Manual: inspect the `cut_off`, `too_small` and `artifacts` candidate sheets
 
 **Dependencies:** None
 

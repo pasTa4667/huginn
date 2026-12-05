@@ -1,8 +1,10 @@
 """Mine supplier images for usability problems with a pretrained COCO detector.
 
-One-off research step before an "image usability" spec: estimates how common
-multi-vehicle, no-vehicle and small-vehicle images are, and produces review
-candidates. Detections are signals for review, not labels.
+Estimates how common multi-vehicle, no-vehicle and small-vehicle images are and
+produces review candidates for the usability review. Cheap pixel signals from
+``huginn.vehicles.usability_data`` add cut_off (vehicle box on a side edge with
+body there), too_small (< 120 px wide) and artifacts (low JPEG quality or blur)
+candidates. Detections and signals are for review, not labels.
 
     uv run python scripts/mine_vehicle_issues.py data/vehicles/sources/<snapshot-id>
 
@@ -26,6 +28,7 @@ from torchvision.models import detection
 from torchvision.ops import nms
 from torchvision.transforms.functional import to_tensor
 
+from huginn.vehicles import usability_data as usability
 from huginn.vehicles.background import decode_full, flatten_on_white
 from huginn.vehicles.source import _code_provenance
 
@@ -43,6 +46,7 @@ FLAGS = (
     "multiple_vehicles_uncertain",
     "no_vehicle",
     "small_vehicle",
+    *usability.MINING_FLAGS,
     "undecodable",
 )
 
@@ -85,6 +89,24 @@ def count_vehicles(boxes: list, contained: float) -> int:
     return len(kept)
 
 
+def pixel_signals(row: dict, image: Image.Image, encoded: Image.Image) -> dict:
+    """Edge contact, JPEG quality and blur for the largest vehicle box (whole image if none)."""
+    vehicles = [d["box"] for d in row["detections"] if d["score"] >= VEHICLE_SCORE]
+    box = max(vehicles, key=_area, default=None)
+    contact = usability.edge_contact(image, box) if box is not None else 0.0
+    quality = usability.jpeg_quality(encoded)
+    blur = usability.blur_score(image, box)
+    return {
+        "vehicle_width": round(box[2] - box[0], 1) if box is not None else None,
+        "edge_contact": round(contact, 3),
+        "jpeg_quality": quality,
+        "blur": round(blur, 1),
+        "pixel_flags": usability.mining_flags(
+            (row["width"], row["height"]), box, contact=contact, quality=quality, blur=blur
+        ),
+    }
+
+
 def signals(row: dict) -> dict:
     width, height = row["width"], row["height"]
     vehicles = [d["box"] for d in row["detections"] if d["score"] >= VEHICLE_SCORE]
@@ -105,7 +127,7 @@ def signals(row: dict) -> dict:
         "significant_vehicles": significant,
         "top_score": max((d["score"] for d in row["detections"]), default=0.0),
         "largest_box_share": round(largest, 4),
-        "flags": flags,
+        "flags": flags + row.get("pixel_flags", []),
     }
 
 
@@ -130,6 +152,17 @@ def sheet(rows: list[dict], images_root: Path, directory: Path) -> None:
             label = f"{start + offset + 1} {row['sha256'][:12]} v{row['vehicles']}"
             draw.text((x + 4, y + 4), f"{label} top {row['top_score']:.2f}", fill=(255, 220, 0))
         page.save(directory / f"{start // per_sheet + 1:03}.jpg", quality=90)
+
+
+def _detector_order(row):
+    return (-row.get("significant_vehicles", 0), row.get("top_score", 0))
+
+
+ORDER = {  # most suspicious first
+    "cut_off": lambda row: -row["edge_contact"],
+    "too_small": lambda row: row["vehicle_width"] or row["width"],
+    "artifacts": lambda row: row["blur"],
+}
 
 
 def main() -> None:
@@ -166,21 +199,19 @@ def main() -> None:
     with (output / "detections.jsonl").open("x", encoding="utf-8") as stream:
         for index, source in enumerate(rows, start=1):
             row = {"path": source["path"], "sha256": source["sha256"]}
-            if source["sha256"] in saved:
-                previous = saved[source["sha256"]]
-                row |= {key: previous[key] for key in ("detections", "width", "height", "error")
-                        if key in previous}  # fmt: skip
-                row |= signals(row) if "error" not in row else {"flags": ["undecodable"]}
-                stream.write(json.dumps(row) + "\n")
-                results.append(row)
-                continue
+            raw = (images_root / source["path"]).read_bytes()
             try:
-                image = flatten_on_white(decode_full(images_root / source["path"]))
+                decoded = decode_full(raw)
             except ValueError as exc:
                 row |= {"error": str(exc), "flags": ["undecodable"], "detections": []}
             else:
+                image = flatten_on_white(decoded)
                 row |= {"width": image.width, "height": image.height}
-                row["detections"] = detect(model, args.device, image)
+                if source["sha256"] in saved:
+                    row["detections"] = saved[source["sha256"]]["detections"]
+                else:
+                    row["detections"] = detect(model, args.device, image)
+                row |= pixel_signals(row, decoded, usability.open_raw(raw))
                 row |= signals(row)
             stream.write(json.dumps(row) + "\n")
             results.append(row)
@@ -190,10 +221,11 @@ def main() -> None:
 
     counts = Counter(flag for row in results for flag in row["flags"])
     fields = ("path", "sha256", "vehicles", "significant_vehicles", "top_score",
-              "largest_box_share", "error")  # fmt: skip
+              "largest_box_share", "vehicle_width", "edge_contact", "jpeg_quality", "blur",
+              "error")  # fmt: skip
     for flag in FLAGS:
         flagged = [row for row in results if flag in row["flags"]]
-        flagged.sort(key=lambda row: (-row.get("significant_vehicles", 0), row.get("top_score", 0)))
+        flagged.sort(key=ORDER.get(flag, _detector_order))
         with (output / f"candidates-{flag}.csv").open("x", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
@@ -219,6 +251,12 @@ def main() -> None:
             "uncertain_nested_box_share": UNCERTAIN_CONTAINED,
             "small_vehicle_image_share": SMALL,
             "nms_iou_class_agnostic": 0.5,
+            "cut_off_edge_margin_px": usability.EDGE_MARGIN,
+            "cut_off_edge_contact": usability.EDGE_CONTACT,
+            "too_small_width_px": usability.MIN_VEHICLE_WIDTH,
+            "artifacts_jpeg_quality_below": usability.LOW_JPEG_QUALITY,
+            "artifacts_blur_below": usability.BLUR_THRESHOLD,
+            "blur_region_width_px": usability.BLUR_WIDTH,
         },
         "seconds": round(perf_counter() - started, 1),
         "torch": torch.__version__,

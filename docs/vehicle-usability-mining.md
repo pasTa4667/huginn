@@ -46,3 +46,25 @@ The evaluation set's 1 in 140 overstated the multi-vehicle rate.
   of its multi-vehicle flags are wrong (reflections, banners, split boxes).
 - Every file in this snapshot has now been screened once. Only new images need a
   live check.
+
+## Extra pixel signals (usability spec, Task 1)
+
+The miner now also flags `cut_off`, `too_small` and `artifacts` candidates. The
+rules live in `huginn.vehicles.usability_data` and are tested there. They were
+recomputed from the saved detections without a model run (23 s):
+
+| Flag | Rule (largest vehicle box) | Unique images |
+|---|---|---:|
+| `cut_off` | box within 2 px of the left/right edge and ≥ 20% of the box's rows non-white on that edge | 31 |
+| `too_small` | box narrower than 120 px, or source narrower than 120 px | 60 |
+| `artifacts` | JPEG quality < 50 (from the quantisation tables) or Laplacian variance < 200 on the box resized to 256 px wide | 44 |
+
+Run: `data/vehicles/usability/mining/20261205T191659.067330Z-48c9cf7aa5924728b43ab3bcbf16c209/`.
+
+- A box merely touching an edge is common (545 images) and almost always a tight
+  crop; the edge-contact share removes those. The remaining `cut_off`
+  candidates are mostly full-bleed photo backgrounds (yellow "PREMIUM" banners,
+  scenery) plus a few really sliced vans and cars.
+- No source has JPEG quality below 30; the lowest are 30, 37 and 46 and look fine.
+- Low blur surfaces tiny upscaled sources, covered cars, grey silhouettes,
+  scooters and promo collages, so it doubles as a `no_vehicle` miner.
