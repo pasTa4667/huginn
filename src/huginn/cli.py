@@ -197,54 +197,6 @@ def _vehicles_train(args: argparse.Namespace) -> int:
     return 0
 
 
-def _vehicles_normalize(args: argparse.Namespace) -> int:
-    from time import perf_counter
-
-    started = perf_counter()
-    import json
-
-    from huginn.vehicles.normalization import normalize
-
-    try:
-        result = normalize(
-            args.input,
-            run=args.run,
-            output=args.output,
-            height=args.height,
-            model=args.model,
-            shadow_mode=args.shadow_mode,
-            limit=args.limit,
-            sequential=args.sequential,
-            started=started,
-        )
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"vehicles normalize: {exc}", file=sys.stderr)
-        return 1
-    summary = dict(
-        output=str(args.output),
-        mode=result["mode"],
-        shadow_mode=result["shadow_mode"],
-        timing=result["timing"],
-        note=(
-            "Total includes startup; first opaque image may include rembg initialization/download."
-        ),
-    )
-    if args.shadow_mode == "auto":
-        summary.update(
-            shadow_counts=result["shadow_counts"],
-            note=(
-                "Experimental shadow eligibility is not visual approval; "
-                "rejections require review and have no exported fallback. "
-                "Total includes startup; first evaluated image may include "
-                "rembg initialization/download."
-            ),
-        )
-    print(json.dumps(summary, allow_nan=False))
-    return int(
-        result["timing"]["errors"] > 0 or result.get("shadow_counts", {}).get("rejected", 0) > 0
-    )
-
-
 def _vehicles_predict(args: argparse.Namespace) -> int:
     import json
 
@@ -506,31 +458,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vehicle_train.add_argument("--output-root", default="data/vehicles/runs")
     vehicle_train.set_defaults(func=_vehicles_train)
-    vehicle_normalize = vehicles.add_parser(
-        "normalize", help="export a transparent right-facing PNG"
-    )
-    vehicle_normalize.add_argument(
-        "input", help="local image or directory (originals are preserved)"
-    )
-    vehicle_normalize.add_argument(
-        "--run", required=True, help="existing orientation classifier run"
-    )
-    vehicle_normalize.add_argument("--output", required=True, help="new or empty output directory")
-    vehicle_normalize.add_argument(
-        "--height", type=int, default=200, help="height in pixels (default 200)"
-    )
-    vehicle_normalize.add_argument("--model", choices=["u2net", "u2netp"], default="u2net")
-    vehicle_normalize.add_argument(
-        "--shadow-mode",
-        choices=["off", "auto"],
-        default="off",
-        help="experimental automatic white-floor shadow recovery; uncertain images skip for review",
-    )
-    vehicle_normalize.add_argument("--limit", type=int, help="maximum images to attempt")
-    vehicle_normalize.add_argument(
-        "--sequential", action="store_true", help="disable parallel branches"
-    )
-    vehicle_normalize.set_defaults(func=_vehicles_normalize)
     vehicle_predict = vehicles.add_parser("predict", help="predict one local image offline as JSON")
     vehicle_predict.add_argument("run")
     vehicle_predict.add_argument("--image", required=True)

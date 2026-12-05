@@ -1,92 +1,140 @@
-# Plan: Vehicle image normalization prototype
+# Plan: Vehicle image orientation classifier
 
-Status: **Implementation complete; sample quality gate blocked.**
-Requirements: [SPEC.md](../SPEC.md). Checklist: [todo.md](todo.md).
-All three tasks executed and reviewed; see todo.md for verification and sample
-quality blockers. Stop for user decision before more processing or algorithm changes.
+Status: **Tasks 1–6 implemented and verified; stopped for completion review.**
+Source of requirements: [SPEC.md](../SPEC.md). Tasks/results: [todo.md](todo.md).
+The user approved the Commons-only freeze, training inputs/settings, and checkpoint C
+for validation only. Three of four validation learning targets were missed. See the
+execution records below in `todo.md`. Final-test use remains unapproved.
 
-## Design and dependencies
+## Approach
 
-One normalization module and a thin `huginn vehicles normalize` handler.
-CPU execution with two concurrent branches per image via one reused two-thread
-executor. Images remain sequential; no services, process pools or training changes.
+Six working slices, in order. Each adds a usable CLI path and its tests, rather
+than building all models, all storage, then all commands separately.
 
 ```text
-Original file
-  ├── classify original ─────────────────── direction / unknown ─┐
-  └── full-resolution EXIF → alpha/rembg → crop ── cutout ───────┤
-                                                               ↓ join
-                                            skip unknown OR mirror if left
-                                                               ↓
-                                              resize → PNG + manifest
+1 Import local copies
+        ↓
+2 Prepare candidates + visually label ── checkpoint A: approve review
+        ↓
+3 Freeze grouped dataset ────────────── checkpoint B: approve training inputs
+        ↓
+4 Train → save → predict new image ──── checkpoint C: approve run evaluation
+        ↓
+5 Evaluate validation + guard test use
+        ↓
+6 Verify/document the complete workflow
+
+Final test: separate explicit approval; not a completion requirement.
 ```
 
-Classification must use original pixels and the existing preprocessing, not the
-cropped/rembg output. Unknown predictions skip export. Preserve soft alpha and
-shadows; default height 200 px, proportional width.
+## Keep it simple
 
-## Three vertical slices
+- One `huginn vehicles` command family, thin handlers in `cli.py`, ordinary
+  functions under `src/huginn/vehicles/`. No services, plugins, databases,
+  experiment framework, generic artifact store, or unrelated refactoring.
+- Keep the spec's file layout as a guide, not a requirement to create empty
+  layers. Model construction, training, reload, and prediction can initially
+  live in one `training.py`; extract only if it actually improves readability.
+- Add compatible torchvision and direct Pillow dependencies once, with lockfile
+  updates. Check official installed-version documentation when implementing.
+  Preserve existing torch version/index choices where possible; do not silently
+  upgrade unrelated packages. Verify CPU compatibility, including the existing
+  Linux CPU-wheel source configuration.
+- Use standard-library file copies, CSV/JSON, SHA-256, UUIDs, staging directories,
+  and atomic publication. Follow tariffs' conventions without importing its
+  private helpers or imposing its fixed counts/chronological splits.
+- Use one shared image decoder/preprocessor for previews, training, and inference:
+  EXIF correction, white alpha background, RGB, aspect-preserving 224-square pad,
+  fixed normalization. Keep originals and copied image bytes unchanged.
+- Preparation operates on a bounded candidate pool (initially 1,200). Exact-byte
+  and normalized-pixel hashes identify repeats; a simple documented perceptual
+  hash compares normal/mirrored previews and proposes pairs for review. No
+  embedding model or full-collection quadratic matching. Residual duplicate
+  risk is reported, not hidden.
+- Assign reviewed duplicate groups with a seeded greedy stratified split toward
+  70/15/15. Save assignments and deviations. Do not build an optimizer to achieve
+  exact quotas; fail readiness checks and ask when groups prevent a viable split.
+- Start with the exact spec defaults: three classes, ResNet-18 V1 weights,
+  five head-only plus five full-network epochs on CPU, validation-loss selection,
+  fixed 0.60 decision threshold. No tuning knobs or augmentation pipeline.
+- Reuse `visualization.classification.build_classification_report()` and
+  `visualization.plotting.plot_confusion_matrix()`. Compute vehicle-specific
+  summaries locally; do not redesign the generic report schema. Macro-F1 is the
+  mean across the fixed three classes, or null with a warning if undefined.
+- Report counts/support and simple Wilson intervals for directional precision
+  and unknown recall; disclose correlated groups and agent-label limitations.
+  No bootstrap framework or claim of independently audited accuracy.
 
-1. **One image through the CLI.** Add/lock rembg, explicitly select u2net, and
-   deliver the complete original-to-PNG path with a manifest. Reuse existing
-   `training.predict()` initially; one image requires only one classifier load.
-   Test alpha reuse, EXIF, crop/flip/resize, unknowns and input/output safety.
-2. **A folder through the same CLI.** Add recursive deterministic traversal,
-   `--limit`, relative output paths and per-file outcomes. Extract the smallest
-   shared inference helper in `training.py` so batch processing loads the
-   classifier once, while keeping existing `predict()` behaviour unchanged.
-   Create rembg's session lazily at most once, only if an opaque image needs it.
-   Run classify and cutout branches concurrently per image, joining before export;
-   add `--sequential` for comparison. Add lightweight wall-time statistics.
-3. **Bounded real-image review.** Document usage, run all checks, and review about
-   40 representative inputs on light/dark backgrounds. Compare parallel and
-   sequential cached-weight runs; record timing summaries and failures.
+## Existing evidence and reuse
 
-Dependencies/build order: **1 → 2 → 3**. Each code slice includes its tests.
-Detailed acceptance criteria and verification commands live in `todo.md`.
+| Existing code | Reuse or lesson |
+|---|---|
+| `src/huginn/cli.py` | argparse subcommands, lazy imports, delegated execution |
+| `src/huginn/data/truth_social.py` | preserved source bytes + provenance + staged publication |
+| `src/huginn/tariffs/dataset.py` | copied guide, editable review CSVs, strict freeze checks |
+| `src/huginn/tariffs/training.py` | approval gate, train-only smoke, validation-selected state dict, offline reload |
+| `src/huginn/tariffs/evaluation.py` | baseline reports, approval attestations, reservation before test inference |
+| `tests/test_tariff_training.py` | tiny fixtures, blocked network, patched pretrained loader |
+| `.gitignore` | `/data/` already excluded; no new storage/versioning dependency |
 
-## Checkpoints
+Each new artifact records the spec's lineage/settings/checksums. Mutable review
+batches are separate from immutable source/dataset/run/report versions. Test
+holdout identity is based on sorted test-image content identities, not labels or
+run/dataset IDs, and preserved on derived datasets. The reservation stays in the
+canonical local ledger even when evaluating a matching relocated dataset.
+This is a local workflow guard, not tamper protection. Do not add automatic
+relabeling/retraining/threshold-revision machinery in this first implementation.
 
-- After slice 2: demonstrate single-file and batch CLI with offline tests passing;
-  confirm original classification and model reuse before the real sample.
-- After slice 3: present sample assets and limitations for user approval.
-  Do not continue to a full-collection export automatically.
+## Six deliverables
 
-## Reuse and scope limits
+1. **Import:** independently copy the collection and publish a verified snapshot.
+2. **Prepare and label:** produce local contact sheets/review files; assistant
+   visually labels about 600 examples, recording authorship and unknown reasons.
+3. **Freeze:** publish self-contained reviewed images, immutable labels, grouped
+   splits, and inherited holdout identity.
+4. **Train and predict:** smoke/full training, saved selected model, offline JSON
+   prediction from just the run and a new image.
+5. **Evaluate:** validation reports/baselines and a tested final-test approval guard.
+6. **Verify and document:** run the complete approved learning workflow, record
+   actual outcomes/limitations, and finish regression/package verification.
 
-- `vehicles/images.py`: reuse size limits, not its 224-square output for assets.
-- `vehicles/training.py`: reuse loading, tensor preprocessing and abstention.
-- `cli.py`: existing argparse/lazy-import patterns.
-- Existing vehicle tests: protect prediction and workflow behaviour.
-- Local PNGs and a small JSON manifest only; no caching/resume framework,
-  custom shadow reconstruction, retraining or unrelated refactoring.
+Detailed acceptance checks and commands are in `todo.md`; no second checklist
+is maintained here. Everything runs sequentially; delegation is unnecessary.
 
-## Timing and concurrency
+## Checkpoints and risks
 
-Use `perf_counter()` only. Record each attempt's wall seconds in the manifest;
-print exported-image mean/min/max, outcome counts and total pipeline wall time.
-Total starts at handler entry (before lazy imports/model loading) and ends after
-all image/manifest writes and executor shutdown; summary printing is excluded.
-Per-image timing spans concurrent work through export, not the sum of branch times.
-First opaque-image timing may include lazy rembg startup; total includes all startup.
-Empty exports give unavailable statistics. No stage profiler or dashboard.
+- **After 2 / A:** review source verification, guide, agent labels, exclusions,
+  duplicate decisions, and actual counts. No freeze until the user approves.
+- **After 3 / B:** review frozen groups/counts, sample train/validation transforms,
+  pinned weight download, and training defaults. No training invocation with an
+  approval flag until the actual approval exists.
+- **After 4 / C:** review selected run, provenance, history, and reload results.
+  No validation evaluation until approved. Training's validation-loss selection
+  is part of B's approved training procedure, not a separate C evaluation.
+- **After 6:** review measured learning results and whether another iteration is
+  useful. Missing quality targets remain visible; do not lower them to finish.
+- **Final test:** never included in routine checks. Separate user approval is
+  needed; interrupted reservations remain reserved for investigation.
 
-Parallel CPU inference can contend with PyTorch/ONNX internal threads, so compare
-with `--sequential` rather than promising a speedup. Always join both branches,
-even on a skip/error, before continuing. Test overlap with events, not elapsed-time
-thresholds; test statistics with a controlled clock.
+Main risks: few real unknowns, noisy agent labels, duplicates across split
+boundaries, and catalog-only generalization. Present counts/examples early and
+pause if the target dataset cannot be assembled honestly. No synthetic unknowns
+or external downloads to fill gaps. Approximately 1 GiB plus working/artifact
+space is needed; check free space before import. Local ignored versions are not
+backups. Do not rename/unmount the user's external source to test isolation;
+prove isolation with fixtures and by blocking access to it in later stages.
 
-## Main risk: shadows and edge quality
+## Verification policy
 
-Existing transparent shadows can be preserved directly. rembg may remove shadows
-from opaque inputs or leave halos/checkerboards. First review actual output with
-the initial model; do not assume preserving soft alpha recovers a deleted shadow.
-If unacceptable, stop and discuss examples before expanding model/algorithm scope.
-Verify model-weight commercial licensing before website use.
+Write focused failing checks before implementing each behavior, then run the
+slice through its CLI. Use generated tiny images/models and block network in
+automated tests; real data work is an explicit local experiment, not a fixture.
+Preserve the spec's validation, path, input-size, checksum, publication, and
+non-overwrite guarantees throughout—not as a final hardening task.
 
-## Verification
-
-Automated tests use generated images and stubbed model inference, with no network
-or real-model downloads. Run focused tests during each slice; before the review
-checkpoint run full pytest, Ruff lint/format and build. Real model quality and
-warm processing time are measured only in the bounded local review.
+After each code slice: focused pytest, full regression pytest, Ruff lint/format,
+and `uv build` (including the packaged labeling guide once added). Update command
+documentation as each path becomes usable; the last task consolidates the guide
+and records results, not all earlier testing. Approval flags attest real user
+approval; they do not create it. No commits, uploads, or final-test run are implied
+by approval of this plan.

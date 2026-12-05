@@ -377,15 +377,10 @@ def decide(scores: list[float]) -> tuple[str, str]:
     return CLASS_ORDER[scores.index(top)], "model_class"
 
 
+@torch.inference_mode()
 def predict(run: str | Path, image: str | Path) -> dict:
     """Return strict JSON-compatible scores for one local image; perform no writes."""
     model, manifest = load_run(run)
-    return predict_loaded(model, manifest, image)
-
-
-@torch.inference_mode()
-def predict_loaded(model: nn.Module, manifest: dict, image: str | Path) -> dict:
-    """Predict with a reusable loaded run; preprocessing/abstention stay identical."""
     path = _safe_absolute(image)
     x = image_tensor(_read_bytes(path.parent, path.name, MAX_BYTES))
     scores = model(x.unsqueeze(0)).softmax(dim=1)[0].tolist()

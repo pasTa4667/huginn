@@ -53,7 +53,9 @@ quality is unproven until the decoder is trained.
 
 ### Baseline to beat
 
-Measured with `scripts/benchmark_background_baseline.py`: 60 unique opaque
+Measured with `scripts/benchmark_background_baseline.py`, which lives on the
+`backup/rembg-shadows` branch together with the removed rembg/shadow
+prototype. Sample: 60 unique opaque
 sources (median 28 kpx), the same M3 Pro, default ONNX Runtime threads.
 Times cover mask inference plus applying the alpha; image decoding is excluded.
 The IoU column compares each variant with the current rembg/u2net masks. It
