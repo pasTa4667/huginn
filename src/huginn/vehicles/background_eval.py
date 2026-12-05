@@ -318,3 +318,181 @@ def draft_references(eval_set: str | Path, *, threads: int = 4, remover=None, lo
         )
         _publish(staged, destination)
     return destination
+
+
+# --- freeze -------------------------------------------------------------------
+
+STATUSES = ("accepted", "excluded")
+MIN_ACCEPTED = 120
+MIN_PER_CATEGORY = 10
+MIN_LIGHT_VEHICLE = 15
+
+
+def _read_review(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if tuple(reader.fieldnames or ()) != REVIEW_FIELDS:
+            raise ValueError(f"review.csv must have the columns {', '.join(REVIEW_FIELDS)}")
+        return list(reader)
+
+
+def _counts(entries: list[tuple[dict, str]]) -> dict:
+    """Accepted/excluded counts overall, per category and per tag."""
+    counts = {
+        "total": {"accepted": 0, "excluded": 0},
+        "category": {name: {"accepted": 0, "excluded": 0} for name in CATEGORIES},
+        "tag": {name: {"accepted": 0, "excluded": 0} for name in TAGS},
+    }
+    for row, status in entries:
+        counts["total"][status] += 1
+        counts["category"][row["category"]][status] += 1
+        for tag in row["tags"]:
+            counts["tag"][tag][status] += 1
+    return counts
+
+
+def _minimum_warnings(counts: dict) -> list[str]:
+    warnings = []
+    if counts["total"]["accepted"] < MIN_ACCEPTED:
+        warnings.append(
+            f"only {counts['total']['accepted']} accepted images; the spec needs at least "
+            f"{MIN_ACCEPTED}"
+        )
+    for name, value in counts["category"].items():
+        if value["accepted"] < MIN_PER_CATEGORY:
+            warnings.append(
+                f"category {name}: {value['accepted']} accepted, needs {MIN_PER_CATEGORY}"
+            )
+    light = counts["tag"]["light_vehicle"]["accepted"]
+    if light < MIN_LIGHT_VEHICLE:
+        warnings.append(f"tag light_vehicle: {light} accepted, needs {MIN_LIGHT_VEHICLE}")
+    return warnings
+
+
+def freeze_eval_set(
+    eval_set: str | Path, *, output_root: str | Path = "data/vehicles/background/eval-sets"
+) -> Path:
+    """Validate the completed review and publish a new frozen set; the draft is untouched.
+
+    Every row needs ``accepted`` or ``excluded`` (with a reason); rows must match the
+    sampled images exactly, and image and reference hashes must still match.
+    """
+    eval_set, root = _safe_absolute(eval_set), _safe_absolute(output_root)
+    sample_manifest, samples = load_sample_set(eval_set)
+    references = eval_set / "references"
+    if not (references / "references.json").is_file():
+        raise ValueError(f"set has no references; run `background reference` first: {eval_set}")
+    meta = json.loads((references / "references.json").read_text(encoding="utf-8"))
+    drafted = {row["name"]: row for row in meta["references"]}
+    by_name = {row["name"]: row for row in samples}
+    if set(drafted) != set(by_name):
+        raise ValueError("references do not match the sampled images")
+    for row in drafted.values():
+        if row["image_sha256"] != by_name[row["name"]]["sha256"]:
+            raise ValueError(f"reference was drafted for other bytes: {row['name']}")
+        if PurePosixPath(row["reference"]).name != row["reference"]:
+            raise ValueError(f"unsafe reference name: {row['reference']!r}")
+        if _sha256(references / row["reference"]) != row["reference_sha256"]:
+            raise ValueError(f"reference checksum mismatch: {row['reference']}")
+
+    review = _read_review(references / "review.csv")
+    names = [row["name"] for row in review]
+    if len(names) != len(set(names)) or set(names) != set(drafted):
+        raise ValueError("review.csv has missing or extra rows")
+    entries, accepted, excluded = [], [], []
+    for row in review:
+        draft = drafted[row["name"]]
+        if row["category"] != draft["category"] or row["tags"].split() != draft["tags"]:
+            raise ValueError(f"row {row['row']}: category or tags were edited")
+        status, reason = row["status"].strip(), row["reason"].strip()
+        if status not in STATUSES:
+            raise ValueError(f"row {row['row']}: status must be accepted or excluded")
+        if status == "excluded" and not reason:
+            raise ValueError(f"row {row['row']}: excluded without a reason")
+        entries.append((draft, status))
+        item = {
+            "name": draft["name"],
+            "sha256": draft["image_sha256"],
+            "category": draft["category"],
+            "tags": draft["tags"],
+        }
+        if status == "accepted":
+            accepted.append(
+                {
+                    **item,
+                    "reference": draft["reference"],
+                    "reference_sha256": draft["reference_sha256"],
+                }
+            )
+        else:
+            excluded.append({**item, "reason": reason})
+    counts = _counts(entries)
+
+    created, frozen_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".freeze-", dir=root) as temporary:
+        staged = Path(temporary) / "frozen"
+        (staged / "images").mkdir(parents=True)
+        (staged / "references").mkdir()
+        for item in accepted:
+            for folder, name, checksum in (
+                ("images", item["name"], item["sha256"]),
+                ("references", item["reference"], item["reference_sha256"]),
+            ):
+                source = eval_set / "images" if folder == "images" else references
+                target = staged / folder / name
+                with target.open("xb") as stream:
+                    stream.write((source / name).read_bytes())
+                if _sha256(target) != checksum:
+                    raise ValueError(f"copied bytes do not match: {folder}/{name}")
+        (staged / "review.csv").write_bytes((references / "review.csv").read_bytes())
+        _json(
+            staged / "manifest.json",
+            {
+                "format_version": 1,
+                "kind": "background-eval-frozen",
+                "frozen_id": frozen_id,
+                "created_at": created.isoformat(),
+                "source_set": {
+                    "path": str(eval_set),
+                    "set_id": sample_manifest["set_id"],
+                    "manifest_sha256": _sha256(eval_set / "manifest.json"),
+                    "references_sha256": _sha256(references / "references.json"),
+                    "review_sha256": _sha256(references / "review.csv"),
+                },
+                "teacher": meta["teacher"],
+                "teacher_sha256": meta.get("teacher_sha256"),
+                "items": accepted,
+                "excluded": excluded,
+                "counts": counts,
+                "warnings": _minimum_warnings(counts),
+                "limitations": (
+                    "References are teacher drafts that were accepted or excluded, never "
+                    "corrected; excluding teacher failures biases the set towards cases the "
+                    "teacher handles."
+                ),
+                "eval_hashes": sorted(row["sha256"] for row in samples),
+                **_code_provenance(),
+            },
+        )
+        destination = root / frozen_id
+        _publish(staged, destination)
+    return destination
+
+
+def load_frozen_set(frozen: str | Path) -> tuple[dict, list[dict]]:
+    """Read a frozen set, verifying every accepted image and reference hash."""
+    frozen = _safe_absolute(frozen)
+    manifest = json.loads((frozen / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("kind") != "background-eval-frozen":
+        raise ValueError(f"not a frozen background evaluation set: {frozen}")
+    for item in manifest["items"]:
+        for folder, name, checksum in (
+            ("images", item["name"], item["sha256"]),
+            ("references", item["reference"], item["reference_sha256"]),
+        ):
+            if PurePosixPath(name).name != name:
+                raise ValueError(f"unsafe name in frozen set: {name!r}")
+            if _sha256(frozen / folder / name) != checksum:
+                raise ValueError(f"{folder} checksum mismatch: {name}")
+    return manifest, manifest["items"]

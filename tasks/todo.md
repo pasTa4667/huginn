@@ -173,15 +173,18 @@ _Layout: everything lands atomically in `<set>/references/`: `<stem>.png` masks,
   - an `eval_hashes` list for future training exclusion.
 
 **Acceptance criteria:**
-- [ ] Rejects blank or invalid statuses, excluded rows without a reason, hash
+- [x] Rejects blank or invalid statuses, excluded rows without a reason, hash
       mismatches and an existing destination.
-- [ ] Counts are correct. Warns, without failing, when the spec minimums are not
+- [x] Counts are correct. Warns, without failing, when the spec minimums are not
       met (≥120 accepted, ≥10 per category, ≥15 `light_vehicle`).
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_background.py`
+- [x] `uv run pytest tests/test_vehicle_background.py`
 - [ ] Manual: freeze the reviewed real set; the printed counts match the spec
       minimums
+
+_Frozen sets are published under `data/vehicles/background/eval-sets/` with
+`kind: background-eval-frozen`; `load_frozen_set` re-verifies every hash._
 
 **Dependencies:** Task 4 + Checkpoint 2
 

@@ -308,6 +308,28 @@ def _background_reference(args: argparse.Namespace) -> int:
     return 0
 
 
+def _background_freeze(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.background_eval import freeze_eval_set
+
+    try:
+        frozen = freeze_eval_set(args.eval_set, output_root=args.output_root)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles background freeze: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((frozen / "manifest.json").read_text(encoding="utf-8"))
+    counts = manifest["counts"]
+    print(f"frozen evaluation set: {frozen}")
+    print(f"total: {json.dumps(counts['total'])}")
+    for group in ("category", "tag"):
+        for name, value in counts[group].items():
+            print(f"{group} {name}: {json.dumps(value)}")
+    for warning in manifest["warnings"]:
+        print(f"WARNING: {warning}")
+    return 0
+
+
 def _add_background_commands(vehicles) -> None:
     background = vehicles.add_parser(
         "background", help="background-removal evaluation set and benchmark (local CPU)"
@@ -335,6 +357,17 @@ def _add_background_commands(vehicles) -> None:
     reference.add_argument("eval_set", help="sampled evaluation set directory")
     reference.add_argument("--threads", type=int, default=8, help="ORT intra/inter-op threads")
     reference.set_defaults(func=_background_reference)
+    freeze = background.add_parser(
+        "freeze",
+        help="validate the completed review and publish a frozen evaluation set",
+        description=(
+            "Every review.csv row needs accepted or excluded (+ reason). Verifies image and "
+            "reference hashes and publishes a new frozen set; the draft set is not modified."
+        ),
+    )
+    freeze.add_argument("eval_set", help="sampled set with reviewed references/review.csv")
+    freeze.add_argument("--output-root", default="data/vehicles/background/eval-sets")
+    freeze.set_defaults(func=_background_freeze)
 
 
 def build_parser() -> argparse.ArgumentParser:

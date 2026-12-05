@@ -472,3 +472,146 @@ def test_reference_cli(eval_set, monkeypatch, capsys):
     assert "review.csv" in capsys.readouterr().out
     assert main(["vehicles", "background", "reference", str(eval_set)]) == 1
     assert "already has references" in capsys.readouterr().err
+
+
+# --- evaluation set: freeze ------------------------------------------------------
+
+
+def _write_review(path, rows):
+    import csv
+
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+@pytest.fixture
+def referenced(eval_set):
+    from huginn.vehicles import background_eval
+
+    background_eval.draft_references(eval_set, remover=_body_remover)
+    return eval_set
+
+
+def _review_all(eval_set, exclude=()):
+    rows = _read_review(eval_set / "references/review.csv")
+    for row in rows:
+        excluded = row["name"] in exclude
+        row["status"] = "excluded" if excluded else "accepted"
+        row["reason"] = "teacher kept the banner" if excluded else ""
+    _write_review(eval_set / "references/review.csv", rows)
+    return rows
+
+
+def test_freeze_publishes_accepted_items_and_counts(referenced, tmp_path):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    rows = _read_review(referenced / "references/review.csv")
+    excluded = next(row for row in rows if row["category"] == "other")["name"]
+    _review_all(referenced, exclude={excluded})
+    before = _tree_hashes(referenced)
+    frozen = background_eval.freeze_eval_set(referenced, output_root=tmp_path / "frozen")
+    assert _tree_hashes(referenced) == before
+    manifest, items = background_eval.load_frozen_set(frozen)
+    assert manifest["kind"] == "background-eval-frozen"
+    assert manifest["teacher"] == background.TEACHER
+    assert {item["name"] for item in items} == {row["name"] for row in rows} - {excluded}
+    assert manifest["excluded"] == [
+        {
+            "name": excluded,
+            "sha256": json.loads((referenced / "samples.json").read_text())[
+                [row["name"] for row in rows].index(excluded)
+            ]["sha256"],
+            "category": "other",
+            "tags": [],
+            "reason": "teacher kept the banner",
+        }
+    ]
+    assert manifest["counts"]["category"]["other"] == {"accepted": 1, "excluded": 1}
+    assert manifest["counts"]["category"]["white"] == {"accepted": 2, "excluded": 0}
+    assert manifest["counts"]["total"] == {"accepted": 6, "excluded": 1}
+    assert len(manifest["eval_hashes"]) == len(rows)
+    assert any("at least 120" in warning for warning in manifest["warnings"])
+    assert (frozen / "review.csv").read_bytes() == (
+        referenced / "references/review.csv"
+    ).read_bytes()
+    for item in items:
+        assert (frozen / "images" / item["name"]).exists()
+        assert (frozen / "references" / item["reference"]).exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda rows: rows[0].update(status=""), "row 1: status"),
+        (lambda rows: rows[0].update(status="maybe"), "row 1: status"),
+        (lambda rows: rows[0].update(status="excluded", reason=" "), "row 1: excluded without"),
+        (lambda rows: rows.pop(), "missing or extra"),
+        (lambda rows: rows.append(dict(rows[0])), "missing or extra"),
+        (lambda rows: rows[0].update(tags="large"), "row 1: category or tags"),
+    ],
+)
+def test_freeze_rejects_invalid_reviews(referenced, tmp_path, change, message):
+    from huginn.vehicles import background_eval
+
+    rows = _review_all(referenced)
+    change(rows)
+    _write_review(referenced / "references/review.csv", rows)
+    output = tmp_path / "frozen"
+    with pytest.raises(ValueError, match=message):
+        background_eval.freeze_eval_set(referenced, output_root=output)
+    assert not output.exists() or not [p for p in output.iterdir() if not p.name.startswith(".")]
+
+
+def test_freeze_rejects_hash_mismatch_and_missing_references(referenced, tmp_path):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    _review_all(referenced)
+    meta = json.loads((referenced / "references/references.json").read_text())
+    mask = referenced / "references" / meta["references"][0]["reference"]
+    original = mask.read_bytes()
+    Image.new("L", Image.open(mask).size, 255).save(mask)
+    with pytest.raises(ValueError, match="reference checksum"):
+        background_eval.freeze_eval_set(referenced, output_root=tmp_path / "frozen")
+    mask.write_bytes(original)
+    (referenced / "images" / meta["references"][0]["name"]).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="image checksum"):
+        background_eval.freeze_eval_set(referenced, output_root=tmp_path / "frozen")
+
+
+def test_freeze_requires_references(eval_set, tmp_path):
+    from huginn.vehicles import background_eval
+
+    with pytest.raises(ValueError, match="no references"):
+        background_eval.freeze_eval_set(eval_set, output_root=tmp_path / "frozen")
+
+
+def test_frozen_set_detects_tampering(referenced, tmp_path):
+    from huginn.vehicles import background_eval
+
+    _review_all(referenced)
+    frozen = background_eval.freeze_eval_set(referenced, output_root=tmp_path / "frozen")
+    _, items = background_eval.load_frozen_set(frozen)
+    (frozen / "references" / items[0]["reference"]).write_bytes(b"x")
+    with pytest.raises(ValueError, match="checksum"):
+        background_eval.load_frozen_set(frozen)
+    with pytest.raises(ValueError, match="not a frozen"):
+        background_eval.load_frozen_set(referenced)
+
+
+def test_freeze_cli(referenced, tmp_path, capsys):
+    from huginn.cli import main
+
+    _review_all(referenced)
+    args = ["vehicles", "background", "freeze", str(referenced)]
+    assert main([*args, "--output-root", str(tmp_path / "frozen")]) == 0
+    out = capsys.readouterr().out
+    assert "frozen evaluation set:" in out and "WARNING" in out
+    (referenced / "references/review.csv").write_text("row,name\n")
+    assert main([*args, "--output-root", str(tmp_path / "frozen")]) == 1
+    assert "vehicles background freeze:" in capsys.readouterr().err
