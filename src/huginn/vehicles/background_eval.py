@@ -711,6 +711,228 @@ def model_record(name: str) -> dict:
     }
 
 
+# --- benchmark: decision rule, summary and sheets --------------------------------
+
+DECISION_THREADS = 2
+MIN_IOU = 0.97
+MIN_GROUP_IOU = 0.95
+MAX_LEAKAGE = 0.005
+MAX_P95_MS = 300.0
+SHEET_WORST = {True: 20, False: 10}
+MASK_HEAD = "none qualifies → mask-head spec next"
+
+
+def _rejections(run: dict | None, model: dict) -> list[str]:
+    if run is None:
+        return [f"no successful {DECISION_THREADS}-thread run"]
+    reasons = []
+    quality = run["quality"]
+    overall = quality["overall"]
+    if overall["iou"] is None or overall["iou"] < MIN_IOU:
+        reasons.append(f"overall IoU {_number(overall['iou'], '.4f')} < {MIN_IOU}")
+    for kind in ("category", "tag"):
+        for name, group in quality[kind].items():
+            if group["count"] and group["iou"] < MIN_GROUP_IOU:
+                reasons.append(f"{kind} {name} IoU {group['iou']:.4f} < {MIN_GROUP_IOU}")
+    if overall["leakage"] is None or overall["leakage"] > MAX_LEAKAGE:
+        reasons.append(f"leakage {_number(overall['leakage'], '.2%')} > {MAX_LEAKAGE:.1%}")
+    if run["latency_ms"]["p95"] > MAX_P95_MS:
+        reasons.append(f"p95 {run['latency_ms']['p95']:.0f} ms > {MAX_P95_MS:.0f} ms")
+    if model.get("commercial") is not True:
+        reasons.append(f"licence {model.get('licence', 'unknown')} is not commercially usable")
+    return reasons
+
+
+def decide(results: dict) -> dict:
+    """Fastest candidate (p95 at 2 threads) meeting the quality, latency and licence bars."""
+    decisive = {
+        run["candidate"]: run
+        for run in results["runs"]
+        if run["status"] == "ok" and run["threads"] == DECISION_THREADS
+    }
+    names = list(dict.fromkeys(run["candidate"] for run in results["runs"]))
+    rejected = {
+        name: _rejections(decisive.get(name), results["models"].get(name, {})) for name in names
+    }
+    passing = [name for name in names if not rejected[name]]
+    recommended = min(passing, key=lambda name: decisive[name]["latency_ms"]["p95"], default=None)
+    return {
+        "rule": (
+            f"fastest by p95 at {DECISION_THREADS} threads with IoU >= {MIN_IOU} overall and "
+            f">= {MIN_GROUP_IOU} per category/tag, leakage <= {MAX_LEAKAGE:.1%}, "
+            f"p95 <= {MAX_P95_MS:.0f} ms and a commercially usable licence"
+        ),
+        "recommended": recommended,
+        "outcome": f"recommend {recommended}" if recommended else MASK_HEAD,
+        "rejected": {name: reasons for name, reasons in rejected.items() if reasons},
+        "pending": (
+            f"visual review of the recommended candidate's {SHEET_WORST[True]} worst images "
+            "on dark and light backgrounds"
+            if recommended
+            else None
+        ),
+    }
+
+
+def sheet_selection(images: list[dict], *, recommended: bool) -> list[dict]:
+    return worst(images, SHEET_WORST[recommended])
+
+
+def _sheet_run(results: dict, name: str) -> dict | None:
+    runs = [run for run in results["runs"] if run["candidate"] == name and run["status"] == "ok"]
+    preferred = [run for run in runs if run["threads"] == DECISION_THREADS]
+    return (preferred or sorted(runs, key=lambda run: run["threads"]))[0] if runs else None
+
+
+def write_worst_sheets(results: dict, frozen: Path, staged: Path) -> dict:
+    """Dark/light sheets of each candidate's worst images (20 for the recommended one)."""
+    sheets = {}
+    for name in results["candidates"]:
+        run = _sheet_run(results, name)
+        if run is None:
+            continue
+        chosen = sheet_selection(
+            run["images"], recommended=name == results["decision"]["recommended"]
+        )
+        mask_dir = staged / "masks" / f"{name}-t{run['threads']}"
+        items = []
+        for rank, row in enumerate(chosen, start=1):
+            image = background.decode_full(frozen / "images" / row["name"])
+            with Image.open(mask_dir / f"{PurePosixPath(row['name']).stem}.png") as alpha:
+                alpha = alpha.convert("L")
+            label = (
+                f"{rank}  {row['name']}  {row['category']}  IoU {row['iou']:.3f}  "
+                f"leak {row['leakage']:.2%}  MAE {row['mae']:.3f}"
+            )
+            items.append((label, image, alpha))
+        write_sheets(items, staged / "sheets" / name)
+        sheets[name] = {
+            "path": f"sheets/{name}",
+            "threads": run["threads"],
+            "images": len(items),
+        }
+    return sheets
+
+
+def _number(value, pattern: str) -> str:
+    return "–" if value is None else format(value, pattern)
+
+
+def write_summary(results: dict, frozen_manifest: dict) -> str:
+    decision = results["decision"]
+    lines = [
+        f"# Background-removal benchmark {results['report_id']}",
+        "",
+        f"Frozen set `{results['frozen_set']['frozen_id']}`, teacher "
+        f"`{frozen_manifest['teacher']}`, created {results['created_at']}.",
+        "",
+        "## Decision",
+        "",
+        f"Rule: {decision['rule']}.",
+        "",
+    ]
+    if decision["recommended"]:
+        lines += [
+            f"Recommended: **{decision['recommended']}**.",
+            "",
+            f"Still pending: {decision['pending']} (`sheets/{decision['recommended']}/`).",
+        ]
+    else:
+        lines.append(f"Outcome: **{MASK_HEAD}**.")
+    if decision["rejected"]:
+        lines += ["", "Rejected:", ""]
+        for name, reasons in decision["rejected"].items():
+            lines.append(f"- `{name}`: {'; '.join(reasons)}")
+    lines += [
+        "",
+        "## Results",
+        "",
+        "| candidate | threads | IoU | min group IoU | leakage | MAE | p50 ms | p95 ms | "
+        "max ms | setup s | peak RSS MiB | licence | status |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for run in results["runs"]:
+        model = results["models"].get(run["candidate"], {})
+        licence = model.get("licence", "unknown")
+        if run["status"] != "ok":
+            lines.append(
+                f"| {run['candidate']} | {run['threads']} | – | – | – | – | – | – | – | – | – | "
+                f"{licence} | failed: {run['error']} |"
+            )
+            continue
+        quality, latency = run["quality"], run["latency_ms"]
+        groups = [
+            group["iou"]
+            for kind in ("category", "tag")
+            for group in quality[kind].values()
+            if group["count"]
+        ]
+        lines.append(
+            f"| {run['candidate']} | {run['threads']} "
+            f"| {_number(quality['overall']['iou'], '.4f')} "
+            f"| {_number(min(groups, default=None), '.4f')} "
+            f"| {_number(quality['overall']['leakage'], '.2%')} "
+            f"| {_number(quality['overall']['mae'], '.4f')} | {latency['p50']:.0f} "
+            f"| {latency['p95']:.0f} | {latency['max']:.0f} | {run['setup_s']:.1f} "
+            f"| {run.get('peak_rss_bytes', 0) / 2**20:.0f} | {licence} | ok |"
+        )
+    groups = [("category", name) for name in CATEGORIES] + [("tag", name) for name in TAGS]
+    lines += [
+        "",
+        f"## Quality per category and tag ({DECISION_THREADS} threads; IoU / leakage)",
+        "",
+        "| candidate | " + " | ".join(name for _, name in groups) + " |",
+        "|---|" + "---:|" * len(groups),
+    ]
+    for name in results["candidates"]:
+        run = _sheet_run(results, name)
+        if run is None:
+            continue
+        cells = [
+            f"{_number(run['quality'][kind][group]['iou'], '.3f')} / "
+            f"{_number(run['quality'][kind][group]['leakage'], '.2%')}"
+            for kind, group in groups
+        ]
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    counts = frozen_manifest["counts"]
+    lines += [
+        "",
+        "## Evaluation set",
+        "",
+        f"Accepted {counts['total']['accepted']}, excluded {counts['total']['excluded']}.",
+        "",
+        "| group | accepted | excluded |",
+        "|---|---:|---:|",
+    ]
+    for kind in ("category", "tag"):
+        for name, value in counts[kind].items():
+            lines.append(f"| {kind} {name} | {value['accepted']} | {value['excluded']} |")
+    environment = results["environment"]
+    lines += [
+        "",
+        "## Limitations",
+        "",
+        f"- {frozen_manifest['limitations']}",
+        f"- {results['caveat']} Machine: {environment['cpu']} ({environment['cpu_count']} "
+        f"logical CPUs), {environment['os']}; local numbers are an estimate only.",
+        "- Times cover encoded bytes → decode → mask → crop → PNG encode, single image, after "
+        f"{WARMUP} warm-up images; classification and network time are excluded.",
+        "",
+        "## Environment and models",
+        "",
+        f"Python {environment['python']}, onnxruntime {environment['onnxruntime']}, "
+        f"rembg {environment['rembg']}, numpy {environment['numpy']}, "
+        f"Pillow {environment['pillow']}.",
+        "",
+    ]
+    for name, model in results["models"].items():
+        lines.append(
+            f"- `{name}`: licence {model.get('licence')} ({model.get('licence_url', '–')}), "
+            f"file `{model.get('file', '–')}`, sha256 `{model.get('sha256', '–')}`"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def benchmark(
     frozen: str | Path,
     *,
@@ -775,29 +997,32 @@ def benchmark(
                         "images": images,
                     }
                 )
-        _json(
-            staged / "results.json",
-            {
-                "format_version": 1,
-                "report_id": report_id,
-                "created_at": created.isoformat(),
-                "frozen_set": {
-                    "path": str(frozen),
-                    "frozen_id": frozen_manifest["frozen_id"],
-                    "manifest_sha256": _sha256(frozen / "manifest.json"),
-                    "counts": frozen_manifest["counts"],
-                },
-                "candidates": candidates,
-                "threads": list(threads),
-                "runs": runs,
-                "models": {name: model_record(name) for name in candidates},
-                "environment": environment(),
-                "caveat": (
-                    "Local thread-limited numbers estimate the target VM; confirm the chosen "
-                    "candidate on the real instance type before production use."
-                ),
-                **_code_provenance(),
+        results = {
+            "format_version": 1,
+            "report_id": report_id,
+            "created_at": created.isoformat(),
+            "frozen_set": {
+                "path": str(frozen),
+                "frozen_id": frozen_manifest["frozen_id"],
+                "manifest_sha256": _sha256(frozen / "manifest.json"),
+                "counts": frozen_manifest["counts"],
             },
+            "candidates": candidates,
+            "threads": list(threads),
+            "runs": runs,
+            "models": {name: model_record(name) for name in candidates},
+            "environment": environment(),
+            "caveat": (
+                "Local thread-limited numbers estimate the target VM; confirm the chosen "
+                "candidate on the real instance type before production use."
+            ),
+            **_code_provenance(),
+        }
+        results["decision"] = decide(results)
+        results["sheets"] = write_worst_sheets(results, frozen, staged)
+        _json(staged / "results.json", results)
+        (staged / "summary.md").write_text(
+            write_summary(results, frozen_manifest), encoding="utf-8"
         )
         destination = root / report_id
         _publish(staged, destination)

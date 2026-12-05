@@ -806,3 +806,135 @@ def test_model_records_include_licence_and_weights(monkeypatch, tmp_path):
     assert record["licence"] == "Apache-2.0" and record["commercial"] is True
     assert record["file"] == "u2netp.onnx" and record["sha256"] == background_eval._sha256(weights)
     assert background_eval.model_record("good") == {"licence": "unknown", "commercial": None}
+
+
+# --- benchmark: decision rule, summary and sheets -------------------------------
+
+
+def _run(candidate, *, threads=2, iou=0.99, leakage=0.001, p95=100.0, low_group=None):
+    from huginn.vehicles import background_eval
+
+    group = {"count": 5, "iou": iou, "mae": 0.01, "leakage": leakage}
+    quality = {
+        "overall": dict(group),
+        "category": {name: dict(group) for name in background_eval.CATEGORIES},
+        "tag": {name: dict(group) for name in background_eval.TAGS},
+    }
+    quality["tag"]["large"] = {"count": 0, "iou": None, "mae": None, "leakage": None}
+    if low_group:
+        kind, name = low_group
+        quality[kind][name]["iou"] = 0.94
+    return {
+        "candidate": candidate,
+        "threads": threads,
+        "status": "ok",
+        "latency_ms": {"mean": p95 / 2, "p50": p95 / 2, "p95": p95, "max": p95 * 2},
+        "quality": quality,
+    }
+
+
+def _results(runs, commercial=None):
+    commercial = commercial or {}
+    names = {run["candidate"] for run in runs}
+    return {
+        "runs": runs,
+        "models": {
+            name: {"licence": "MIT", "commercial": commercial.get(name, True)} for name in names
+        },
+    }
+
+
+def test_decision_picks_fastest_passing_candidate_at_two_threads():
+    from huginn.vehicles import background_eval
+
+    results = _results(
+        [
+            _run("slow", p95=250.0),
+            _run("fast", p95=120.0),
+            _run("fast", threads=4, p95=60.0),
+            _run("fastest-but-leaky", p95=50.0, leakage=0.02),
+        ]
+    )
+    decision = background_eval.decide(results)
+    assert decision["recommended"] == "fast"
+    assert "mask-head" not in decision["outcome"]
+    assert any("leakage" in reason for reason in decision["rejected"]["fastest-but-leaky"])
+
+
+@pytest.mark.parametrize(
+    ("run", "commercial", "reason"),
+    [
+        (_run("a", low_group=("category", "other")), True, "category other IoU"),
+        (_run("a", low_group=("tag", "light_vehicle")), True, "tag light_vehicle IoU"),
+        (_run("a", iou=0.96), True, "overall IoU"),
+        (_run("a", p95=301.0), True, "p95"),
+        (_run("a"), None, "licence"),
+        (_run("a", threads=4), True, "no successful 2-thread run"),
+        ({**_run("a"), "status": "failed"}, True, "no successful 2-thread run"),
+    ],
+)
+def test_decision_rejects_single_failures(run, commercial, reason):
+    from huginn.vehicles import background_eval
+
+    decision = background_eval.decide(_results([run], {"a": commercial}))
+    assert decision["recommended"] is None
+    assert decision["outcome"] == "none qualifies → mask-head spec next"
+    assert any(reason in item for item in decision["rejected"]["a"])
+
+
+def test_sheet_selection_sizes():
+    from huginn.vehicles import background_eval
+
+    images = [
+        {"name": f"{i}.png", "category": "white", "tags": [], "iou": i / 30, "mae": 0, "leakage": 0}
+        for i in range(25)
+    ]
+    assert len(background_eval.sheet_selection(images, recommended=True)) == 20
+    assert len(background_eval.sheet_selection(images, recommended=False)) == 10
+    assert background_eval.sheet_selection(images, recommended=False)[0]["name"] == "0.png"
+
+
+def test_benchmark_writes_summary_decision_and_sheets(frozen, tmp_path, monkeypatch):
+    import json
+
+    from huginn.vehicles import background_eval
+
+    monkeypatch.setattr(
+        background_eval,
+        "model_record",
+        lambda name: {"licence": "MIT", "licence_url": "x", "commercial": True},
+    )
+    report = background_eval.benchmark(
+        frozen,
+        candidates=["good", "leaky"],
+        threads=[2],
+        output_root=tmp_path / "reports",
+        factory=_stub_factory,
+        isolate=False,
+    )
+    results = json.loads((report / "results.json").read_text())
+    assert results["decision"]["recommended"] == "good"
+    assert "leaky" in results["decision"]["rejected"]
+    summary = (report / "summary.md").read_text()
+    for text in ("Recommended: **good**", "teacher", "estimate", "| good |", "excluded"):
+        assert text in summary
+    for name in ("good", "leaky"):
+        sheets = list((report / "sheets" / name).glob("*.jpg"))
+        assert sheets
+    assert results["sheets"]["good"]["images"] == 7  # min(20, accepted images)
+
+
+def test_summary_states_mask_head_outcome(frozen, tmp_path):
+    from huginn.vehicles import background_eval
+
+    report = background_eval.benchmark(
+        frozen,
+        candidates=["good"],
+        threads=[2],
+        output_root=tmp_path / "reports",
+        factory=_stub_factory,
+        isolate=False,
+    )
+    summary = (report / "summary.md").read_text()
+    assert "none qualifies → mask-head spec next" in summary
+    assert "licence" in summary

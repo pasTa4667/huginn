@@ -273,14 +273,14 @@ Otherwise the outcome is "none qualifies → mask-head spec next". Also write
 dark/light sheets of each candidate's worst images (20 for the recommended one).
 
 **Acceptance criteria:**
-- [ ] The decision rule is tested with stub results: a passing candidate is
+- [x] The decision rule is tested with stub results: a passing candidate is
       picked; a candidate failing a single category, an unknown licence or
       latency is rejected; none passing gives the mask-head outcome.
-- [ ] Sheets exist for every candidate. The recommended candidate's sheet holds
+- [x] Sheets exist for every candidate. The recommended candidate's sheet holds
       20 images.
 
 **Verification:**
-- [ ] `uv run --group background pytest tests/test_vehicle_background.py`
+- [x] `uv run --group background pytest tests/test_vehicle_background.py`
 - [ ] Manual: `summary.md` reads clearly on its own
 
 **Dependencies:** Task 7
