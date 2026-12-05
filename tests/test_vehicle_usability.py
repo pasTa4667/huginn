@@ -7,10 +7,13 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import torch
 from PIL import Image, ImageDraw, ImageFilter
+from torchvision.models import resnet18
 
 from huginn.vehicles import source
 from huginn.vehicles import usability_data as data
+from huginn.vehicles import usability_model as model
 
 
 def _jpeg(image: Image.Image, quality: int) -> Image.Image:
@@ -267,3 +270,95 @@ def test_agent_review_rejects_unknown_and_missing_names(sources):
     decisions.popitem()
     with pytest.raises(ValueError, match="no agent decision"):
         data.apply_agent_review(batch, decisions)
+
+
+# --- model -----------------------------------------------------------------------------
+
+
+def _png_bytes(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def encoder():
+    torch.manual_seed(0)
+    return resnet18(weights=None, num_classes=2).eval()
+
+
+def test_one_pass_keeps_orientation_logits_bit_identical(encoder):
+    x = torch.randn(3, 3, 224, 224)
+    with torch.inference_mode():
+        expected = encoder(x)
+        layer4, logits = model.encode(encoder, x)
+        orientation, usability = model.UsabilityModel(encoder, model.UsabilityHead())(
+            x, torch.tensor([[300, 200]] * 3)
+        )
+    assert torch.equal(logits, expected) and torch.equal(orientation, expected)
+    assert layer4.shape == (3, *model.LAYER4)
+    assert usability.shape == (3, len(data.OUTPUTS))
+
+
+def test_head_training_leaves_encoder_unchanged(encoder):
+    before = {k: v.clone() for k, v in encoder.state_dict().items()}
+    with torch.inference_mode():
+        layer4, _ = model.encode(model.freeze(encoder), torch.randn(4, 3, 224, 224))
+    labels = torch.tensor([model.targets("usable", []), model.targets("unusable", ["cut_off"])] * 2)
+    model.fit_head(layer4.clone(), torch.tensor([[300, 200]] * 4), labels, epochs=1)
+    after = encoder.state_dict()
+    assert all(torch.equal(before[k], after[k]) for k in before)
+    assert not any(p.requires_grad for p in encoder.parameters())
+
+
+def test_head_learns_a_separable_toy_set():
+    generator = torch.Generator().manual_seed(1)
+    features = torch.rand(200, 8, 7, 7, generator=generator)
+    unusable = torch.arange(200) % 2 == 1
+    features[unusable, 0] += 1.0  # channel 0 marks unusable images
+    labels = torch.stack(
+        [
+            torch.tensor(model.targets("unusable" if u else "usable", ["artifacts"] if u else []))
+            for u in unusable
+        ]  # fmt: skip
+    )
+    sizes = torch.full((200, 2), 300)
+    head, history = model.fit_head(
+        features, sizes, labels, epochs=40, validation=(features, sizes, labels)
+    )
+    predicted = model.scores(head, features, sizes)[:, -1] >= 0.5
+    assert (predicted == unusable).float().mean() > 0.95
+    assert history[-1]["train_loss"] < history[0]["train_loss"]
+
+
+def test_feature_cache_matches_fresh_pass_and_is_keyed(encoder, tmp_path, monkeypatch):
+    raws = [_png_bytes(_scene((200 + 40 * i, 120))) for i in range(3)]
+    items = [(hashlib.sha256(raw).hexdigest(), raw) for raw in raws]
+    cache = model.FeatureCache(tmp_path / "cache", encoder, "ab" * 32)
+    features, sizes = cache.features(items)
+    with torch.inference_mode():
+        fresh, _ = model.encode(encoder, torch.stack([model.image_input(r)[0] for r in raws]))
+    assert torch.equal(features, fresh.half())
+    assert sizes.tolist() == [[200, 120], [240, 120], [280, 120]]
+    assert cache.path(items[0][0]) == (
+        tmp_path / "cache" / f"{'ab' * 8}-p{model.PREPROCESSING_VERSION}" / f"{items[0][0]}.npz"
+    )
+    monkeypatch.setattr(model, "encode", lambda *_: pytest.fail("cache miss"))
+    again, _ = cache.features([(sha, None) for sha, _ in items])
+    assert torch.equal(again, features)
+
+
+def test_source_size_follows_exif_orientation():
+    image = Image.new("RGB", (40, 20))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotate 90°: displayed portrait
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", exif=exif)
+    assert model.source_size(buffer.getvalue()) == (20, 40)
+    assert model.source_size(_png_bytes(image)) == (40, 20)
+
+
+def test_targets():
+    assert model.targets("usable", []) == [0, 0, 0, 0, 0, 0]
+    assert model.targets("unusable", ["cut_off", "artifacts"]) == [0, 0, 1, 0, 1, 1]
+    assert model.targets("unusable", ["other"]) == [0, 0, 0, 0, 0, 1]

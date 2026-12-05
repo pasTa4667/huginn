@@ -123,17 +123,35 @@ cross-validated training of the head only. Report recall at ≤ 1% false
 rejection per reason.
 
 **Acceptance criteria:**
-- [ ] Orientation logits are bit-identical with and without the head; encoder
+- [x] Orientation logits are bit-identical with and without the head; encoder
       parameters are unchanged after a head training step (tested with a tiny
       model).
-- [ ] The cache returns identical features to a fresh forward pass and is keyed
+- [x] The cache returns identical features to a fresh forward pass and is keyed
       by hash and preprocessing version.
-- [ ] The probe report exists. If the frozen features clearly fail (e.g. recall
+- [x] The probe report exists. If the frozen features clearly fail (e.g. recall
       < 50% at ≤ 1% false rejection on real positives), stop and discuss.
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
+- [x] `uv run pytest tests/test_vehicle_usability.py`
 - [ ] Manual: probe numbers reviewed at Checkpoint 1
+
+**Outcome:** `scripts/probe_usability_head.py`, report
+`data/vehicles/usability/reports/probe-20261205T193020.697037Z-b06c19ca1b244bf2b1f02cf9ae14340d/`
+(5-fold CV grouped by source, 2,142 real rows with agent labels + 300 quick composites,
+threshold at ≤ 1% false rejection of real usable = 20/2,059):
+
+| Group | Recall |
+|---|---:|
+| real unusable (83) | 68.7% |
+| real `no_vehicle` (22) / `cut_off` (2) | 100% / 100% |
+| real `too_small` (40) | 60.0% |
+| real `multiple_vehicles` (19) | 47.4% |
+| synthetic `multiple_vehicles` / `no_vehicle` | 100% / 100% |
+| synthetic `too_small` / `artifacts` / `cut_off` | 80% / 78% / 50% |
+
+Above the "clearly fails" line (50% on real positives), so the frozen encoder looks
+viable. Weak spots: real multi-vehicle (often small 220×128 two-car promos) and
+`too_small` near 120 px, synthetic `cut_off`. Missed real positives: `misses/` in the report.
 
 **Dependencies:** Task 3 (provisional labels)
 
