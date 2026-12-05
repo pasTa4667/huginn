@@ -8,7 +8,9 @@ Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format
 
 Recommended **u2net-aspect** under the revised bars (SPEC Decisions 6–7):
 rescored report `20261205T133340.339855Z-12b8785efb5842e290ff9c018ee3faa2`.
-Pending: user visual review of `sheets/u2net-aspect/` (20 worst images, dark/light).
+User reviewed the 20 worst images: acceptable (defects are mostly ground shadows).
+Open follow-up: reject images with more than one vehicle (sheet #18,
+`89bc719d027dc4f5.jpg`); needs its own spec.
 
 ## Phase 1: Core and fail-fast probe
 
@@ -301,8 +303,9 @@ dark/light sheets of each candidate's worst images (20 for the recommended one).
 
 ### Checkpoint 3
 - [x] Full run: all candidates at `--threads 2 4` on the frozen set
-- [ ] The user reviews the recommended candidate's 20 worst images on dark and
-      light backgrounds _(u2net-aspect, after the bar revision)_
+- [x] The user reviews the recommended candidate's 20 worst images on dark and
+      light backgrounds _(u2net-aspect: acceptable; follow-up: reject multi-vehicle
+      images)_
 - [x] Full tests and Ruff pass
 
 ## Phase 4: Documentation

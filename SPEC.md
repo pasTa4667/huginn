@@ -1,7 +1,8 @@
 # Spec: Vehicle background-removal evaluation
 
-Status: **Recommended `u2net-aspect`** (revised bars, see Decisions 6–7); pending
-visual review of its 20 worst images. Plan: [tasks/plan.md](tasks/plan.md), tasks:
+Status: **Done — recommended `u2net-aspect`** (revised bars, see Decisions 6–7).
+Its 20 worst images passed visual review; remaining defects are mostly ground
+shadows. Follow-up: reject images with more than one vehicle (Decision 9). Plan: [tasks/plan.md](tasks/plan.md), tasks:
 [tasks/todo.md](tasks/todo.md).
 
 ## Outcome
@@ -322,3 +323,7 @@ unit tests.
    model that meets the quality bar. GPU inference was not measured here; confirm
    u2net-aspect (and, if quality matters more, birefnet-general-lite) on the
    chosen instance.
+9. **Multiple vehicles** (follow-up, not in this spec): images showing more than
+   one vehicle should be rejected rather than cut out (e.g. `89bc719d027dc4f5.jpg`).
+   Counting blobs in the candidate's mask is not reliable: u2net-aspect merges
+   the two touching cars into one blob, though the teacher mask separates them.
