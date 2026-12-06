@@ -169,7 +169,8 @@ labels, 68.7%) is `probe-20261205T193020.697037Z-b06c19ca1b244bf2b1f02cf9ae14340
 ### Checkpoint 1 (human)
 - [x] Probe result accepted (remaining misses are real misses; `too_small` rule changed to
       vehicle height < 40 px first)
-- [ ] The user checks every row of `review.csv` and sets `checked_by`
+- [x] The user checks every row of `review.csv` and sets `checked_by` (`pasta`; human
+      changed rows 52, 76 → `cut_off` and 53, 65 → usable)
 
 ## Phase 2: Dataset and synthetic examples
 
@@ -198,13 +199,20 @@ split, label and reason plus agent-vs-human agreement.
 
 **Verification:**
 - [x] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: freeze the checked real batch; counts printed (waits for the human check)
+- [x] Manual: freeze the checked real batch; counts printed
 
 **Outcome (code):** `freeze_dataset` + `vehicles usability freeze`. Dry run on a temporary copy
 of the real batch with placeholder checks (not published): 2,142 rows in 2,132 groups (10
 pixel-duplicate pairs); train 1,500 (36 unusable), validation 321 (8), test 321 (8); all 910
 orientation images kept their split; no warnings, but validation/test sit exactly at the
 8-unusable minimum.
+
+**Outcome (real):** dataset
+`data/vehicles/usability/datasets/20261206T103652.676942Z-99439cfcc1344ad986efdcbeb84c317f`
+— 2,090 usable, 52 unusable (`no_vehicle` 22, `multiple_vehicles` 19, `too_small` 9,
+`cut_off` 2). train 1,500 (36 unusable), validation 321 (8), test 321 (8); no warnings.
+Agent/human label agreement 2,138/2,142. Both real `cut_off` images are in train, so
+validation/test measure `cut_off` only on synthetic held-out examples.
 
 **Dependencies:** Task 3 + Checkpoint 1
 

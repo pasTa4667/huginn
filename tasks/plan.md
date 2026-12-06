@@ -81,11 +81,11 @@ mining signals (T1) ──► prepare (T2) ──► agent review (T3) ──►
 - [x] Task 4: Head, feature cache and frozen-feature probe (fail fast)
 
 ### Checkpoint 1 (human)
-- [ ] Probe shows the frozen features separate the reasons; otherwise stop and discuss
-- [ ] The user checks every review row (`checked_by` set)
+- [x] Probe shows the frozen features separate the reasons; otherwise stop and discuss
+- [x] The user checks every review row (`checked_by` set)
 
 ### Phase 2: Dataset and synthetic examples
-- [ ] Task 5: `usability freeze`: validation and grouped splits
+- [x] Task 5: `usability freeze`: validation and grouped splits
 - [ ] Task 6: Synthetic recipes `multiple_vehicles`, `no_vehicle` + `usability synthesize`
 - [ ] Task 7: Synthetic recipes `cut_off`, `too_small`, `artifacts`
 
