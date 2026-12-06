@@ -138,7 +138,7 @@ rejection per reason.
 
 **Verification:**
 - [x] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: probe numbers reviewed at Checkpoint 1
+- [x] Manual: probe numbers reviewed at Checkpoint 1
 
 **Outcome:** `scripts/probe_usability_head.py`, report (re-run on the relabelled batch)
 `data/vehicles/usability/reports/probe-20261206T090629.754814Z-59601e94e5f3469c848cf3ea17e7fa7a/`
@@ -167,7 +167,8 @@ labels, 68.7%) is `probe-20261205T193020.697037Z-b06c19ca1b244bf2b1f02cf9ae14340
 **Estimated scope:** M
 
 ### Checkpoint 1 (human)
-- [ ] Probe result accepted (or approach changed)
+- [x] Probe result accepted (remaining misses are real misses; `too_small` rule changed to
+      vehicle height < 40 px first)
 - [ ] The user checks every row of `review.csv` and sets `checked_by`
 
 ## Phase 2: Dataset and synthetic examples
@@ -188,16 +189,22 @@ by SHA-256 and pixel hash, stratified, seed 42). It copies images and publishes
 split, label and reason plus agent-vs-human agreement.
 
 **Acceptance criteria:**
-- [ ] Rejects unchecked rows, bad labels or reasons, a usable row with a reason,
+- [x] Rejects unchecked rows, bad labels or reasons, a usable row with a reason,
       `other` without a note, hash mismatches and missing `--approve-review`.
-- [ ] Orientation splits are preserved; groups never cross splits; counts are
+- [x] Orientation splits are preserved; groups never cross splits; counts are
       correct (tested).
-- [ ] Warns when the spec minimums are not met (≥ 1,500 usable, ≥ 40 unusable,
+- [x] Warns when the spec minimums are not met (≥ 1,500 usable, ≥ 40 unusable,
       ≥ 8 unusable in validation and in test).
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: freeze the checked real batch; counts printed
+- [x] `uv run pytest tests/test_vehicle_usability.py`
+- [ ] Manual: freeze the checked real batch; counts printed (waits for the human check)
+
+**Outcome (code):** `freeze_dataset` + `vehicles usability freeze`. Dry run on a temporary copy
+of the real batch with placeholder checks (not published): 2,142 rows in 2,132 groups (10
+pixel-duplicate pairs); train 1,500 (36 unusable), validation 321 (8), test 321 (8); all 910
+orientation images kept their split; no warnings, but validation/test sit exactly at the
+8-unusable minimum.
 
 **Dependencies:** Task 3 + Checkpoint 1
 

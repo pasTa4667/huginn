@@ -386,6 +386,36 @@ def _usability_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usability_freeze(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.usability_data import freeze_dataset
+
+    try:
+        dataset = freeze_dataset(
+            args.batch, approve_review=args.approve_review, output_root=args.output_root
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles usability freeze: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+    print(f"usability dataset: {dataset}")
+    for split, counts in manifest["counts"].items():
+        reasons = {k: v for k, v in counts["reasons"].items() if v}
+        print(
+            f"{split}: {counts['rows']} rows, {counts['usable']} usable, "
+            f"{counts['unusable']} unusable {json.dumps(reasons)}"
+        )
+    agreement = manifest["agreement"]
+    print(
+        f"agent/human agreement: labels {agreement['label']['agree']}/"
+        f"{agreement['label']['rows']}, confusion {json.dumps(agreement['confusion'])}"
+    )
+    for warning in manifest["warnings"]:
+        print(f"warning: {warning}")
+    return 0
+
+
 def _add_usability_commands(vehicles) -> None:
     from huginn.vehicles.usability_data import ORIENTATION_DATASET
 
@@ -407,6 +437,20 @@ def _add_usability_commands(vehicles) -> None:
     prepare.add_argument("--orientation-dataset", default=str(ORIENTATION_DATASET))
     prepare.add_argument("--output-root", default="data/vehicles/usability/labeling")
     prepare.set_defaults(func=_usability_prepare)
+    freeze = usability.add_parser(
+        "freeze",
+        help="validate the human-checked review.csv and publish a split usability dataset",
+        description=(
+            "Every row needs checked_by and a UTC checked_at. Orientation-dataset images keep "
+            "their split; other groups are split 70/15/15. The batch is never modified."
+        ),
+    )
+    freeze.add_argument("batch", help="review batch directory")
+    freeze.add_argument(
+        "--approve-review", action="store_true", help="confirm every row was checked"
+    )
+    freeze.add_argument("--output-root", default="data/vehicles/usability/datasets")
+    freeze.set_defaults(func=_usability_freeze)
 
 
 def _add_background_commands(vehicles) -> None:

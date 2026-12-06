@@ -277,6 +277,161 @@ def test_agent_review_rejects_unknown_and_missing_names(sources):
         data.apply_agent_review(batch, decisions)
 
 
+# --- freeze ----------------------------------------------------------------------------
+
+CHECKED = {"checked_by": "felix", "checked_at": "2026-12-06T10:00:00+00:00"}
+
+
+def _write_review(batch, rows):
+    (batch / "review.csv").unlink()
+    data._write_csv(batch / "review.csv", data.REVIEW_FIELDS, rows)
+
+
+def _checked_batch(sources):
+    """A prepared batch whose agent review the human checked: row 1 unusable, rest usable."""
+    batch = _prepare(sources)
+    decisions = {row["name"]: {"label": "usable"} for row in _review(batch)}
+    decisions[_review(batch)[0]["name"]] = {"label": "unusable", "reasons": ["too_small"]}
+    data.apply_agent_review(batch, decisions)
+    rows = [{**row, **CHECKED} for row in _review(batch)]
+    rows[1] |= {"label": "unusable", "reasons": "other cut_off", "note": "sticker"}
+    _write_review(batch, rows)
+    return batch
+
+
+def _freeze(batch, sources, **kwargs):
+    kwargs = {"approve_review": True, "output_root": sources.root / "datasets", **kwargs}
+    return data.freeze_dataset(batch, **kwargs)
+
+
+def test_freeze_publishes_dataset(sources):
+    batch = _checked_batch(sources)
+    before = {root: _digests(root) for root in (batch, sources.snapshot)}
+    first, second = _freeze(batch, sources), _freeze(batch, sources)
+    assert first != second  # never overwrites
+    for name in ("examples.json", "splits.json"):
+        assert (first / name).read_bytes() == (second / name).read_bytes()  # deterministic
+    assert {root: _digests(root) for root in before} == before  # inputs unchanged
+
+    examples = json.loads((first / "examples.json").read_text())
+    splits = json.loads((first / "splits.json").read_text())
+    pool = {r["name"]: r for r in json.loads((batch / "pool.json").read_text())}
+    assert [e["name"] for e in examples] == list(pool)
+    assert sorted(sum(splits.values(), [])) == sorted(pool)
+    split_of = {name: split for split, names in splits.items() for name in names}
+    for example in examples:
+        raw = (first / "images" / example["name"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == example["sha256"]
+        assert example["split"] == split_of[example["name"]]
+        if example["orientation_split"]:
+            assert example["split"] == example["orientation_split"]  # kept
+    assert examples[1]["reasons"] == ["other", "cut_off"] and examples[1]["note"] == "sticker"
+    assert examples[1]["agent_label"] == "usable" and examples[0]["agent_reasons"] == ["too_small"]
+    assert (first / "review.csv").read_bytes() == (batch / "review.csv").read_bytes()
+
+    manifest = json.loads((first / "manifest.json").read_text())
+    assert manifest["kind"] == "usability-dataset"
+    assert manifest["counts"]["all"] == {
+        "rows": 8, "usable": 6, "unusable": 2,
+        "reasons": {**dict.fromkeys(data.REVIEW_REASONS, 0), "too_small": 1, "cut_off": 1,
+                    "other": 1},
+    }  # fmt: skip
+    assert sum(manifest["counts"][s]["rows"] for s in data.SPLITS) == 8
+    assert manifest["agreement"]["label"] == {"agree": 7, "rows": 8}
+    assert manifest["agreement"]["confusion"] == {
+        "usable->usable": 6, "usable->unusable": 1, "unusable->usable": 0,
+        "unusable->unusable": 1,
+    }  # fmt: skip
+    assert manifest["agreement"]["reasons_exact"] == {"agree": 1, "rows": 1}
+    assert any("usable" in w for w in manifest["warnings"])  # far below the spec minimums
+    assert (
+        manifest["review_sha256"] == hashlib.sha256((batch / "review.csv").read_bytes()).hexdigest()
+    )
+
+
+def _bad(edit):
+    return lambda rows: rows[2].update(edit)
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_bad({"checked_by": ""}), "not checked"),
+        (_bad({"checked_at": ""}), "not checked"),
+        (_bad({"checked_at": "2026-12-06T10:00:00+01:00"}), "UTC"),
+        (_bad({"checked_at": "yesterday"}), "checked_at"),
+        (_bad({"label": "maybe"}), "unknown label"),
+        (_bad({"label": "unusable", "reasons": "blurry"}), "unknown reasons"),
+        (_bad({"label": "usable", "reasons": "cut_off"}), "cannot have reasons"),
+        (_bad({"label": "unusable", "reasons": "other"}), "needs a note"),
+        (_bad({"sha256": "0" * 64}), "hash"),
+        (lambda rows: rows.pop(), "names"),
+        (lambda rows: rows.append(dict(rows[0])), "names"),
+    ],
+)
+def test_freeze_rejects_bad_review(sources, edit, message):
+    batch = _checked_batch(sources)
+    rows = _review(batch)
+    edit(rows)
+    _write_review(batch, rows)
+    with pytest.raises(ValueError, match=message):
+        _freeze(batch, sources)
+    assert not (sources.root / "datasets").exists() or not any(
+        p for p in (sources.root / "datasets").iterdir() if not p.name.startswith(".")
+    )
+
+
+def test_freeze_requires_approval(sources):
+    with pytest.raises(ValueError, match="approve-review"):
+        _freeze(_checked_batch(sources), sources, approve_review=False)
+
+
+def _row(name, label="usable", pixel=None, orientation=None):
+    return {"name": name, "sha256": name * 4, "pixel_sha256": pixel or f"p{name}",
+            "label": label, "orientation_split": orientation}  # fmt: skip
+
+
+def test_assign_splits_groups_pins_and_stratifies():
+    rows = [_row(f"u{i:03}") for i in range(300)]
+    rows += [_row(f"x{i:02}", "unusable") for i in range(60)]
+    rows += [_row("o1", orientation="test"), _row("o2", orientation="train")]
+    rows += [_row("d1", pixel="po1"), _row("d2", "unusable", pixel="po1")]  # dup of o1
+    rows += [_row("e1", pixel="same"), _row("e2", pixel="same")]
+    splits, groups = data.assign_splits(rows)
+    assert splits == data.assign_splits(list(reversed(rows)))[0]  # input order irrelevant
+    split_of = {n: s for s, names in splits.items() for n in names}
+    assert split_of["o1"] == split_of["d1"] == split_of["d2"] == "test"  # pinned group
+    assert split_of["o2"] == "train"
+    assert split_of["e1"] == split_of["e2"] and groups["e1"] == groups["e2"]
+    assert groups["o1"] == groups["d2"] != groups["u000"]
+    for split, fraction in data.SPLIT_FRACTIONS.items():
+        unusable = sum(split_of[r["name"]] == split for r in rows if r["label"] == "unusable")
+        assert unusable == pytest.approx(61 * fraction, abs=2)
+        assert len(splits[split]) == pytest.approx(len(rows) * fraction, abs=3)
+
+
+def test_assign_splits_rejects_group_across_orientation_splits():
+    rows = [
+        _row("a", pixel="same", orientation="train"),
+        _row("b", pixel="same", orientation="test"),
+    ]
+    with pytest.raises(ValueError, match="orientation splits"):
+        data.assign_splits(rows)
+
+
+def test_freeze_cli(sources, capsys):
+    from huginn.cli import main
+
+    batch = _checked_batch(sources)
+    args = ["vehicles", "usability", "freeze", str(batch), "--output-root",
+            str(sources.root / "cli")]  # fmt: skip
+    assert main(args) == 1  # no --approve-review
+    assert "approve-review" in capsys.readouterr().err
+    assert main([*args, "--approve-review"]) == 0
+    out = capsys.readouterr().out
+    assert "usability dataset:" in out and "warning:" in out and "agreement" in out
+
+
 # --- model -----------------------------------------------------------------------------
 
 

@@ -9,6 +9,7 @@ import io
 import json
 import random
 import shutil
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -19,6 +20,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .background import decode_full
 from .dataset import _snapshot_bytes
+from .images import decode_image
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 
 REASONS = ("multiple_vehicles", "no_vehicle", "cut_off", "too_small", "artifacts")
@@ -524,3 +526,245 @@ def apply_agent_review(batch: str | Path, decisions: dict[str, dict]) -> dict:
     }
     _json(sheets / "summary.json", counts)
     return counts
+
+
+# --- freeze ---------------------------------------------------------------------------
+
+SPLIT_FRACTIONS = {"train": 0.70, "validation": 0.15, "test": 0.15}
+SPLITS = tuple(SPLIT_FRACTIONS)
+MINIMUMS = {"usable": 1500, "unusable": 40, "unusable_per_eval_split": 8}  # SPEC; warn only
+
+
+def _check_row(row: dict) -> None:
+    """One human-checked review row: checker, UTC time and a consistent decision."""
+    name = row["name"]
+    if not row["checked_by"].strip() or not row["checked_at"].strip():
+        raise ValueError(f"{name}: not checked (checked_by and checked_at are required)")
+    try:
+        checked = datetime.fromisoformat(row["checked_at"])
+    except ValueError:
+        raise ValueError(f"{name}: checked_at is not an ISO time") from None
+    offset = checked.utcoffset()
+    if offset is None or offset.total_seconds() != 0:
+        raise ValueError(f"{name}: checked_at must be UTC")
+    try:
+        check_decision(row["label"], row["reasons"].split(), row["note"])
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from None
+
+
+def assign_splits(rows: list[dict], seed: int = 42) -> tuple[dict, dict]:
+    """Grouped, stratified 70/15/15 splits; returns ``(splits, group by name)``.
+
+    Rows sharing a SHA-256 or a v1 pixel hash form one group. A group with an
+    orientation-dataset image keeps that image's orientation split (the frozen encoder
+    never trained on usability validation/test images). Other groups go, largest first
+    after a seeded shuffle, to the split that best keeps size and usable/unusable
+    fractions on target.
+    """
+    parent = {row["name"]: row["name"] for row in rows}
+
+    def find(name):
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    first_by_key = {}
+    for row in sorted(rows, key=lambda r: r["name"]):
+        for key in (("sha", row["sha256"]), ("pixel", row["pixel_sha256"])):
+            other = first_by_key.setdefault(key, row["name"])
+            a, b = sorted((find(other), find(row["name"])))
+            parent[b] = a
+    members = defaultdict(list)
+    for row in sorted(rows, key=lambda r: r["name"]):
+        members[find(row["name"])].append(row)
+    groups = {row["name"]: min(r["name"] for r in members[find(row["name"])]) for row in rows}
+
+    totals = Counter(row["label"] for row in rows)
+    splits = {name: [] for name in SPLITS}
+    assigned = {name: Counter() for name in SPLITS}
+    free = []
+    for group in sorted(members.values(), key=lambda g: g[0]["name"]):
+        pinned = {r["orientation_split"] for r in group if r["orientation_split"]}
+        if len(pinned) > 1:
+            raise ValueError(f"group {group[0]['name']} spans orientation splits {sorted(pinned)}")
+        if pinned:
+            (name,) = pinned
+            splits[name].extend(r["name"] for r in group)
+            assigned[name].update(r["label"] for r in group)
+        else:
+            free.append(group)
+    random.Random(seed).shuffle(free)
+    free.sort(key=lambda group: -len(group))
+    for group in free:
+        counts, size = Counter(r["label"] for r in group), len(group)
+
+        def cost(name, counts=counts, size=size):
+            fraction = SPLIT_FRACTIONS[name]
+            total = sum(
+                ((assigned[name][c] + counts[c] - fraction * totals[c]) ** 2
+                 - (assigned[name][c] - fraction * totals[c]) ** 2) / (fraction * totals[c])
+                for c in LABELS
+                if totals[c]
+            )  # fmt: skip
+            target = fraction * len(rows)
+            current = len(splits[name])
+            return total + ((current + size - target) ** 2 - (current - target) ** 2) / target
+
+        name = min(SPLITS, key=cost)
+        splits[name].extend(r["name"] for r in group)
+        assigned[name].update(counts)
+    return {name: sorted(names) for name, names in splits.items()}, groups
+
+
+def _counts(examples: list[dict]) -> dict:
+    unusable = [e for e in examples if e["label"] == "unusable"]
+    return {
+        "rows": len(examples),
+        "usable": len(examples) - len(unusable),
+        "unusable": len(unusable),
+        "reasons": {r: sum(r in e["reasons"] for e in unusable) for r in REVIEW_REASONS},
+    }
+
+
+def _agreement(examples: list[dict]) -> dict:
+    """Agent first pass vs the human-checked label (and reasons where both say unusable)."""
+    confusion = Counter(f"{e['agent_label']}->{e['label']}" for e in examples)
+    both = [e for e in examples if e["agent_label"] == e["label"] == "unusable"]
+    return {
+        "label": {"agree": sum(e["agent_label"] == e["label"] for e in examples),
+                  "rows": len(examples)},
+        "confusion": {f"{a}->{b}": confusion[f"{a}->{b}"] for a in LABELS for b in LABELS},
+        "reasons_exact": {
+            "agree": sum(set(e["agent_reasons"]) == set(e["reasons"]) for e in both),
+            "rows": len(both),
+        },
+    }  # fmt: skip
+
+
+def _warnings(examples: list[dict]) -> list[str]:
+    counts = _counts(examples)
+    warnings = []
+    if counts["usable"] < MINIMUMS["usable"]:
+        warnings.append(f"{counts['usable']} usable < {MINIMUMS['usable']} (spec minimum)")
+    if counts["unusable"] < MINIMUMS["unusable"]:
+        warnings.append(f"{counts['unusable']} unusable < {MINIMUMS['unusable']} (spec minimum)")
+    for split in ("validation", "test"):
+        n = sum(e["split"] == split and e["label"] == "unusable" for e in examples)
+        if n < MINIMUMS["unusable_per_eval_split"]:
+            minimum = MINIMUMS["unusable_per_eval_split"]
+            warnings.append(f"{n} unusable in {split} < {minimum} (spec minimum)")
+    return warnings
+
+
+def freeze_dataset(
+    batch: str | Path,
+    *,
+    approve_review: bool = False,
+    output_root: str | Path = "data/vehicles/usability/datasets",
+) -> Path:
+    """Validate a human-checked review batch and publish a split usability dataset.
+
+    Publishes images/, examples.json, splits.json, a copy of review.csv and a manifest
+    (counts per split, label and reason; agent-vs-human agreement; spec warnings).
+    The batch and the snapshot are only read; every freeze gets a new id.
+    """
+    if not approve_review:
+        raise ValueError("freezing needs --approve-review after the human check of every row")
+    batch, root = _safe_absolute(batch), _safe_absolute(output_root)
+    if root == batch or root in batch.parents or batch in root.parents:
+        raise ValueError(f"input and output trees overlap: {batch}")
+    manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
+    if _sha256(batch / "pool.json") != manifest["pool_sha256"]:
+        raise ValueError("pool.json checksum mismatch")
+    pool = {r["name"]: r for r in json.loads((batch / "pool.json").read_text(encoding="utf-8"))}
+    rows = read_review(batch)
+    names = [row["name"] for row in rows]
+    if len(set(names)) != len(names) or set(names) != pool.keys():
+        raise ValueError("review names do not match pool.json (missing, extra or repeated)")
+    for row in rows:
+        if row["sha256"] != pool[row["name"]]["sha256"]:
+            raise ValueError(f"{row['name']}: hash does not match pool.json")
+        _check_row(row)
+
+    snapshot = Path(manifest["snapshot_path"])
+    raws, examples = {}, []
+    for row in rows:
+        entry = pool[row["name"]]
+        raw = _snapshot_bytes(snapshot, entry)  # verifies size and SHA-256
+        raws[row["name"]] = raw
+        examples.append(
+            {
+                "name": row["name"],
+                "sha256": row["sha256"],
+                "pixel_sha256": hashlib.sha256(decode_image(raw).tobytes()).hexdigest(),
+                "path": entry["path"],
+                "width": entry["width"],
+                "height": entry["height"],
+                "label": row["label"],
+                "reasons": row["reasons"].split(),
+                "note": row["note"],
+                "agent_label": row["agent_label"],
+                "agent_reasons": row["agent_reasons"].split(),
+                "checked_by": row["checked_by"],
+                "checked_at": row["checked_at"],
+                "origins": entry["origins"],
+                "orientation_split": entry["orientation_split"],
+                "mining_flags": entry["mining_flags"],
+            }
+        )
+    splits, groups = assign_splits(examples)
+    split_of = {name: split for split, members in splits.items() for name in members}
+    for example in examples:
+        example |= {"split": split_of[example["name"]], "group": groups[example["name"]]}
+    warnings = _warnings(examples)
+
+    created, dataset_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".freeze-", dir=root) as temporary:
+        staged = Path(temporary) / "dataset"
+        (staged / "images").mkdir(parents=True)
+        for name, raw in raws.items():
+            (staged / "images" / name).write_bytes(raw)
+        _json(staged / "examples.json", examples)
+        _json(staged / "splits.json", splits)
+        shutil.copyfile(batch / "review.csv", staged / "review.csv")
+        counts = {"all": _counts(examples)} | {
+            split: {**_counts([e for e in examples if e["split"] == split]),
+                    "groups": len({e["group"] for e in examples if e["split"] == split})}
+            for split in SPLITS
+        }  # fmt: skip
+        _json(
+            staged / "manifest.json",
+            {
+                "format_version": 1,
+                "kind": "usability-dataset",
+                "dataset_id": dataset_id,
+                "created_at": created.isoformat(),
+                "batch_path": str(batch),
+                "batch_id": manifest["batch_id"],
+                "batch_manifest_sha256": _sha256(batch / "manifest.json"),
+                "pool_sha256": manifest["pool_sha256"],
+                "review_sha256": _sha256(batch / "review.csv"),
+                "snapshot_path": str(snapshot),
+                "inventory_sha256": manifest["inventory_sha256"],
+                "split_policy": (
+                    "orientation-dataset images keep their orientation split (whole group); "
+                    "other groups (SHA-256 or v1 pixel hash) seeded 42, largest first, "
+                    "greedy towards 70/15/15 by size and usable/unusable"
+                ),
+                "split_fractions": SPLIT_FRACTIONS,
+                "pixel_identity": "v1 SHA-256 EXIF/white-alpha/RGB/Lanczos padded 224-square bytes",
+                "counts": counts,
+                "agreement": _agreement(examples),
+                "minimums": MINIMUMS,
+                "warnings": warnings,
+                "examples_sha256": _sha256(staged / "examples.json"),
+                "splits_sha256": _sha256(staged / "splits.json"),
+                **_code_provenance(),
+            },
+        )
+        destination = root / dataset_id
+        _publish(staged, destination)
+    return destination
