@@ -93,7 +93,7 @@ mining signals (T1) ──► prepare (T2) ──► agent review (T3) ──►
 - [x] The user approves one sample sheet per recipe (training and held-out variants)
 
 ### Phase 3: Model
-- [ ] Task 8: `usability train`: head training, epoch selection, threshold
+- [x] Task 8: `usability train`: head training, epoch selection, threshold
 - [ ] Task 9: `usability evaluate`: metrics, intervals, baseline, test ledger
 - [ ] Task 10: `usability predict`: orientation + usability in one pass, latency
 

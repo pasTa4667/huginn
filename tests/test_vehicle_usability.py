@@ -880,3 +880,165 @@ def test_targets():
     assert model.targets("usable", []) == [0, 0, 0, 0, 0, 0]
     assert model.targets("unusable", ["cut_off", "artifacts"]) == [0, 0, 1, 0, 1, 1]
     assert model.targets("unusable", ["other"]) == [0, 0, 0, 0, 0, 1]
+
+
+@pytest.mark.parametrize(
+    "values,usable,bound,expected_rejected",
+    [([], [], 0.005, 0), ([0.9], [False], 0.005, 0),
+     ([0.8] * 200, [True] * 200, 0.005, 0),
+     ([i / 200 for i in range(200)], [True] * 200, 0.005, 1),
+     ([i / 199 for i in range(199)], [True] * 199, 0.005, 0),
+     ([0.2, 0.8, 1.0], [True, True, False], 0, 0),
+     ([1.0], [True], 0, 0), ([0.2, 0.8], [True, True], 1, 2)],
+)  # fmt: skip
+def test_choose_threshold_edges(values, usable, bound, expected_rejected):
+    threshold = model.choose_threshold(values, usable, bound)
+    assert sum(s >= threshold for s, ok in zip(values, usable, strict=True) if ok) == (
+        expected_rejected
+    )
+    if not any(usable):
+        assert threshold == 0.5
+
+
+@pytest.mark.parametrize("bound", [-0.1, 1.1, float("nan")])
+def test_choose_threshold_rejects_invalid_bound(bound):
+    with pytest.raises(ValueError, match="rejection"):
+        model.choose_threshold([0.2], [True], bound)
+
+
+def test_fit_head_restores_best_validation_epoch(monkeypatch):
+    features, sizes = torch.ones(8, 2, 2, 2), torch.full((8, 2), 256)
+    labels = torch.ones(8, len(data.OUTPUTS))
+    states = []
+
+    def validation_loss(head, *_):
+        states.append({k: v.clone() for k, v in head.state_dict().items()})
+        return [0.2, 0.1, 0.3][len(states) - 1]
+
+    monkeypatch.setattr(model, "loss_of", validation_loss)
+    head, history = model.fit_head(
+        features, sizes, labels, epochs=3, validation=(features, sizes, labels)
+    )
+    assert [h["validation_loss"] for h in history] == [0.2, 0.1, 0.3]
+    assert all(torch.equal(v, states[1][k]) for k, v in head.state_dict().items())
+    assert not torch.equal(states[1]["out.weight"], states[2]["out.weight"])
+
+
+@pytest.fixture
+def training_inputs(frozen, encoder, monkeypatch):
+    from huginn.vehicles import training
+
+    syn = _synthesize(frozen, per_reason=1, eval_per_reason=1)
+    orientation = frozen.parent / "orientation"
+    orientation.mkdir()
+    torch.save(encoder.state_dict(), orientation / "model.pt")
+    manifest = {
+        "run_id": "orientation-id",
+        "file_sha256": {"model.pt": data._sha256(orientation / "model.pt")},
+    }
+    data._json(orientation / "manifest.json", manifest)  # fmt: skip
+    monkeypatch.setattr(training, "load_run", lambda _: (encoder, manifest))
+    return dict(dataset=frozen, synthetic=syn, orientation_run=orientation,
+                cache_root=frozen.parent / "features", output_root=frozen.parent / "runs",
+                epochs=3, batch_size=8)  # fmt: skip
+
+
+def test_train_head_publishes_reproducible_validation_selected_run(training_inputs, monkeypatch):
+    inputs = training_inputs
+    before = {name: _digests(inputs[name]) for name in ("dataset", "synthetic", "orientation_run")}
+    read_bytes = model._read_bytes
+
+    def no_test_reads(root, name, *args):
+        assert not name.startswith(("images/test-", "images/test/")), "test image read"
+        return read_bytes(root, name, *args)
+
+    monkeypatch.setattr(model, "_read_bytes", no_test_reads)
+    first = model.train_head(**inputs)
+    manifest = json.loads((first / "manifest.json").read_text())
+    config = json.loads((first / "config.json").read_text())
+    history = json.loads((first / "history.json").read_text())
+    assert manifest["kind"] == "usability-run"
+    assert manifest["selected_epoch"] == min(history, key=lambda h: h["validation_loss"])["epoch"]
+    assert config["outputs"] == list(data.OUTPUTS)
+    assert config["preprocessing"] == model.CONFIG["preprocessing"]
+    assert config["orientation_run_id"] == "orientation-id"
+    assert (
+        config["orientation_model_sha256"]
+        == before["orientation_run"][inputs["orientation_run"] / "model.pt"]
+    )
+    assert manifest["settings"]["device"] == "cpu"
+    assert manifest["counts"]["train"] == {"real": 6, "synthetic": 5}
+    assert manifest["counts"]["validation"] == {"real": 6, "synthetic": 5}
+    metrics = manifest["validation"]
+    assert metrics["false_rejection"]["total"] == 5
+    assert metrics["false_rejection"]["rate"] <= 0.005
+    assert metrics["recall_real"]["total"] == 1
+    assert metrics["recall_with_synthetic"]["total"] == 6
+    assert config["threshold"] == metrics["threshold"]
+    assert config["max_false_rejection"] == 0.005
+    assert set(p.name for p in first.iterdir()) == {
+        "head.pt",
+        "config.json",
+        "history.json",
+        "manifest.json",
+    }
+    for name, sha in manifest["file_sha256"].items():
+        assert data._sha256(first / name) == sha
+    head = model.UsabilityHead()
+    head.load_state_dict(torch.load(first / "head.pt", weights_only=True))
+    # No encoder pass is needed on a second run: all train/validation features are cached.
+    monkeypatch.setattr(model, "encode", lambda *_: pytest.fail("cache miss"))
+    second = model.train_head(**inputs)
+    assert second != first
+    for name in ("config.json", "history.json", "head.pt"):
+        assert (first / name).read_bytes() == (second / name).read_bytes()
+    assert all(_digests(inputs[name]) == digests for name, digests in before.items())
+
+
+@pytest.mark.parametrize("damage", ["examples", "items", "image", "dataset", "variant", "source"])
+def test_train_head_rejects_damaged_or_incompatible_inputs(training_inputs, damage):
+    inputs = training_inputs
+    syn, ds = inputs["synthetic"], inputs["dataset"]
+    if damage in ("examples", "items"):
+        root, name = (ds, "examples.json") if damage == "examples" else (syn, "items.json")
+        (root / name).write_text("[]")
+    elif damage == "image":
+        next((ds / "images").glob("train-*.png")).write_bytes(b"corrupt")
+    elif damage == "dataset":
+        path = syn / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["dataset_id"] = "different-dataset"
+        data._json(path, manifest)
+    else:
+        items = json.loads((syn / "items.json").read_text())
+        items[0]["variant" if damage == "variant" else "sources"] = (
+            "held_out" if damage == "variant" else ["not-a-training-source"]
+        )
+        data._json(syn / "items.json", items)
+        manifest = json.loads((syn / "manifest.json").read_text())
+        manifest["items_sha256"] = data._sha256(syn / "items.json")
+        data._json(syn / "manifest.json", manifest)
+    with pytest.raises(ValueError):
+        model.train_head(**inputs)
+    assert not list(inputs["output_root"].glob("*/manifest.json"))
+
+
+@pytest.mark.parametrize("key", ["output_root", "cache_root"])
+def test_train_head_refuses_writes_inside_inputs(training_inputs, key):
+    with pytest.raises(ValueError, match="overlap|artifact"):
+        model.train_head(**{**training_inputs, key: training_inputs["orientation_run"] / "out"})
+
+
+def test_train_head_cli(training_inputs, capsys):
+    from huginn.cli import main
+
+    inputs = training_inputs
+    args = ["vehicles", "usability", "train", str(inputs["dataset"]), "--synthetic",
+            str(inputs["synthetic"]), "--orientation-run", str(inputs["orientation_run"]),
+            "--cache-root", str(inputs["cache_root"]), "--output-root", str(inputs["output_root"]),
+            "--epochs", "2", "--batch-size", "8"]  # fmt: skip
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "usability run:" in out and "threshold" in out and "false_rejection" in out
+    assert main([*args, "--epochs", "0"]) == 1
+    assert "epochs" in capsys.readouterr().err

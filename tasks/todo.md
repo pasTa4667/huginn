@@ -334,16 +334,35 @@ orientation run id and model hash), history and manifest. The orientation weight
 are never copied or modified, only referenced by hash.
 
 **Acceptance criteria:**
-- [ ] `choose_threshold` edge cases are tested (no usable images, all equal
+- [x] `choose_threshold` edge cases are tested (no usable images, all equal
       scores, the 0.5% boundary).
-- [ ] A toy separable set trains to high accuracy; the encoder hash is unchanged
+- [x] A toy separable set trains to high accuracy; the encoder hash is unchanged
       after training.
-- [ ] The run records the threshold and validation false rejection and recall
+- [x] The run records the threshold and validation false rejection and recall
       (real-only and with synthetic).
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: real training run finishes on CPU; history looks sane
+- [x] `uv run pytest tests/test_vehicle_usability.py` (83 passed)
+- [x] Manual: real training run finishes on CPU; history looks sane
+- [x] Full checks: 563 Python tests, 8 Rust tests, Ruff lint/format and `uv build` pass
+
+**Outcome:** `train_head` + `vehicles usability train`, reusing the frozen feature cache
+and seeded AdamW/BCE loop. Tests cover validation-epoch restoration, threshold boundaries,
+repeatable artifacts/cache reuse, input integrity, split-safe synthetic provenance, output
+isolation and CLI errors; training never opens test images.
+
+Real run: `data/vehicles/usability/runs/20261206T132149.828929Z-109466d7a78f4074a95fd2bb7d9147bb`
+(approved dataset `…84c317f`, synthetic set `…80a564`, orientation run `…e9b73`).
+CPU, 2 threads, seed 42, 30 epochs, 1,500 real + 2,500 synthetic training images;
+321 real + 300 held-out synthetic validation images. Selected **epoch 21**, validation
+BCE **0.05361** (epoch 1: 0.16429; epoch 30: 0.06313). Threshold **0.952159**:
+- false rejection: **1/313 = 0.32%** of real usable images;
+- real-only recall: **5/8 = 62.5%**;
+- real + synthetic recall: **274/308 = 88.96%**.
+
+The orientation weights' hash is unchanged; only the head is saved. These are training
+validation summaries, not the Task 9 report with intervals/baseline/error sheets. The
+small real-positive count remains a concern for Checkpoint 3; no test evaluation was run.
 
 **Dependencies:** Tasks 4, 5, 7
 

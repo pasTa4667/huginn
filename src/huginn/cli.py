@@ -442,6 +442,33 @@ def _usability_synthesize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usability_train(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.usability_model import train_head
+
+    try:
+        run = train_head(
+            args.dataset,
+            args.synthetic,
+            args.orientation_run,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            learning_rate=args.learning_rate,
+            seed=args.seed,
+            cache_root=args.cache_root,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles usability train: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    print(f"usability run: {run}")
+    print(f"selected epoch: {manifest['selected_epoch']}")
+    print(json.dumps(manifest["validation"], indent=2))
+    return 0
+
+
 def _add_usability_commands(vehicles) -> None:
     from huginn.vehicles.usability_data import ORIENTATION_DATASET
 
@@ -492,6 +519,21 @@ def _add_usability_commands(vehicles) -> None:
     synthesize.add_argument("--seed", type=int, default=42)
     synthesize.add_argument("--output-root", default="data/vehicles/usability/synthetic")
     synthesize.set_defaults(func=_usability_synthesize)
+    train = usability.add_parser(
+        "train", help="train a frozen-encoder head on CPU; select epoch and threshold on validation"
+    )
+    train.add_argument("dataset", help="frozen human-checked usability dataset")
+    train.add_argument("--synthetic", required=True, help="approved split-safe synthetic set")
+    train.add_argument(
+        "--orientation-run", required=True, help="selected orientation run (read-only)"
+    )
+    train.add_argument("--epochs", type=int, default=30)
+    train.add_argument("--batch-size", type=int, default=64)
+    train.add_argument("--learning-rate", type=float, default=1e-3)
+    train.add_argument("--seed", type=int, default=42)
+    train.add_argument("--cache-root", default="data/vehicles/usability/features")
+    train.add_argument("--output-root", default="data/vehicles/usability/runs")
+    train.set_defaults(func=_usability_train)
 
 
 def _add_background_commands(vehicles) -> None:
