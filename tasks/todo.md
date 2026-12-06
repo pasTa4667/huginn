@@ -399,3 +399,11 @@ SPEC.
 
 ### Checkpoint: Complete
 - [ ] All SPEC success criteria checked
+
+## Later ideas (not planned)
+
+- **Non-uniform backgrounds.** `cut_off` is hard to judge on photo/scene backgrounds
+  (rows 53 and 65 looked sliced to the agent but are whole cars; row 52 really is cut).
+  If the model can't separate these reliably, consider treating every image without a
+  uniform (white/plain) background as unusable, i.e. a new reason. That would need a
+  spec change and a measure of how many usable images it would reject.
