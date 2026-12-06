@@ -86,7 +86,7 @@ mining signals (T1) ──► prepare (T2) ──► agent review (T3) ──►
 
 ### Phase 2: Dataset and synthetic examples
 - [x] Task 5: `usability freeze`: validation and grouped splits
-- [ ] Task 6: Synthetic recipes `multiple_vehicles`, `no_vehicle` + `usability synthesize`
+- [x] Task 6: Synthetic recipes `multiple_vehicles`, `no_vehicle` + `usability synthesize`
 - [ ] Task 7: Synthetic recipes `cut_off`, `too_small`, `artifacts`
 
 ### Checkpoint 2 (human)

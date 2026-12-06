@@ -416,6 +416,32 @@ def _usability_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usability_synthesize(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.usability_synthetic import synthesize
+
+    try:
+        synthetic = synthesize(
+            args.dataset,
+            per_reason=args.per_reason,
+            eval_per_reason=args.eval_per_reason,
+            minimum_eval=args.minimum_eval,
+            seed=args.seed,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles usability synthesize: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((synthetic / "manifest.json").read_text(encoding="utf-8"))
+    print(f"synthetic set: {synthetic}")
+    for split, counts in manifest["counts"].items():
+        variant = manifest["split_variants"][split]
+        print(f"{split} ({variant} variants): {json.dumps(counts)}")
+    print(f"Stop: review the sample sheets in {synthetic / 'sheets'} before training.")
+    return 0
+
+
 def _add_usability_commands(vehicles) -> None:
     from huginn.vehicles.usability_data import ORIENTATION_DATASET
 
@@ -451,6 +477,21 @@ def _add_usability_commands(vehicles) -> None:
     )
     freeze.add_argument("--output-root", default="data/vehicles/usability/datasets")
     freeze.set_defaults(func=_usability_freeze)
+    synthesize = usability.add_parser(
+        "synthesize",
+        help="seeded synthetic unusable examples per split (held-out variants for eval)",
+        description=(
+            "train uses training variants; validation and test use disjoint held-out variants. "
+            "Each split's items come only from that split's usable images."
+        ),
+    )
+    synthesize.add_argument("dataset", help="frozen usability dataset directory")
+    synthesize.add_argument("--per-reason", type=int, default=500, help="train items per reason")
+    synthesize.add_argument("--eval-per-reason", type=int, default=60)
+    synthesize.add_argument("--minimum-eval", type=int, default=50, help="spec minimum")
+    synthesize.add_argument("--seed", type=int, default=42)
+    synthesize.add_argument("--output-root", default="data/vehicles/usability/synthetic")
+    synthesize.set_defaults(func=_usability_synthesize)
 
 
 def _add_background_commands(vehicles) -> None:

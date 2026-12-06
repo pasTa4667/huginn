@@ -239,17 +239,29 @@ Recipes:
   canvases.
 
 **Acceptance criteria:**
-- [ ] Deterministic for a seed; every item records its recipe, variant,
+- [x] Deterministic for a seed; every item records its recipe, variant,
       parameters and source hashes; sources come only from the item's split
       (tested).
-- [ ] `multiple_vehicles` output has ≥ 2 separate alpha blobs; `no_vehicle`
+- [x] `multiple_vehicles` output has ≥ 2 separate alpha blobs; `no_vehicle`
       contains no source RGB pixels (tested on generated cutouts).
-- [ ] Training and held-out variants share no strings, fonts, colours or
+- [x] Training and held-out variants share no strings, fonts, colours or
       backgrounds (tested).
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: sample sheets per recipe look like the real mined examples
+- [x] `uv run pytest tests/test_vehicle_usability.py`
+- [x] Manual: sample sheets per recipe look like the real mined examples (agent check;
+      user approval at Checkpoint 2)
+
+**Outcome:** `usability_synthetic.py` + `vehicles usability synthesize`. Set
+`data/vehicles/usability/synthetic/20261206T104641.377274Z-2a01e6f424874f60bf84fcfb512c47dc`
+(train 500 + validation 60 + test 60 per reason). Train variants: DejaVu fonts, white/light
+grey/yellow, 640×360/220×128/600×400; held-out: STIX fonts, light blue/cream/grey,
+480×360/300×200/260×150, other texts and inks (fonts ship with matplotlib, a main dependency).
+"Separate blobs" is tested as: every car fully in frame and ≥ 30% of its pixels visible
+(the recipe enforces ≥ 40%), since overlapping/staggered layouts merge into one alpha blob.
+Cutouts need clean alpha: both top corners of the alpha bounds transparent and ≤ 90% fill;
+this drops boxed cars (white rectangle on transparent canvas) — 583/147/124 clean cutouts
+remain in train/validation/test.
 
 **Dependencies:** Task 5
 

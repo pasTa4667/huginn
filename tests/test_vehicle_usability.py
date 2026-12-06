@@ -14,6 +14,7 @@ from torchvision.models import resnet18
 from huginn.vehicles import source
 from huginn.vehicles import usability_data as data
 from huginn.vehicles import usability_model as model
+from huginn.vehicles import usability_synthetic as synthetic
 
 
 def _jpeg(image: Image.Image, quality: int) -> Image.Image:
@@ -430,6 +431,230 @@ def test_freeze_cli(sources, capsys):
     assert main([*args, "--approve-review"]) == 0
     out = capsys.readouterr().out
     assert "usability dataset:" in out and "warning:" in out and "agreement" in out
+
+
+# --- synthetic -------------------------------------------------------------------------
+
+# Saturated colours that no canvas, ink, grey or text antialiasing blend can produce.
+CAR_COLOURS = [(13, 200, 77), (200, 30, 160), (30, 200, 220), (150, 40, 240), (20, 160, 160)]
+
+
+def _cutout(colour, size=(300, 150)) -> Image.Image:
+    """A car-like solid-colour body with wheels on a transparent canvas."""
+    image = Image.new("RGBA", size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    w, h = size
+    draw.rounded_rectangle((10, h * 0.3, w - 10, h * 0.8), radius=12, fill=(*colour, 255))
+    draw.polygon([(w * 0.3, h * 0.3), (w * 0.4, 10), (w * 0.7, 10), (w * 0.8, h * 0.3)],
+                 fill=(*colour, 255))  # fmt: skip
+    for x in (w * 0.25, w * 0.75):
+        draw.ellipse((x - 22, h - 46, x + 22, h - 2), fill=(*colour, 255))
+    return image
+
+
+def _sources(n=5, alpha=True):
+    out = []
+    for i in range(n):
+        image = _cutout(CAR_COLOURS[i % len(CAR_COLOURS)])
+        if not alpha:
+            image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+        out.append(synthetic.Source(f"s{i}.png", f"{i:064x}", image))
+    return out
+
+
+def _near(image, colour, tolerance=12):
+    import numpy as np
+
+    pixels = np.asarray(image.convert("RGB")).astype(int)
+    return (np.abs(pixels - np.array(colour)).max(axis=2) <= tolerance).sum()
+
+
+def test_variants_share_nothing_between_train_and_heldout():
+    train, held = synthetic.VARIANTS["train"], synthetic.VARIANTS["heldout"]
+    assert set(train) == set(held)
+    for key in train:
+        assert not set(train[key]) & set(held[key]), key
+    for name in (*train["fonts"], *held["fonts"]):
+        assert synthetic.font(name, 20).getbbox("A")  # every font loads
+    assert synthetic.split_variant("train") == "train"
+    assert synthetic.split_variant("validation") == synthetic.split_variant("test") == "heldout"
+
+
+@pytest.mark.parametrize("variant", ["train", "heldout"])
+def test_multiple_vehicles_shows_each_car(variant):
+    import random
+
+    sources = _sources()
+    layouts = set()
+    for seed in range(30):
+        image, reasons, params = synthetic.multiple_vehicles(
+            random.Random(seed), sources, synthetic.VARIANTS[variant]
+        )
+        assert reasons == ["multiple_vehicles"]
+        assert tuple(image.size) in synthetic.VARIANTS[variant]["sizes"]
+        assert 2 <= len(params["cars"]) <= 3
+        layouts.add(params["layout"])
+        colours = {s.sha256: CAR_COLOURS[i] for i, s in enumerate(sources)}
+        for car in params["cars"]:
+            x0, y0, x1, y1 = car["box"]
+            assert 0 <= x0 < x1 <= image.width and 0 <= y0 < y1 <= image.height  # fully in frame
+            visible = _near(image.crop(car["box"]), colours[car["source"]])
+            assert visible >= 0.3 * car["pixels"], (seed, car)  # a separate, visible vehicle
+        assert len({c["source"] for c in params["cars"]}) == len(params["cars"])
+    assert layouts == {"side_by_side", "overlapping", "staggered"}
+
+
+def _boxed(colour=(13, 200, 77)) -> Image.Image:
+    """A car pasted on an opaque white rectangle inside a transparent canvas."""
+    image = Image.new("RGBA", (340, 190), (0, 0, 0, 0))
+    image.paste((255, 255, 255, 255), (20, 20, 320, 170))
+    image.alpha_composite(_cutout(colour), (20, 20))
+    return image
+
+
+def test_clean_alpha_rejects_boxed_cutouts():
+    assert synthetic.Source("a", "0" * 64, _cutout((13, 200, 77))).clean_alpha
+    assert not synthetic.Source("b", "1" * 64, _boxed()).clean_alpha
+    feathered = _boxed()
+    for corner in ((20, 20), (319, 20)):  # soft top corners (alpha 100) on a full rectangle
+        feathered.putpixel(corner, (255, 255, 255, 100))
+    assert not synthetic.Source("f", "3" * 64, feathered).clean_alpha
+    opaque = Image.alpha_composite(Image.new("RGBA", (300, 150), "white"), _cutout((1, 2, 3)))
+    assert not synthetic.Source("c", "2" * 64, opaque).clean_alpha
+
+
+def test_recipes_never_use_boxed_cutouts():
+    import random
+
+    boxed = synthetic.Source("boxed.png", "f" * 64, _boxed())
+    sources = [*_sources(), boxed]
+    for seed in range(30):
+        for recipe in (synthetic.multiple_vehicles, synthetic.no_vehicle):
+            _, _, params = recipe(random.Random(seed), sources, synthetic.VARIANTS["train"])
+            assert boxed.sha256 not in params["sources"]
+
+
+def test_multiple_vehicles_needs_alpha_sources():
+    import random
+
+    with pytest.raises(ValueError, match="alpha"):
+        synthetic.multiple_vehicles(
+            random.Random(0), _sources(alpha=False), synthetic.VARIANTS["train"]
+        )
+
+
+@pytest.mark.parametrize("variant", ["train", "heldout"])
+def test_no_vehicle_contains_no_source_pixels(variant):
+    import random
+
+    sources = _sources()
+    kinds = set()
+    for seed in range(40):
+        image, reasons, params = synthetic.no_vehicle(
+            random.Random(seed), sources, synthetic.VARIANTS[variant]
+        )
+        assert reasons == ["no_vehicle"]
+        kinds.add(params["kind"])
+        for colour in CAR_COLOURS:
+            assert _near(image, colour, tolerance=20) == 0, (seed, params)
+        if params["kind"] == "text_card":
+            assert params["text"] in synthetic.VARIANTS[variant]["texts"]
+            assert params["sources"] == []
+        if params["kind"] == "silhouette":
+            assert len(params["sources"]) == 1
+    assert kinds == {"silhouette", "text_card", "blank", "gradient"}
+
+
+@pytest.fixture
+def frozen(tmp_path):
+    """A minimal frozen usability dataset: per split 4 alpha + 1 opaque usable, 1 unusable."""
+    root = tmp_path / "dataset"
+    (root / "images").mkdir(parents=True)
+    examples, index = [], 0
+    for split in data.SPLITS:
+        for kind in ("alpha",) * 4 + ("opaque", "unusable"):
+            image = _cutout(CAR_COLOURS[index % len(CAR_COLOURS)], (300 + index, 150))  # unique
+            if kind == "opaque":
+                image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+            raw = _png_bytes(image)
+            name = f"{split}-{index}.png"
+            (root / "images" / name).write_bytes(raw)
+            examples.append({
+                "name": name, "sha256": hashlib.sha256(raw).hexdigest(), "split": split,
+                "label": "unusable" if kind == "unusable" else "usable",
+                "reasons": ["too_small"] if kind == "unusable" else [],
+            })  # fmt: skip
+            index += 1
+    data._json(root / "examples.json", examples)
+    data._json(
+        root / "manifest.json",
+        {"kind": "usability-dataset", "dataset_id": "ds",
+         "examples_sha256": data._sha256(root / "examples.json")},
+    )  # fmt: skip
+    return root
+
+
+def _synthesize(frozen, **kwargs):
+    kwargs = {"per_reason": 6, "eval_per_reason": 4, "seed": 7, "minimum_eval": 0,
+              "output_root": frozen.parent / "synthetic", **kwargs}  # fmt: skip
+    return synthetic.synthesize(frozen, **kwargs)
+
+
+def test_synthesize_publishes_split_safe_items(frozen):
+    before = _digests(frozen)
+    first, second = _synthesize(frozen), _synthesize(frozen)
+    assert first != second
+    assert (first / "items.json").read_bytes() == (second / "items.json").read_bytes()
+    assert _digests(frozen) == before
+
+    examples = json.loads((frozen / "examples.json").read_text())
+    split_of = {e["sha256"]: e["split"] for e in examples if e["label"] == "usable"}
+    items = json.loads((first / "items.json").read_text())
+    counts = {}
+    for item in items:
+        counts[(item["split"], item["reason"])] = counts.get((item["split"], item["reason"]), 0) + 1
+        assert item["variant"] == synthetic.split_variant(item["split"])
+        assert item["reasons"] == [item["reason"]] and item["recipe"] == item["reason"]
+        assert all(split_of[s] == item["split"] for s in item["sources"])  # own split only
+        raw = (first / item["file"]).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == item["sha256"]
+        assert "params" in item
+    expected = {"train": 6, "validation": 4, "test": 4}
+    assert counts == {(s, r): expected[s] for s in data.SPLITS for r in synthetic.RECIPES}
+    manifest = json.loads((first / "manifest.json").read_text())
+    assert manifest["kind"] == "usability-synthetic"
+    assert manifest["dataset_id"] == "ds" and manifest["seed"] == 7
+    assert manifest["variants"] == json.loads(json.dumps(synthetic.VARIANTS))
+    assert (
+        manifest["items_sha256"] == hashlib.sha256((first / "items.json").read_bytes()).hexdigest()
+    )
+    for split in data.SPLITS:
+        for reason in synthetic.RECIPES:
+            assert list((first / "sheets" / split / reason).glob("*.jpg"))
+
+
+def test_synthesize_seed_and_checks(frozen):
+    items = lambda path: (path / "items.json").read_bytes()  # noqa: E731
+    assert items(_synthesize(frozen, seed=1)) != items(_synthesize(frozen, seed=2))
+    with pytest.raises(ValueError, match="at least 50"):
+        _synthesize(frozen, eval_per_reason=4, minimum_eval=50)
+    with pytest.raises(ValueError, match="overlap"):
+        _synthesize(frozen, output_root=frozen / "out")
+    (frozen / "examples.json").write_text("[]")
+    with pytest.raises(ValueError, match="checksum"):
+        _synthesize(frozen)
+
+
+def test_synthesize_cli(frozen, capsys):
+    from huginn.cli import main
+
+    args = ["vehicles", "usability", "synthesize", str(frozen), "--per-reason", "3",
+            "--eval-per-reason", "2", "--minimum-eval", "0", "--output-root",
+            str(frozen.parent / "cli")]  # fmt: skip
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "synthetic set:" in out and "train" in out
+    assert main([*args[:3], str(frozen / "missing"), *args[4:]]) == 1
 
 
 # --- model -----------------------------------------------------------------------------
