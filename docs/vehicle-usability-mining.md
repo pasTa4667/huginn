@@ -56,10 +56,16 @@ recomputed from the saved detections without a model run (23 s):
 | Flag | Rule (largest vehicle box) | Unique images |
 |---|---|---:|
 | `cut_off` | box within 2 px of the left/right edge and ≥ 20% of the box's rows non-white on that edge | 31 |
-| `too_small` | box narrower than 120 px, or source narrower than 120 px | 60 |
+| `too_small` | box shorter than 40 px, or source shorter than 40 px | 11 |
 | `artifacts` | JPEG quality < 50 (from the quantisation tables) or Laplacian variance < 200 on the box resized to 256 px wide | 44 |
 
-Run: `data/vehicles/usability/mining/20261205T191659.067330Z-48c9cf7aa5924728b43ab3bcbf16c209/`.
+Run: `data/vehicles/usability/mining/20261206T090450.239204Z-917eab7dfbb64694b312135752204cbd/`.
+
+The `too_small` rule was first "narrower than 120 px" (60 candidates, run
+`20261205T191659.067330Z-48c9cf7aa5924728b43ab3bcbf16c209`). It became "shorter
+than 40 px" because the product crops to the vehicle and shows it 180–200 px
+tall, so vehicle height sets the upscaling (SPEC Decision 2). All 9 reviewed
+`too_small` rows are among the 11 new candidates.
 
 - A box merely touching an edge is common (545 images) and almost always a tight
   crop; the edge-contact share removes those. The remaining `cut_off`

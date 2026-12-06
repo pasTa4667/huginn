@@ -27,7 +27,9 @@ REVIEW_REASONS = (*REASONS, OTHER)
 OUTPUTS = (*REASONS, "unusable")
 LABELS = ("usable", "unusable")
 
-MIN_VEHICLE_WIDTH = 120  # px in the source image; narrower vehicles are too_small
+# The product crops to the vehicle and shows it 180-200 px tall, so the vehicle's height
+# in source pixels sets the upscale: < 40 px means > 5x at 200 px, which looks broken.
+MIN_VEHICLE_HEIGHT = 40  # px in the source image; shorter vehicles are too_small
 EDGE_MARGIN = 2  # px; a box this close to the left/right edge touches it
 EDGE_CONTACT = 0.2  # share of the box height on a touched edge that is vehicle/background
 FOREGROUND_ALPHA = 128
@@ -78,8 +80,8 @@ def edge_contact(image: Image.Image, box) -> float:
 
 
 def too_small(box) -> bool:
-    """The detected vehicle is narrower than MIN_VEHICLE_WIDTH source pixels."""
-    return box[2] - box[0] < MIN_VEHICLE_WIDTH
+    """The detected vehicle is shorter than MIN_VEHICLE_HEIGHT source pixels."""
+    return box[3] - box[1] < MIN_VEHICLE_HEIGHT
 
 
 def jpeg_quality(image: Image.Image) -> int | None:
@@ -130,7 +132,7 @@ def mining_flags(size: tuple[int, int], box, *, contact: float, quality, blur: f
     flags = []
     if box is not None and contact >= EDGE_CONTACT:
         flags.append("cut_off")
-    if size[0] < MIN_VEHICLE_WIDTH or (box is not None and too_small(box)):
+    if size[1] < MIN_VEHICLE_HEIGHT or (box is not None and too_small(box)):
         flags.append("too_small")
     if (quality is not None and quality < LOW_JPEG_QUALITY) or blur < BLUR_THRESHOLD:
         flags.append("artifacts")
@@ -274,6 +276,7 @@ SIGNAL_KEYS = (
     "significant_vehicles",
     "top_score",
     "vehicle_width",
+    "vehicle_height",
     "edge_contact",
     "jpeg_quality",
     "blur",

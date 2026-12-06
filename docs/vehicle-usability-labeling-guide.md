@@ -17,7 +17,7 @@ good image may serve many popular offers. When in doubt, label `usable`.
 | `multiple_vehicles` | more than one vehicle is a subject | two or three cars side by side or staggered; promo collages of several cars |
 | `no_vehicle` | no real vehicle photo | "coming soon", "manager's special", "mystery car" placeholders; grey silhouettes (with or without "?"); covered cars; bicycles, scooters, motorbikes; blank images |
 | `cut_off` | a significant part of the vehicle lies outside the frame | front or rear sliced off by the image edge; roof cut by the top edge |
-| `too_small` | the vehicle is narrower than ~120 px **in the source image** | tiny thumbnails; a small car on a small canvas (check the size in the sheet label) |
+| `too_small` | the vehicle is less than 40 px **tall in the source image** (the product crops to the vehicle and shows it 180–200 px tall, so this is > 5× upscaling) | tiny thumbnails; a small car on a small canvas (check the size in the sheet label) |
 | `artifacts` | quality so poor the cutout would look broken | heavy compression blocks; strong blur; an upscaled tiny source; a watermark or text across the body; a banner covering the body |
 | `other` | anything else that makes the image unusable | always write a `note` explaining it |
 
@@ -25,7 +25,8 @@ good image may serve many popular offers. When in doubt, label `usable`.
 
 - **Front or rear views.** They pass through the pipeline unrotated.
 - **Small relative to the canvas.** A car that fills little of a large canvas but
-  is at least 120 px wide is usable: the cutout crops the canvas.
+  is at least 40 px tall is usable: the cutout crops the canvas. A soft but
+  recognisable car at 4–5× upscaling (40–50 px tall) is still usable.
 - **Banners beside the vehicle**, such as a yellow "PREMIUM" strip or a logo in a
   corner: background removal drops them. Only text or banners **over the body**
   count as `artifacts`.

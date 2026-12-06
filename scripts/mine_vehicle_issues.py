@@ -3,7 +3,7 @@
 Estimates how common multi-vehicle, no-vehicle and small-vehicle images are and
 produces review candidates for the usability review. Cheap pixel signals from
 ``huginn.vehicles.usability_data`` add cut_off (vehicle box on a side edge with
-body there), too_small (< 120 px wide) and artifacts (low JPEG quality or blur)
+body there), too_small (vehicle < 40 px tall) and artifacts (low JPEG quality or blur)
 candidates. Detections and signals are for review, not labels.
 
     uv run python scripts/mine_vehicle_issues.py data/vehicles/sources/<snapshot-id>
@@ -98,6 +98,7 @@ def pixel_signals(row: dict, image: Image.Image, encoded: Image.Image) -> dict:
     blur = usability.blur_score(image, box)
     return {
         "vehicle_width": round(box[2] - box[0], 1) if box is not None else None,
+        "vehicle_height": round(box[3] - box[1], 1) if box is not None else None,
         "edge_contact": round(contact, 3),
         "jpeg_quality": quality,
         "blur": round(blur, 1),
@@ -160,7 +161,7 @@ def _detector_order(row):
 
 ORDER = {  # most suspicious first
     "cut_off": lambda row: -row["edge_contact"],
-    "too_small": lambda row: row["vehicle_width"] or row["width"],
+    "too_small": lambda row: row["vehicle_height"] or row["height"],
     "artifacts": lambda row: row["blur"],
 }
 
@@ -221,8 +222,8 @@ def main() -> None:
 
     counts = Counter(flag for row in results for flag in row["flags"])
     fields = ("path", "sha256", "vehicles", "significant_vehicles", "top_score",
-              "largest_box_share", "vehicle_width", "edge_contact", "jpeg_quality", "blur",
-              "error")  # fmt: skip
+              "largest_box_share", "vehicle_width", "vehicle_height", "edge_contact",
+              "jpeg_quality", "blur", "error")  # fmt: skip
     for flag in FLAGS:
         flagged = [row for row in results if flag in row["flags"]]
         flagged.sort(key=ORDER.get(flag, _detector_order))
@@ -253,7 +254,7 @@ def main() -> None:
             "nms_iou_class_agnostic": 0.5,
             "cut_off_edge_margin_px": usability.EDGE_MARGIN,
             "cut_off_edge_contact": usability.EDGE_CONTACT,
-            "too_small_width_px": usability.MIN_VEHICLE_WIDTH,
+            "too_small_height_px": usability.MIN_VEHICLE_HEIGHT,
             "artifacts_jpeg_quality_below": usability.LOW_JPEG_QUALITY,
             "artifacts_blur_below": usability.BLUR_THRESHOLD,
             "blur_region_width_px": usability.BLUR_WIDTH,

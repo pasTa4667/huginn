@@ -94,11 +94,11 @@ def synthesize(rng: random.Random, sources: list[tuple[dict, Image.Image]]) -> l
             crop = (0, 0, right - cut, flat.height)
         out.append(("cut_off", ["cut_off"], row["sha256"], flat.crop(crop)))
 
-        # too_small: vehicle 40-110 px wide
+        # too_small: vehicle 15-38 px tall (limit: 40 px)
         row, image = rng.choice(sources)
         flat = flatten_on_white(image)
-        left, _, right, _ = _box(row, image)
-        scale = rng.randint(40, 110) / max(1, right - left)
+        _, top, _, bottom = _box(row, image)
+        scale = rng.randint(15, 38) / max(1, bottom - top)
         small = flat.resize((max(8, round(flat.width * scale)), max(8, round(flat.height * scale))))
         out.append(("too_small", ["too_small"], row["sha256"], small))
 

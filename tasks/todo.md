@@ -12,7 +12,8 @@ Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format
 `OUTPUTS`, `other`, label values) and pure mining-signal functions:
 - `edge_touch(box, size)`: the vehicle box touches the left or right image
   edge;
-- `too_small(box)`: the detected vehicle is narrower than 120 px;
+- `too_small(box)`: the detected vehicle is shorter than 40 px (was "narrower than
+  120 px"; changed at Checkpoint 1, see SPEC Decision 2);
 - `jpeg_quality(image)`: estimated from the quantisation tables, `None` for
   non-JPEG;
 - `blur_score(image)`: Laplacian variance on grey.
@@ -23,7 +24,7 @@ the flags from the saved detections (`--detections`) with no model run.
 
 **Acceptance criteria:**
 - [x] Signal functions are tested on generated images: edge-touching vs centred
-      boxes, widths around 120 px, JPEG saved at q=10 vs q=90, sharp vs blurred.
+      boxes, heights around 40 px, JPEG saved at q=10 vs q=90, sharp vs blurred.
 - [x] A new mining run (reusing detections) lists candidate counts for all flags.
 
 **Verification:**
@@ -97,10 +98,14 @@ the user can check unusable rows first.
 
 **Outcome:** batch `data/vehicles/usability/labeling/20261205T192037.948986Z-a40acc31fbf840679b59d5ef0146a86f`
 (2,142 rows: 255 mining, 910 orientation, 1,000 random; 2 undecodable excluded).
-Agent: 2,059 usable, 83 unusable — `too_small` 40, `no_vehicle` 22, `multiple_vehicles` 19,
-`cut_off` 2, `artifacts` 0. All unusable rows are mining candidates; the 1,887 grid rows
-(orientation + random) were all judged usable. `too_small` used the larger of the detector
-box and the non-white extent (≥ 120 px stays usable). Flagged rows: `agent-sheets/`.
+First pass: 2,059 usable, 83 unusable (`too_small` 40 under the old 120 px width rule).
+After the `too_small` rule change (vehicle < 40 px tall; the product crops to the vehicle
+and shows it 180–200 px tall) the agent labels were redone: **2,090 usable, 52 unusable** —
+`no_vehicle` 22, `multiple_vehicles` 19, `too_small` 9, `cut_off` 2, `artifacts` 0. 31 rows
+moved to usable (incl. row 107, a 150×123 px car mislabelled before, and row 98 at
+39–40 px, approved as usable). Height = non-white/alpha extent; no usable row is under
+40 px. All unusable rows are mining candidates; the 1,887 grid rows were all judged usable.
+Flagged rows: `agent-sheets/`.
 
 **Dependencies:** Task 2
 
@@ -135,23 +140,25 @@ rejection per reason.
 - [x] `uv run pytest tests/test_vehicle_usability.py`
 - [ ] Manual: probe numbers reviewed at Checkpoint 1
 
-**Outcome:** `scripts/probe_usability_head.py`, report
-`data/vehicles/usability/reports/probe-20261205T193020.697037Z-b06c19ca1b244bf2b1f02cf9ae14340d/`
+**Outcome:** `scripts/probe_usability_head.py`, report (re-run on the relabelled batch)
+`data/vehicles/usability/reports/probe-20261206T090629.754814Z-59601e94e5f3469c848cf3ea17e7fa7a/`
 (5-fold CV grouped by source, 2,142 real rows with agent labels + 300 quick composites,
-threshold at ≤ 1% false rejection of real usable = 20/2,059):
+threshold at ≤ 1% false rejection of real usable = 20/2,090):
 
 | Group | Recall |
 |---|---:|
-| real unusable (83) | 68.7% |
-| real `no_vehicle` (22) / `cut_off` (2) | 100% / 100% |
-| real `too_small` (40) | 60.0% |
-| real `multiple_vehicles` (19) | 47.4% |
-| synthetic `multiple_vehicles` / `no_vehicle` | 100% / 100% |
-| synthetic `too_small` / `artifacts` / `cut_off` | 80% / 78% / 50% |
+| real unusable (52) | 78.8% |
+| real `no_vehicle` (22) / `cut_off` (2) | 100% / 0% |
+| real `too_small` (9) | 77.8% |
+| real `multiple_vehicles` (19) | 63.2% |
+| synthetic `multiple_vehicles` / `no_vehicle` | 97% / 100% |
+| synthetic `too_small` / `artifacts` / `cut_off` | 92% / 78% / 57% |
 
 Above the "clearly fails" line (50% on real positives), so the frozen encoder looks
-viable. Weak spots: real multi-vehicle (often small 220×128 two-car promos) and
-`too_small` near 120 px, synthetic `cut_off`. Missed real positives: `misses/` in the report.
+viable. Weak spots: real multi-vehicle (often small 220×128 two-car promos), `cut_off`
+(real n=2; synthetic 57%). Missed real positives: `misses/` in the report (file names
+are 0-based `review.csv` row indices, i.e. `sheet_row` − 1). The first probe (old
+labels, 68.7%) is `probe-20261205T193020.697037Z-b06c19ca1b244bf2b1f02cf9ae14340d`.
 
 **Dependencies:** Task 3 (provisional labels)
 
@@ -241,7 +248,7 @@ Recipes:
 **Description:** Add three recipes:
 - `cut_off`: crop so 25–60% of the alpha bounds is outside the frame (left,
   right or top);
-- `too_small`: the vehicle is 40–115 px wide, optionally on a larger canvas;
+- `too_small`: the vehicle is 15–38 px tall, optionally on a larger canvas;
 - `artifacts`: JPEG quality 3–12, down- and upscaling, blur, text across the
   body, a banner over the body.
 
@@ -249,8 +256,8 @@ Opaque sources need vehicle bounds: use alpha sources or the frozen mining
 detection box (recorded).
 
 **Acceptance criteria:**
-- [ ] `cut_off` bounds really cross the frame edge; `too_small` vehicle width
-      < 120 px; `artifacts` JPEG items decode with the intended quality (tested).
+- [ ] `cut_off` bounds really cross the frame edge; `too_small` vehicle height
+      < 40 px; `artifacts` JPEG items decode with the intended quality (tested).
 - [ ] Every recipe has training and held-out variants; counts meet the spec
       (≥ 500 training per reason, ≥ 50 per reason for validation and test).
 

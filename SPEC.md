@@ -18,13 +18,13 @@ The model answers *usable* or *unusable*, with a score per reason:
 | `multiple_vehicles` | more than one vehicle is a subject | two/three cars side by side or staggered |
 | `no_vehicle` | no real vehicle photo | "coming soon" / "manager's special" / "mystery car" placeholders, grey silhouettes, covered cars, bicycles, scooters, blank images |
 | `cut_off` | a significant part of the vehicle lies outside the frame | front or rear sliced off by the image edge |
-| `too_small` | the vehicle is narrower than ~120 px in the source image (0.6% of unique images) | tiny thumbnails; a small car on a small canvas |
+| `too_small` | the vehicle is less than 40 px tall in the source image (> 5× upscaling at the 180–200 px display height of the cropped vehicle) | tiny thumbnails; a small car on a small canvas |
 | `artifacts` | quality so poor the cutout would look broken | heavy compression blocks, strong blur, upscaled tiny source, watermark or text across the body, banner covering the body |
 | `other` | reviewer-only catch-all for anything else that makes the image unusable | recorded with a note; trains only the overall output |
 
 These are **usable** (not reasons):
 - front or rear views; they pass through the pipeline unrotated;
-- vehicles that are small *relative to* a large canvas but ≥ 120 px wide, because
+- vehicles that are small *relative to* a large canvas but ≥ 40 px tall, because
   the cutout crops the canvas (the 46 mined examples have median width 307 px);
 - banners beside the vehicle, which background removal drops;
 - ground shadows and reflections.
@@ -112,9 +112,9 @@ uv run pytest && uv run ruff check src tests && uv run ruff format --check src t
   to surface `cut_off` and `artifacts` candidates:
   - the vehicle box touching the left or right edge;
   - JPEG quality estimated from the quantisation tables;
-  - detected vehicle width under 120 px (`too_small`);
+  - detected vehicle height under 40 px (`too_small`);
   - Laplacian blur variance;
-  - source size under 120 px.
+  - source height under 40 px.
 - **review.csv columns:** `name, sha256, sheet_row, label (usable|unusable),
   reasons, note, agent_label, agent_reasons, annotator, checked_by, checked_at`.
   The agent fills `label`, `reasons`, `agent_*` and `annotator=agent`. The user
@@ -138,7 +138,7 @@ uv run pytest && uv run ruff check src tests && uv run ruff format --check src t
     canvases.
   - `cut_off`: crop a usable image so that 25–60% of the vehicle's alpha bounds
     falls outside the frame, on the left, right or top.
-  - `too_small`: downscale a usable image so the vehicle is 40–115 px wide,
+  - `too_small`: downscale a usable image so the vehicle is 15–38 px tall,
     optionally placed on a larger canvas.
   - `artifacts`: JPEG quality 3–12, downscale to 32–80 px wide and upscale back,
     Gaussian blur, large semi-transparent text across the body, a solid banner
@@ -228,7 +228,7 @@ encoder. No weight downloads.
   Orientation-split membership is preserved; groups never cross splits; counts
   are correct.
 - **Synthetic:** each recipe yields the intended property on generated inputs
-  (`too_small`: vehicle alpha bounds narrower than 120 px). Evaluation variants
+  (`too_small`: vehicle alpha bounds shorter than 40 px). Evaluation variants
   never share text strings, fonts, colours or backgrounds with training variants:
   - two separate alpha blobs for `multiple_vehicles`;
   - a vehicle box cut by the frame edge for `cut_off`;
@@ -303,7 +303,11 @@ encoder. No weight downloads.
 
 1. Review load of about 2,100 rows is fine. The agent reviews first and the user
    checks every row.
-2. Vehicles with few pixels (< ~120 px wide) are unusable (`too_small`).
-   Vehicles small only relative to a large canvas stay usable.
+2. Vehicles with few pixels are unusable (`too_small`). The product crops to the
+   vehicle and shows it 180–200 px tall, so the measure is the vehicle's source
+   height: < 40 px (> 5× upscaling) is `too_small`. Decided after reviewing the
+   cropped, upscaled candidates: 45 px tall cars (4.4×) are soft but fine; this
+   replaced an earlier ≈ 120 px width rule. Vehicles small only relative to a
+   large canvas stay usable.
 3. Rare positives: mine more, and add held-out synthetic unusable examples to
    validation and test. False rejection stays measured on real images.

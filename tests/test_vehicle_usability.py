@@ -62,9 +62,12 @@ def test_edge_contact_measures_body_on_the_touched_edge():
     assert data.edge_contact(sliced, [20, 10, 70, 50]) == 0.0  # no side touched
 
 
-@pytest.mark.parametrize(("width", "small"), [(119.9, True), (120, False), (300, False)])
-def test_too_small(width, small):
-    assert data.too_small([10, 10, 10 + width, 80]) is small
+@pytest.mark.parametrize(
+    ("width", "height", "small"),
+    [(300, 39.9, True), (60, 40, False), (300, 120, False)],  # height decides, not width
+)
+def test_too_small(width, height, small):
+    assert data.too_small([10, 10, 10 + width, 10 + height]) is small
 
 
 def test_jpeg_quality_estimate():
@@ -89,8 +92,10 @@ def test_mining_flags():
     sharp = dict(contact=0.0, quality=90, blur=1000.0)
     assert data.mining_flags((400, 100), box, **sharp) == []
     assert data.mining_flags((400, 100), box, **{**sharp, "contact": 0.5}) == ["cut_off"]
-    assert data.mining_flags((400, 100), [0, 0, 100, 50], **sharp) == ["too_small"]
-    assert data.mining_flags((100, 60), None, **sharp) == ["too_small"]  # tiny source
+    assert data.mining_flags((400, 100), [0, 0, 300, 30], **sharp) == ["too_small"]
+    assert data.mining_flags((400, 100), [0, 0, 100, 50], **sharp) == []  # narrow is fine
+    assert data.mining_flags((100, 30), None, **sharp) == ["too_small"]  # tiny source
+    assert data.mining_flags((100, 60), None, **sharp) == []
     assert data.mining_flags((400, 100), box, **{**sharp, "quality": 20}) == ["artifacts"]
     assert data.mining_flags((400, 100), box, **{**sharp, "blur": 10.0}) == ["artifacts"]
     assert data.mining_flags((400, 100), None, contact=0.0, quality=None, blur=1000.0) == []
