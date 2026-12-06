@@ -90,7 +90,7 @@ mining signals (T1) ──► prepare (T2) ──► agent review (T3) ──►
 - [x] Task 7: Synthetic recipes `cut_off`, `too_small`, `artifacts`
 
 ### Checkpoint 2 (human)
-- [ ] The user approves one sample sheet per recipe (training and held-out variants)
+- [x] The user approves one sample sheet per recipe (training and held-out variants)
 
 ### Phase 3: Model
 - [ ] Task 8: `usability train`: head training, epoch selection, threshold

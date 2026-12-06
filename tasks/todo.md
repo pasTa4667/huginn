@@ -315,7 +315,8 @@ detection box (recorded).
 **Estimated scope:** M
 
 ### Checkpoint 2 (human)
-- [ ] The user approves one sample sheet per recipe and variant set
+- [x] The user approves one sample sheet per recipe and variant set (all sheets of set
+      `20261206T115029.120943Z-828ae31b86c746c289a3042bdc80a564` approved as is, incl. JPEG q9–12)
 
 ## Phase 3: Model
 
