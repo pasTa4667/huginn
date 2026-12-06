@@ -712,6 +712,11 @@ def frozen(tmp_path):
                 "name": name, "sha256": hashlib.sha256(raw).hexdigest(), "split": split,
                 "label": "unusable" if kind == "unusable" else "usable",
                 "reasons": ["too_small"] if kind == "unusable" else [],
+                # Detector-rule baseline: one false rejection and one hit per split;
+                # review-only flags ("…_uncertain") never reject.
+                "mining_flags": {"unusable": ["too_small"], "opaque": ["cut_off"]}.get(
+                    kind, ["multiple_vehicles_uncertain"]
+                ),
             })  # fmt: skip
             index += 1
     data._json(root / "examples.json", examples)
@@ -1042,3 +1047,204 @@ def test_train_head_cli(training_inputs, capsys):
     assert "usability run:" in out and "threshold" in out and "false_rejection" in out
     assert main([*args, "--epochs", "0"]) == 1
     assert "epochs" in capsys.readouterr().err
+
+
+# --- evaluate --------------------------------------------------------------------------
+
+
+def _scored(kind, label, reasons, score):
+    return {"kind": kind, "label": label, "reasons": reasons, "score": score}
+
+
+HAND_BUILT = [
+    _scored("real", "usable", [], 0.1),
+    _scored("real", "usable", [], 0.2),
+    _scored("real", "usable", [], 0.3),
+    _scored("real", "usable", [], 0.95),  # false rejection
+    _scored("real", "unusable", ["cut_off"], 0.99),
+    _scored("real", "unusable", ["multiple_vehicles"], 0.4),  # miss
+    _scored("real", "unusable", ["other"], 0.97),
+    _scored("synthetic", "unusable", ["too_small"], 0.96),
+    _scored("synthetic", "unusable", ["artifacts"], 0.5),  # miss
+]
+
+
+def test_usability_metrics_on_hand_built_scores():
+    metrics = model.usability_metrics(HAND_BUILT, [r["score"] >= 0.9 for r in HAND_BUILT])
+    count = lambda m: (m["rejected"], m["total"])  # noqa: E731
+    assert count(metrics["false_rejection"]) == (1, 4)
+    assert metrics["false_rejection"]["rate"] == 0.25
+    assert metrics["false_rejection"]["wilson95"] == pytest.approx([0.0456, 0.6994], abs=1e-4)
+    assert count(metrics["recall"]) == (3, 5)
+    assert count(metrics["recall_real"]) == (2, 3)
+    assert count(metrics["recall_synthetic"]) == (1, 2)
+    per_reason = metrics["recall_per_reason"]
+    assert set(per_reason) == set(data.REASONS)
+    assert count(per_reason["cut_off"]["real"]) == (1, 1)
+    assert count(per_reason["cut_off"]["synthetic"]) == (0, 0)
+    assert per_reason["cut_off"]["synthetic"]["rate"] is None
+    assert per_reason["cut_off"]["synthetic"]["wilson95"] is None
+    assert count(per_reason["multiple_vehicles"]["all"]) == (0, 1)
+    assert count(per_reason["too_small"]["synthetic"]) == (1, 1)
+    assert count(per_reason["artifacts"]["all"]) == (0, 1)
+    assert metrics["confusion"]["real"] == {
+        "usable->usable": 3, "usable->unusable": 1,
+        "unusable->usable": 1, "unusable->unusable": 2,
+    }  # fmt: skip
+    assert metrics["confusion"]["synthetic"] == {
+        "usable->usable": 0, "usable->unusable": 0,
+        "unusable->usable": 1, "unusable->unusable": 1,
+    }  # fmt: skip
+
+
+def test_wilson_interval_known_values():
+    assert model.wilson(5, 10) == pytest.approx([0.2366, 0.7634], abs=1e-4)
+    assert model.wilson(0, 10) == pytest.approx([0.0, 0.2775], abs=1e-4)
+    assert model.wilson(0, 0) is None
+
+
+@pytest.mark.parametrize(
+    ("false_rejected", "usable", "hits", "unusable", "passed"),
+    [(1, 100, 75, 100, True), (2, 100, 75, 100, False), (1, 100, 74, 100, False),
+     (0, 4, 3, 5, False), (0, 0, 9, 9, False)],
+)  # fmt: skip
+def test_bars_pass_or_fail(false_rejected, usable, hits, unusable, passed):
+    rows = [_scored("real", "usable", [], 0) for _ in range(usable)] + [
+        _scored("synthetic", "unusable", ["cut_off"], 0) for _ in range(unusable)
+    ]
+    rejected = [i < false_rejected for i in range(usable)] + [i < hits for i in range(unusable)]
+    bars = model.bars(model.usability_metrics(rows, rejected))
+    assert bars["pass"] is passed
+    assert bars["false_rejection"]["bar"] == model.FALSE_REJECTION_BAR == 0.01
+    assert bars["recall"]["bar"] == model.RECALL_BAR == 0.75
+
+
+@pytest.fixture
+def trained(training_inputs):
+    run = model.train_head(**training_inputs)
+    reports = training_inputs["dataset"].parent / "reports"
+    ledger = training_inputs["dataset"].parent / ".final-test-evaluations" / "ds.json"
+    return SimpleNamespace(
+        run=run, inputs=training_inputs, ledger=ledger,
+        kwargs={"cache_root": training_inputs["cache_root"], "output_root": reports},
+    )  # fmt: skip
+
+
+def test_evaluate_validation_report(trained, monkeypatch):
+    inputs = trained.inputs
+    roots = (inputs["dataset"], inputs["synthetic"], inputs["orientation_run"], trained.run)
+    before = [_digests(root) for root in roots]
+    read_bytes = model._read_bytes
+
+    def no_test_reads(root, name, *args):
+        assert not name.startswith(("images/test-", "images/test/")), "test image read"
+        return read_bytes(root, name, *args)
+
+    monkeypatch.setattr(model, "_read_bytes", no_test_reads)
+    report = model.evaluate(trained.run, split="validation", **trained.kwargs)
+    result = json.loads((report / "report.json").read_text())
+    config = json.loads((trained.run / "config.json").read_text())
+    assert result["split"] == "validation" and result["threshold"] == config["threshold"]
+    assert result["counts"] == {"real": 6, "synthetic": 5}
+    metrics = result["metrics"]
+    assert metrics["false_rejection"]["total"] == 5 and metrics["recall"]["total"] == 6
+    assert metrics["recall_real"]["total"] == 1 and metrics["recall_synthetic"]["total"] == 5
+    baseline = result["baseline"]
+    assert (baseline["false_rejection"]["rejected"], baseline["false_rejection"]["total"]) == (1, 5)
+    assert (baseline["recall_real"]["rejected"], baseline["recall_real"]["total"]) == (1, 1)
+    assert baseline["recall_synthetic"]["total"] == 0  # the detector rules see real images only
+    assert set(result["bars"]) == {"false_rejection", "recall", "pass"}
+    assert result["limitations"]
+
+    with (report / "predictions.csv").open(encoding="utf-8") as stream:
+        predictions = list(csv.DictReader(stream))
+    assert len(predictions) == 11
+    assert {"name", "kind", "label", "reasons", "score_unusable", "rejected",
+            "baseline_rejected"} <= set(predictions[0])  # fmt: skip
+    rejected = lambda p: p["rejected"] == "True"  # noqa: E731
+    false_rejections = [p for p in predictions if p["label"] == "usable" and rejected(p)]
+    misses = [p for p in predictions if p["label"] == "unusable" and not rejected(p)]
+    for kind, errors in (("false-rejections", false_rejections), ("misses", misses)):
+        sheets = list((report / "errors" / kind).glob("*.jpg"))
+        assert len(sheets) == -(-len(errors) // data.LARGE_ROWS)
+
+    manifest = json.loads((report / "manifest.json").read_text())
+    assert manifest["kind"] == "usability-report" and manifest["split"] == "validation"
+    assert manifest["approvals"]["final_test"] is False
+    run_manifest = json.loads((trained.run / "manifest.json").read_text())
+    assert manifest["run_id"] == run_manifest["run_id"]
+    for name, sha in manifest["file_sha256"].items():
+        assert data._sha256(report / name) == sha
+    assert "report.json" in manifest["file_sha256"]
+
+    again = model.evaluate(trained.run, split="validation", **trained.kwargs)  # repeatable
+    assert again != report
+    assert (again / "report.json").read_bytes() == (report / "report.json").read_bytes()
+    assert [_digests(root) for root in roots] == before
+    assert not trained.ledger.parent.exists()
+
+
+def test_evaluate_test_needs_approval_and_runs_once(trained, monkeypatch):
+    with pytest.raises(ValueError, match="approve"):
+        model.evaluate(trained.run, split="test", **trained.kwargs)
+    assert not trained.ledger.exists()
+
+    features = model.FeatureCache.features
+
+    def reserved_first(self, items, *args, **kwargs):
+        assert trained.ledger.exists(), "test inference before the ledger entry"
+        return features(self, items, *args, **kwargs)
+
+    monkeypatch.setattr(model.FeatureCache, "features", reserved_first)
+    report = model.evaluate(trained.run, split="test", approve_final_test=True, **trained.kwargs)
+    result = json.loads((report / "report.json").read_text())
+    assert result["split"] == "test" and result["counts"] == {"real": 6, "synthetic": 5}
+    assert isinstance(result["bars"]["pass"], bool)
+    manifest = json.loads((report / "manifest.json").read_text())
+    assert manifest["approvals"]["final_test"] is True
+    entry = json.loads(trained.ledger.read_text())
+    assert entry["report_path"] == str(report) and entry["dataset_id"] == "ds"
+
+    with pytest.raises(ValueError, match="already"):
+        model.evaluate(trained.run, split="test", approve_final_test=True, **trained.kwargs)
+    assert len(list(trained.kwargs["output_root"].glob("*/manifest.json"))) == 1
+    with pytest.raises(ValueError, match="split"):
+        model.evaluate(trained.run, split="train", **trained.kwargs)
+
+
+@pytest.mark.parametrize("damage", ["head", "config", "dataset", "synthetic"])
+def test_evaluate_rejects_damaged_inputs(trained, damage):
+    target = {
+        "head": trained.run / "head.pt",
+        "config": trained.run / "config.json",
+        "dataset": trained.inputs["dataset"] / "manifest.json",
+        "synthetic": trained.inputs["synthetic"] / "manifest.json",
+    }[damage]
+    target.write_bytes(target.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="mismatch"):
+        model.evaluate(trained.run, split="validation", **trained.kwargs)
+    with pytest.raises(ValueError, match="mismatch"):
+        model.evaluate(trained.run, split="test", approve_final_test=True, **trained.kwargs)
+    assert not trained.ledger.exists()  # failed checks never consume the test split
+
+
+def test_evaluate_refuses_writes_inside_inputs(trained):
+    with pytest.raises(ValueError, match="overlap|artifact"):
+        model.evaluate(
+            trained.run, split="validation",
+            **{**trained.kwargs, "output_root": trained.run / "reports"},
+        )  # fmt: skip
+
+
+def test_evaluate_cli(trained, capsys):
+    from huginn.cli import main
+
+    args = ["vehicles", "usability", "evaluate", str(trained.run), "--cache-root",
+            str(trained.kwargs["cache_root"]), "--output-root",
+            str(trained.kwargs["output_root"])]  # fmt: skip
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "usability report:" in out and "false rejection" in out and "bars:" in out
+    assert main([*args, "--split", "test"]) == 1
+    assert "approve" in capsys.readouterr().err
+    assert not trained.ledger.exists()

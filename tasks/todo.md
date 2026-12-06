@@ -386,13 +386,41 @@ Test requires `--approve-final-test` and a ledger entry written before
 inference, so it can be used only once per dataset.
 
 **Acceptance criteria:**
-- [ ] Metrics and Wilson intervals are tested on hand-built scores.
-- [ ] Test without approval fails; a second test use fails (tested).
-- [ ] The report states pass or fail against both bars.
+- [x] Metrics and Wilson intervals are tested on hand-built scores.
+- [x] Test without approval fails; a second test use fails (tested).
+- [x] The report states pass or fail against both bars.
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: validation report on the real run
+- [x] `uv run pytest tests/test_vehicle_usability.py` (98 passed)
+- [x] Manual: validation report on the real run
+- [x] Full checks: 576 Python tests, 8 Rust tests, Ruff lint/format and `uv build` pass
+
+**Outcome:** `evaluate` + `vehicles usability evaluate <run> [--split test --approve-final-test]`.
+It loads the run with its file hashes checked (head, config, history, orientation model, dataset
+and synthetic manifests) and scores the split's real and held-out synthetic images at the
+run's threshold. The report has `report.json`, `predictions.csv`, `errors/{false-rejections,misses}/`
+(dark and light) and a manifest. The baseline rejects a real image when its frozen
+`mining_flags` contain a reason; review-only flags (`…_uncertain`, `small_vehicle`) do not count.
+The test ledger is `<datasets root>/.final-test-evaluations/<dataset id>.json`. It is reserved
+before inference, so a failure after that still uses up the test.
+
+Real validation report
+`data/vehicles/usability/reports/20261206T161833.757921Z-e163dbbfdc18419d85903885604553da`
+(4 s, run `…bb`, threshold 0.952159; 321 real + 300 synthetic):
+
+| | Model | Detector baseline (real) |
+|---|---:|---:|
+| False rejection (real usable) | **1/313 = 0.32%** [0.06, 1.79] | 11/313 = 3.51% [1.97, 6.18] |
+| Recall, real + synthetic | **274/308 = 89.0%** [85.0, 92.0] | – |
+| Recall, real | 5/8 = 62.5% [30.6, 86.3] | 8/8 (biased: positives were mined) |
+
+Per reason (all; real): `multiple_vehicles` 92% (real 1/3), `no_vehicle` 98% (2/3), `cut_off`
+92% (no real), `too_small` 89% (2/2), `artifacts` 73% (no real). Bars on validation: pass.
+Misses on the real images: a scooter (`no_vehicle`, 0.920) and two two-car promos at
+unusable 0.945 and 0.950, just under the threshold, although their `multiple_vehicles` score
+is 1.00. The one false rejection is a blurry, upscaled silver SUV (0.966). For Checkpoint 3:
+the weakest synthetic reason is `artifacts` (watermarks and mild JPEG are missed), and the
+decision uses only the `unusable` score, even when one reason score is near 1.
 
 **Dependencies:** Task 8
 

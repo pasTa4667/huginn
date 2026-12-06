@@ -469,6 +469,54 @@ def _usability_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rate_text(rate: dict) -> str:
+    if rate["rate"] is None:
+        return f"{rate['rejected']}/{rate['total']} (undefined)"
+    low, high = rate["wilson95"]
+    return f"{rate['rejected']}/{rate['total']} = {rate['rate']:.2%} [{low:.2%}, {high:.2%}]"
+
+
+def _usability_evaluate(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.usability_model import evaluate
+
+    try:
+        report = evaluate(
+            args.run,
+            split=args.split,
+            approve_final_test=args.approve_final_test,
+            cache_root=args.cache_root,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles usability evaluate: {exc}", file=sys.stderr)
+        return 1
+    result = json.loads((report / "report.json").read_text(encoding="utf-8"))
+    metrics, baseline, bars = result["metrics"], result["baseline"], result["bars"]
+    print(f"usability report: {report}")
+    print(f"{result['split']}: {json.dumps(result['counts'])}, threshold {result['threshold']:.6f}")
+    print(f"false rejection (real usable): {_rate_text(metrics['false_rejection'])}")
+    print(f"recall (real + synthetic): {_rate_text(metrics['recall'])}")
+    print(f"recall (real): {_rate_text(metrics['recall_real'])}")
+    for reason, counts in metrics["recall_per_reason"].items():
+        print(f"  {reason}: {_rate_text(counts['all'])}; real {_rate_text(counts['real'])}")
+    print(
+        f"baseline (detector rules, real): false rejection "
+        f"{_rate_text(baseline['false_rejection'])}, recall {_rate_text(baseline['recall'])}"
+    )
+    verdict = lambda ok: "pass" if ok else "fail"  # noqa: E731
+    print(
+        f"bars: {verdict(bars['pass'])} (false rejection <= {bars['false_rejection']['bar']:.0%}: "
+        f"{verdict(bars['false_rejection']['pass'])}; recall >= {bars['recall']['bar']:.0%}: "
+        f"{verdict(bars['recall']['pass'])})"
+    )
+    for warning in result["warnings"]:
+        print(f"warning: {warning}")
+    print(f"error sheets: {report / 'errors'}")
+    return 0
+
+
 def _add_usability_commands(vehicles) -> None:
     from huginn.vehicles.usability_data import ORIENTATION_DATASET
 
@@ -534,6 +582,25 @@ def _add_usability_commands(vehicles) -> None:
     train.add_argument("--cache-root", default="data/vehicles/usability/features")
     train.add_argument("--output-root", default="data/vehicles/usability/runs")
     train.set_defaults(func=_usability_train)
+    evaluate = usability.add_parser(
+        "evaluate",
+        help="report a usability run on validation (repeatable) or test (once, approved)",
+        description=(
+            "Scores real and held-out synthetic images of the split at the run's threshold; "
+            "reports rates with Wilson intervals, the detector-rule baseline, the SPEC bars "
+            "and error sheets. --split test reserves the dataset's one test use first."
+        ),
+    )
+    evaluate.add_argument("run", help="usability run directory")
+    evaluate.add_argument("--split", choices=("validation", "test"), default="validation")
+    evaluate.add_argument(
+        "--approve-final-test",
+        action="store_true",
+        help="confirm the user approved the single test evaluation of this dataset",
+    )
+    evaluate.add_argument("--cache-root", default="data/vehicles/usability/features")
+    evaluate.add_argument("--output-root", default="data/vehicles/usability/reports")
+    evaluate.set_defaults(func=_usability_evaluate)
 
 
 def _add_background_commands(vehicles) -> None:

@@ -94,7 +94,7 @@ mining signals (T1) ──► prepare (T2) ──► agent review (T3) ──►
 
 ### Phase 3: Model
 - [x] Task 8: `usability train`: head training, epoch selection, threshold
-- [ ] Task 9: `usability evaluate`: metrics, intervals, baseline, test ledger
+- [x] Task 9: `usability evaluate`: metrics, intervals, baseline, test ledger
 - [ ] Task 10: `usability predict`: orientation + usability in one pass, latency
 
 ### Checkpoint 3 (human)

@@ -1,4 +1,4 @@
-"""Usability head on the frozen orientation encoder: features, cache, training, threshold.
+"""Usability head on the frozen orientation encoder: features, cache, training, evaluation.
 
 One forward pass of the orientation ResNet18 yields its unchanged orientation logits and
 the ``layer4`` map (512×7×7) that the usability head reads, together with the source
@@ -22,11 +22,14 @@ from PIL import Image, ImageOps
 from torch import nn
 
 from . import training
+from .background import decode_full
 from .dataset import _json, _read_bytes
+from .evaluation import _reserve
+from .evaluation import _wilson as wilson
 from .images import MAX_BYTES
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 from .training import CONFIG, image_tensor
-from .usability_data import OUTPUTS, REASONS
+from .usability_data import LABELS, OUTPUTS, REASONS, _write_csv, write_large_sheets
 from .usability_synthetic import split_variant
 
 PREPROCESSING_VERSION = CONFIG["preprocessing"]["version"]
@@ -268,23 +271,46 @@ def _cached_split(cache, dataset, synthetic, examples, items, split):
     return (features, sizes, labels), rows
 
 
+def _rate(rejected: list[bool], mask: list[bool]) -> dict:
+    """Rejected share of the masked rows, with a Wilson 95% interval."""
+    total = sum(mask)
+    hits = sum(hit and selected for hit, selected in zip(rejected, mask, strict=True))
+    return {
+        "rejected": hits,
+        "total": total,
+        "rate": hits / total if total else None,
+        "wilson95": wilson(hits, total),
+    }
+
+
 def _validation_summary(values, rows, threshold):
     rejected = [s >= threshold for s in values]
-
-    def rate(mask):
-        total = sum(mask)
-        hits = sum(hit and selected for hit, selected in zip(rejected, mask, strict=True))
-        return {"rejected": hits, "total": total, "rate": hits / total if total else None}
-
     return {
         "threshold": threshold,
-        "false_rejection": rate([r["kind"] == "real" and r["label"] == "usable" for r in rows]),
-        "recall_real": rate([r["kind"] == "real" and r["label"] == "unusable" for r in rows]),
-        "recall_with_synthetic": rate([r["label"] == "unusable" for r in rows]),
+        "false_rejection": _rate(
+            rejected, [r["kind"] == "real" and r["label"] == "usable" for r in rows]
+        ),
+        "recall_real": _rate(
+            rejected, [r["kind"] == "real" and r["label"] == "unusable" for r in rows]
+        ),
+        "recall_with_synthetic": _rate(rejected, [r["label"] == "unusable" for r in rows]),
         "recall_per_reason": {
-            reason: rate([reason in r["reasons"] for r in rows]) for reason in REASONS
+            reason: _rate(rejected, [reason in r["reasons"] for r in rows]) for reason in REASONS
         },
     }
+
+
+def _check_outputs(outputs: tuple[Path, ...], inputs: tuple[Path, ...]) -> None:
+    """Outputs never overlap inputs or each other, nor sit inside a published artifact."""
+    overlap = lambda a, b: a == b or a in b.parents or b in a.parents  # noqa: E731
+    for index, output in enumerate(outputs):
+        for source in inputs:
+            if overlap(output, source):
+                raise ValueError(f"input and output trees overlap: {source}")
+        if any(overlap(output, other) for other in outputs[index + 1 :]):
+            raise ValueError("output trees overlap")
+        if any((p / "manifest.json").exists() for p in (output, *output.parents)):
+            raise ValueError("output inside an existing artifact")
 
 
 def train_head(
@@ -310,14 +336,7 @@ def train_head(
         raise ValueError("epochs, batch_size and learning_rate must be positive and finite")
     dataset, synthetic, orientation_run = map(_safe_absolute, (dataset, synthetic, orientation_run))
     root, cache_root = map(_safe_absolute, (output_root, cache_root))
-    for output in (root, cache_root):
-        for source in (dataset, synthetic, orientation_run):
-            if output == source or output in source.parents or source in output.parents:
-                raise ValueError(f"input and output trees overlap: {source}")
-        if any((p / "manifest.json").exists() for p in (output, *output.parents)):
-            raise ValueError("output inside an existing artifact")
-    if root == cache_root or root in cache_root.parents or cache_root in root.parents:
-        raise ValueError("run and cache output trees overlap")
+    _check_outputs((root, cache_root), (dataset, synthetic, orientation_run))
 
     real_manifest = json.loads(_read_bytes(dataset, "manifest.json"))
     synthetic_manifest = json.loads(_read_bytes(synthetic, "manifest.json"))
@@ -439,5 +458,275 @@ def train_head(
             },
         )
         destination = root / run_id
+        _publish(staged, destination)
+    return destination
+
+
+# --- evaluation ------------------------------------------------------------------------
+
+FALSE_REJECTION_BAR = 0.01  # test bar on real usable images (SPEC)
+RECALL_BAR = 0.75  # test bar on real + held-out synthetic unusable images (SPEC)
+KINDS = ("real", "synthetic")
+
+
+def usability_metrics(rows: list[dict], rejected: list[bool]) -> dict:
+    """False rejection (real usable), recall (all, real, synthetic, per reason), confusion.
+
+    ``rows`` carry ``kind`` (real|synthetic), ``label`` and ``reasons``; ``rejected`` is the
+    decision per row. Every rate has a Wilson 95% interval.
+    """
+
+    def unusable(kind):
+        return [r["label"] == "unusable" and kind in ("all", r["kind"]) for r in rows]
+
+    return {
+        "false_rejection": _rate(
+            rejected, [r["kind"] == "real" and r["label"] == "usable" for r in rows]
+        ),
+        "recall": _rate(rejected, unusable("all")),
+        "recall_real": _rate(rejected, unusable("real")),
+        "recall_synthetic": _rate(rejected, unusable("synthetic")),
+        "recall_per_reason": {
+            reason: {
+                kind: _rate(
+                    rejected,
+                    [reason in r["reasons"] and kind in ("all", r["kind"]) for r in rows],
+                )
+                for kind in (*KINDS, "all")
+            }
+            for reason in REASONS
+        },
+        "confusion": {
+            kind: {
+                f"{truth}->{decision}": sum(
+                    r["kind"] == kind and r["label"] == truth and (decision == "unusable") == hit
+                    for r, hit in zip(rows, rejected, strict=True)
+                )
+                for truth in LABELS
+                for decision in LABELS
+            }
+            for kind in KINDS
+        },
+    }
+
+
+def bars(metrics: dict) -> dict:
+    """Pass or fail against the SPEC bars (point estimates); undefined rates fail."""
+    false_rejection, recall = metrics["false_rejection"]["rate"], metrics["recall"]["rate"]
+    result = {
+        "false_rejection": {
+            "value": false_rejection,
+            "bar": FALSE_REJECTION_BAR,
+            "rule": "<= bar, real usable images",
+            "pass": false_rejection is not None and false_rejection <= FALSE_REJECTION_BAR,
+        },
+        "recall": {
+            "value": recall,
+            "bar": RECALL_BAR,
+            "rule": ">= bar, real + held-out synthetic unusable images",
+            "pass": recall is not None and recall >= RECALL_BAR,
+        },
+    }
+    result["pass"] = result["false_rejection"]["pass"] and result["recall"]["pass"]
+    return result
+
+
+def load_usability_run(run: str | Path) -> tuple[dict, dict, UsabilityHead, nn.Module]:
+    """Checksum-verified run manifest, config, head (eval) and frozen orientation encoder."""
+    run = _safe_absolute(run)
+    manifest = json.loads(_read_bytes(run, "manifest.json"))
+    if manifest.get("kind") != "usability-run":
+        raise ValueError("not a usability run")
+    for name, expected in manifest["file_sha256"].items():
+        if _sha256(run / name) != expected:
+            raise ValueError(f"run file checksum mismatch: {name}")
+    config = json.loads(_read_bytes(run, "config.json"))
+    architecture = config["architecture"]
+    if (
+        tuple(config["outputs"]) != OUTPUTS
+        or config["preprocessing"] != CONFIG["preprocessing"]
+        or architecture["size_center"] != SIZE_CENTER
+    ):
+        raise ValueError("run config does not match this code (outputs/preprocessing)")
+    head = UsabilityHead(architecture["channels"], architecture["hidden"], architecture["dropout"])
+    head.load_state_dict(torch.load(run / "head.pt", map_location="cpu", weights_only=True))
+    orientation_run = _safe_absolute(config["orientation_run_path"])
+    encoder, _ = training.load_run(orientation_run)
+    if _sha256(orientation_run / "model.pt") != config["orientation_model_sha256"]:
+        raise ValueError("orientation model checksum mismatch")
+    return manifest, config, head.eval(), freeze(encoder.cpu())
+
+
+def _error_sheets(directory: Path, rows: list[dict], dataset: Path, synthetic: Path) -> None:
+    """False rejections and misses, one per row on dark and light, worst first."""
+
+    def label(row):
+        reason = max(REASONS, key=lambda r: row[f"score_{r}"])
+        truth = " ".join(row["reasons"]) or "usable"
+        return (
+            f"{row['name']}  {row['kind']}  truth: {truth}  unusable {row['score_unusable']:.3f}"
+            f"  top: {reason} {row[f'score_{reason}']:.2f}"
+        )
+
+    def image(row):
+        raw = _read_bytes(dataset if row["kind"] == "real" else synthetic, row["file"], MAX_BYTES)
+        if hashlib.sha256(raw).hexdigest() != row["sha256"]:
+            raise ValueError(f"image checksum mismatch: {row['file']}")
+        return decode_full(raw).convert("RGBA")
+
+    false_rejections = sorted(
+        (r for r in rows if r["label"] == "usable" and r["rejected"]),
+        key=lambda r: -r["score_unusable"],
+    )
+    misses = sorted(
+        (r for r in rows if r["label"] == "unusable" and not r["rejected"]),
+        key=lambda r: (r["kind"] != "real", r["score_unusable"]),
+    )
+    for name, selected in (("false-rejections", false_rejections), ("misses", misses)):
+        write_large_sheets([(label(r), image(r)) for r in selected], directory / name)
+
+
+def evaluate(
+    run: str | Path,
+    *,
+    split: str = "validation",
+    approve_final_test: bool = False,
+    output_root: str | Path = "data/vehicles/usability/reports",
+    cache_root: str | Path = "data/vehicles/usability/features",
+) -> Path:
+    """Publish one report of a usability run on validation (repeatable) or test (once).
+
+    Real and held-out synthetic images of the split are scored at the run's validation
+    threshold. The report has false rejection, recall (overall, real-only, synthetic,
+    per reason) with Wilson intervals, confusion counts, the detector-rule baseline on
+    the same real images, pass/fail against the SPEC bars and error sheets. A test
+    evaluation needs ``approve_final_test`` and reserves the dataset's ledger entry
+    (``<datasets root>/.final-test-evaluations/<dataset id>.json``) before inference;
+    a second test use fails.
+    """
+    if split not in ("validation", "test"):
+        raise ValueError("split must be validation or test")
+    if split == "test" and not approve_final_test:
+        raise ValueError("the test split needs --approve-final-test (one use per dataset)")
+    run = _safe_absolute(run)
+    manifest, config, head, encoder = load_usability_run(run)
+    dataset, synthetic = map(_safe_absolute, (manifest["dataset_path"], manifest["synthetic_path"]))
+    orientation_run = _safe_absolute(config["orientation_run_path"])
+    for root, key in ((dataset, "dataset"), (synthetic, "synthetic")):
+        if _sha256(root / "manifest.json") != manifest[f"{key}_manifest_sha256"]:
+            raise ValueError(f"{key} manifest mismatch with the run")
+    real_manifest = json.loads(_read_bytes(dataset, "manifest.json"))
+    synthetic_manifest = json.loads(_read_bytes(synthetic, "manifest.json"))
+    examples = _checked_json(dataset, "examples.json", real_manifest["examples_sha256"])
+    items = _checked_json(synthetic, "items.json", synthetic_manifest["items_sha256"])
+    ledger = dataset.parent / ".final-test-evaluations"
+    root, cache_root = map(_safe_absolute, (output_root, cache_root))
+    _check_outputs((root, cache_root), (dataset, synthetic, run, orientation_run, ledger))
+
+    threshold = config["threshold"]
+    cache = FeatureCache(cache_root, encoder, config["orientation_model_sha256"])
+    now = datetime.now(UTC)
+    report_id = f"{now:%Y%m%dT%H%M%S.%fZ}-{uuid4().hex}"
+    destination = root / report_id
+    provenance = {
+        "format_version": 1,
+        "kind": "usability-report",
+        "report_id": report_id,
+        "created_at": now.isoformat(),
+        "split": split,
+        "run_path": str(run),
+        "run_id": manifest["run_id"],
+        "run_manifest_sha256": _sha256(run / "manifest.json"),
+        "dataset_id": real_manifest["dataset_id"],
+        "dataset_manifest_sha256": manifest["dataset_manifest_sha256"],
+        "synthetic_id": synthetic_manifest["synthetic_id"],
+        "synthetic_manifest_sha256": manifest["synthetic_manifest_sha256"],
+        "threshold": threshold,
+        "approvals": {"final_test": split == "test", "basis": "caller attestation"},
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".evaluate-", dir=root) as temporary:
+        staged = Path(temporary) / "report"
+        staged.mkdir()
+        if split == "test":
+            record = {"report_path": str(destination), **provenance}
+            _reserve(ledger, real_manifest["dataset_id"], record)
+        (features, sizes, _), rows = _cached_split(
+            cache, dataset, synthetic, examples, items, split
+        )
+        values = scores(head, features, sizes).tolist()
+        rejected = [v[-1] >= threshold for v in values]
+        real = [r for r in rows if r["kind"] == "real"]
+        baseline_rejected = [bool(set(r["mining_flags"]) & set(REASONS)) for r in real]
+        baseline = iter(baseline_rejected)
+        predictions = [
+            {
+                "name": r.get("name") or r["id"],
+                "kind": r["kind"],
+                "file": r["file"],
+                "sha256": r["sha256"],
+                "label": r["label"],
+                "reasons": r["reasons"],
+                **{f"score_{o}": s for o, s in zip(OUTPUTS, v, strict=True)},
+                "rejected": hit,
+                "baseline_rejected": next(baseline) if r["kind"] == "real" else "",
+            }
+            for r, v, hit in zip(rows, values, rejected, strict=True)
+        ]
+        metrics = usability_metrics(rows, rejected)
+        missing = [
+            reason
+            for reason, counts in metrics["recall_per_reason"].items()
+            if not counts["real"]["total"]
+        ]
+        _json(
+            staged / "report.json",
+            {
+                "split": split,
+                "run_id": manifest["run_id"],
+                "dataset_id": real_manifest["dataset_id"],
+                "synthetic_id": synthetic_manifest["synthetic_id"],
+                "threshold": threshold,
+                "threshold_rule": "reject at score >= threshold; chosen on validation for "
+                f"<= {config['max_false_rejection']:.1%} false rejection of real usable",
+                "counts": {kind: sum(r["kind"] == kind for r in rows) for kind in KINDS},
+                "metrics": metrics,
+                "bars": bars(metrics),
+                "baseline": usability_metrics(real, baseline_rejected),
+                "baseline_rule": "reject when the frozen dataset's mining flags contain a "
+                f"reason ({', '.join(REASONS)}); review-only flags never reject",
+                "warnings": [
+                    f"no real {reason} images in {split}: its recall is synthetic-only"
+                    for reason in missing
+                ],
+                "limitations": [
+                    "Real unusable images were found mostly through the mining rules, so the "
+                    "baseline's real recall is biased upward.",
+                    "Synthetic positives use held-out recipe variants but can be easier or "
+                    "harder than real ones; real-only recall is reported separately.",
+                    "Wilson 95% intervals ignore grouping (shared synthetic sources).",
+                    "Epoch and threshold were selected on validation, so validation numbers "
+                    "are optimistic.",
+                ],
+            },
+        )
+        _write_csv(
+            staged / "predictions.csv",
+            tuple(predictions[0]),
+            [dict(p, reasons=" ".join(p["reasons"])) for p in predictions],
+        )
+        _error_sheets(staged / "errors", predictions, dataset, synthetic)
+        files = sorted(p for p in staged.rglob("*") if p.is_file())
+        _json(
+            staged / "manifest.json",
+            {
+                **provenance,
+                "ledger": str(ledger / f"{real_manifest['dataset_id']}.json")
+                if split == "test"
+                else None,
+                **_code_provenance(),
+                "file_sha256": {p.relative_to(staged).as_posix(): _sha256(p) for p in files},
+            },
+        )
         _publish(staged, destination)
     return destination
