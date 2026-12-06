@@ -1248,3 +1248,60 @@ def test_evaluate_cli(trained, capsys):
     assert main([*args, "--split", "test"]) == 1
     assert "approve" in capsys.readouterr().err
     assert not trained.ledger.exists()
+
+
+# --- predict ---------------------------------------------------------------------------
+
+
+def test_predict_returns_orientation_and_usability_from_one_pass(trained, tmp_path, monkeypatch):
+    from huginn.vehicles import training
+
+    image = tmp_path / "car.png"
+    image.write_bytes(_png_bytes(_cutout((200, 30, 30), (320, 140))))
+    before = _digests(trained.run)
+    passes = []
+    encode = model.encode
+    monkeypatch.setattr(model, "encode", lambda *a: passes.append(1) or encode(*a))
+    result = model.predict(trained.run, image)
+    assert len(passes) == 1  # one encoder pass for both answers
+
+    expected = training.predict(trained.inputs["orientation_run"], image)
+    assert result["image"] == expected["image"] == str(image)
+    assert result["orientation"] == {k: v for k, v in expected.items() if k != "image"}
+    run_manifest = json.loads((trained.run / "manifest.json").read_text())
+    config = json.loads((trained.run / "config.json").read_text())
+    assert result["run_id"] == run_manifest["run_id"]
+    usability = result["usability"]
+    assert set(usability) == {"decision", "unusable_score", "threshold", "reason_scores"}
+    assert usability["threshold"] == config["threshold"]
+    assert list(usability["reason_scores"]) == list(data.REASONS)
+    assert all(
+        0 <= s <= 1 for s in (usability["unusable_score"], *usability["reason_scores"].values())
+    )
+    rejected = usability["unusable_score"] >= usability["threshold"]
+    assert usability["decision"] == ("unusable" if rejected else "usable")
+    json.dumps(result, allow_nan=False)
+    assert _digests(trained.run) == before
+
+
+def test_predict_fails_clearly_on_invalid_images(trained, tmp_path):
+    broken = tmp_path / "broken.jpg"
+    broken.write_bytes(b"not an image")
+    with pytest.raises(ValueError, match="invalid or unsupported image"):
+        model.predict(trained.run, broken)
+    with pytest.raises(FileNotFoundError):
+        model.predict(trained.run, tmp_path / "missing.png")
+
+
+def test_predict_cli(trained, tmp_path, capsys):
+    from huginn.cli import main
+
+    image = tmp_path / "car.png"
+    image.write_bytes(_png_bytes(_cutout((30, 30, 200), (320, 140))))
+    assert main(["vehicles", "usability", "predict", str(trained.run), "--image", str(image)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert set(result) == {"image", "run_id", "orientation", "usability"}
+    broken = tmp_path / "broken.png"
+    broken.write_bytes(b"nope")
+    assert main(["vehicles", "usability", "predict", str(trained.run), "--image", str(broken)]) == 1
+    assert "invalid or unsupported image" in capsys.readouterr().err

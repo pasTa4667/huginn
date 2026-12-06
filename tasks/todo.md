@@ -439,14 +439,43 @@ decision uses only the `unusable` score, even when one reason score is near 1.
 Measure the head's added CPU latency on 100 real images.
 
 **Acceptance criteria:**
-- [ ] The orientation part equals `training.predict` for the same image
+- [x] The orientation part equals `training.predict` for the same image
       (tested).
-- [ ] Invalid images fail clearly; the JSON schema is documented.
-- [ ] Added latency is reported (spec expects < 5 ms).
+- [x] Invalid images fail clearly; the JSON schema is documented.
+- [x] Added latency is reported (spec expects < 5 ms).
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: predict on a few real usable and unusable images
+- [x] `uv run pytest tests/test_vehicle_usability.py` (101 passed)
+- [x] Manual: predict on a few real usable and unusable images
+- [x] Full checks: 579 Python tests, 8 Rust tests, Ruff lint/format and `uv build` pass
+
+**Outcome:** `predict` + `vehicles usability predict <run> --image <path>`. It prints JSON:
+`image`, `run_id`, `orientation` (exactly `vehicles predict` without `image`: run_id, label,
+scores, reason) and `usability` (`decision`, `unusable_score`, `threshold`, `reason_scores`).
+The schema is in the `predict` docstring and the CLI description. It loads the run
+checksum-verified, makes one `UsabilityModel` pass (one encoder pass, tested) and writes
+nothing. Bad images raise `ValueError` ("invalid or unsupported image"), missing files
+`OSError`; the CLI exits 1.
+
+Latency (`scripts/usability_latency.py`; report
+`data/vehicles/usability/reports/latency-20261206T162640.248525Z-00d07c35f0d141e88f1b8befcc69c9c7`):
+100 seeded real validation images, batch 1, CPU, 6 threads, median of 5 repeats per image.
+
+| | Median | p95 |
+|---|---:|---:|
+| Orientation forward | 7.43 ms | 8.54 ms |
+| Combined forward | 7.49 ms | 8.56 ms |
+| Head alone | **0.037 ms** | 0.038 ms |
+| Added (combined − orientation) | **0.066 ms** | 0.84 ms (timing noise) |
+
+Decode and preprocessing take 2.0 ms median, the same with or without the head. The head is
+far under the 5 ms expectation.
+
+Manual: 9 real validation images (5 unusable, the false rejection, 3 usable). The orientation
+output is identical to `vehicles predict` on all 9. Scores match the evaluation report (0.945
+and 0.950 for the two missed two-car promos, 0.966 for the false rejection). Ordinary usable
+images can still score around 0.54: the score is not calibrated, and only the 0.952
+threshold has meaning.
 
 **Dependencies:** Task 8
 

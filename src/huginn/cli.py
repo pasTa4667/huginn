@@ -517,6 +517,19 @@ def _usability_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usability_predict(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.usability_model import predict
+
+    try:
+        print(json.dumps(predict(args.run, args.image), allow_nan=False))
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"vehicles usability predict: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _add_usability_commands(vehicles) -> None:
     from huginn.vehicles.usability_data import ORIENTATION_DATASET
 
@@ -601,6 +614,17 @@ def _add_usability_commands(vehicles) -> None:
     evaluate.add_argument("--cache-root", default="data/vehicles/usability/features")
     evaluate.add_argument("--output-root", default="data/vehicles/usability/reports")
     evaluate.set_defaults(func=_usability_evaluate)
+    predict = usability.add_parser(
+        "predict",
+        help="orientation + usability of one image from one CPU encoder pass (JSON)",
+        description=(
+            "Prints JSON: image, run_id, orientation (as `vehicles predict`) and usability "
+            "(decision, unusable_score, threshold, reason_scores). Writes nothing."
+        ),
+    )
+    predict.add_argument("run", help="usability run directory")
+    predict.add_argument("--image", required=True, help="local image file")
+    predict.set_defaults(func=_usability_predict)
 
 
 def _add_background_commands(vehicles) -> None:

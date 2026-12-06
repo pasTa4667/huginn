@@ -730,3 +730,61 @@ def evaluate(
         )
         _publish(staged, destination)
     return destination
+
+
+# --- predict ---------------------------------------------------------------------------
+
+
+@torch.inference_mode()
+def predict(run: str | Path, image: str | Path) -> dict:
+    """Orientation and usability of one local image from one CPU encoder pass; no writes.
+
+    Returns strict JSON-compatible data::
+
+        {
+          "image": "/abs/path.jpg",
+          "run_id": "<usability run id>",
+          "orientation": {            # identical to `vehicles predict` without "image"
+            "run_id": "<orientation run id>",
+            "label": "left" | "right" | "unknown",
+            "scores": {"left": float, "right": float},
+            "reason": "model_class" | "low_confidence" | "score_tie"
+          },
+          "usability": {
+            "decision": "usable" | "unusable",   # unusable when unusable_score >= threshold
+            "unusable_score": float,             # sigmoid, 0..1
+            "threshold": float,                  # chosen on validation
+            "reason_scores": {"multiple_vehicles": float, "no_vehicle": float,
+                              "cut_off": float, "too_small": float, "artifacts": float}
+          }
+        }
+
+    Invalid, oversized or multiframe images raise ``ValueError``; missing files ``OSError``.
+    """
+    manifest, config, head, encoder = load_usability_run(run)
+    path = _safe_absolute(image)
+    raw = _read_bytes(path.parent, path.name, MAX_BYTES)
+    x, size = image_input(raw)  # decodes (and validates) before reading the header size
+    logits, usability = UsabilityModel(encoder, head)(x.unsqueeze(0), torch.tensor([size]))
+    orientation = logits.softmax(dim=1)[0].tolist()
+    values = torch.sigmoid(usability)[0].tolist()
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("nonfinite usability scores")
+    label, reason = training.decide(orientation)
+    threshold, unusable = config["threshold"], values[OUTPUTS.index("unusable")]
+    return {
+        "image": str(path),
+        "run_id": manifest["run_id"],
+        "orientation": {
+            "run_id": config["orientation_run_id"],
+            "label": label,
+            "scores": dict(zip(training.CLASS_ORDER, orientation, strict=True)),
+            "reason": reason,
+        },
+        "usability": {
+            "decision": "unusable" if unusable >= threshold else "usable",
+            "unusable_score": unusable,
+            "threshold": threshold,
+            "reason_scores": dict(zip(REASONS, values[: len(REASONS)], strict=True)),
+        },
+    }
