@@ -276,21 +276,37 @@ remain in train/validation/test.
 - `cut_off`: crop so 25–60% of the alpha bounds is outside the frame (left,
   right or top);
 - `too_small`: the vehicle is 15–38 px tall, optionally on a larger canvas;
-- `artifacts`: JPEG quality 3–12, down- and upscaling, blur, text across the
+- `artifacts`: JPEG quality 3–12, down- and upscaling (5–12×), blur, text across the
   body, a banner over the body.
 
 Opaque sources need vehicle bounds: use alpha sources or the frozen mining
 detection box (recorded).
 
 **Acceptance criteria:**
-- [ ] `cut_off` bounds really cross the frame edge; `too_small` vehicle height
+- [x] `cut_off` bounds really cross the frame edge; `too_small` vehicle height
       < 40 px; `artifacts` JPEG items decode with the intended quality (tested).
-- [ ] Every recipe has training and held-out variants; counts meet the spec
+- [x] Every recipe has training and held-out variants; counts meet the spec
       (≥ 500 training per reason, ≥ 50 per reason for validation and test).
 
 **Verification:**
-- [ ] `uv run pytest tests/test_vehicle_usability.py`
-- [ ] Manual: real `synthesize` run; sample sheets for all recipes
+- [x] `uv run pytest tests/test_vehicle_usability.py`
+- [x] Manual: real `synthesize` run; sample sheets for all recipes
+
+**Outcome:** full set
+`data/vehicles/usability/synthetic/20261206T115029.120943Z-828ae31b86c746c289a3042bdc80a564`
+(5 reasons × train 500 / validation 60 / test 60; 17 s). It supersedes the Task 6 set.
+- Bounds: clean-alpha bounds, else the non-white extent of white-background images
+  (border ≥ 98% white); photo backgrounds are skipped. This replaces the planned mining
+  detection box, which the frozen dataset does not carry. Sources with bounds:
+  train 1,338, validation 283, test 275.
+- Held-out parameters are disjoint discrete values (cut 0.25/0.35/0.45/0.55 vs
+  0.3/…/0.6, heights 15…35 vs 17…37 px, JPEG q 3/5/7/9/11 vs 4/6/8/10/12, …).
+- Down-and-up scaling is a relative 5–12× factor: the spec's "32–80 px wide" assumed a
+  400 px image and left small 220 px sources barely degraded (looked usable).
+- JPEG items are stored as `.jpg` at the recipe quality (estimate matches on all items).
+- Fix during the run: vehicle bounds are cached per source (51 min → 17 s; identical
+  items.json).
+- For Checkpoint 2: JPEG q 9–12 items look only mildly degraded at full size.
 
 **Dependencies:** Task 6
 

@@ -565,6 +565,135 @@ def test_no_vehicle_contains_no_source_pixels(variant):
     assert kinds == {"silhouette", "text_card", "blank", "gradient"}
 
 
+def _extent(image, colour, tolerance=40):
+    """Bounding box (x0, y0, x1, y1) of pixels near ``colour``, or None."""
+    import numpy as np
+
+    pixels = np.asarray(image.convert("RGB")).astype(int)
+    mask = np.abs(pixels - np.array(colour)).max(axis=2) <= tolerance
+    if not mask.any():
+        return None
+    ys, xs = np.where(mask)
+    return xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+
+
+def _photo(size=(300, 150)) -> Image.Image:
+    """A car on a noisy photo-like background: no reliable bounds."""
+    import numpy as np
+
+    noise = np.random.default_rng(0).integers(0, 255, (size[1], size[0], 3), dtype=np.uint8)
+    image = Image.fromarray(noise).convert("RGBA")
+    image.alpha_composite(_cutout(CAR_COLOURS[0], size))
+    return image
+
+
+def test_vehicle_bounds():
+    cutout = _cutout(CAR_COLOURS[0])
+    expected = cutout.getchannel("A").point(lambda v: 255 if v > 128 else 0).getbbox()
+    alpha = synthetic.Source("a", "0" * 64, cutout)
+    white = synthetic.Source("w", "1" * 64, _sources(1, alpha=False)[0].image)
+    assert synthetic.vehicle_bounds(alpha) == expected
+    assert synthetic.vehicle_bounds(white) == pytest.approx(expected, abs=1)
+    assert synthetic.vehicle_bounds(synthetic.Source("p", "2" * 64, _photo())) is None
+
+
+def _mixed_sources():
+    return [*_sources(3), *_sources(5, alpha=False)[3:]]  # alpha and white-background cars
+
+
+@pytest.mark.parametrize("variant", ["train", "heldout"])
+def test_cut_off_crosses_the_frame_edge(variant):
+    import random
+
+    sources, sides = _mixed_sources(), set()
+    colours = {s.sha256: CAR_COLOURS[i] for i, s in enumerate(sources)}
+    for seed in range(40):
+        image, reasons, params = synthetic.cut_off(
+            random.Random(seed), sources, synthetic.VARIANTS[variant]
+        )
+        assert reasons == ["cut_off"]
+        side, fraction = params["kind"], params["fraction"]
+        sides.add(side)
+        assert fraction in synthetic.VARIANTS[variant]["cut_fractions"]
+        x0, y0, x1, y1 = params["vehicle_box"]
+        outside = {"left": -x0 / (x1 - x0), "right": (x1 - image.width) / (x1 - x0),
+                   "top": -y0 / (y1 - y0)}[side]  # fmt: skip
+        assert outside == pytest.approx(fraction, abs=0.03)
+        seen = _extent(image, colours[params["sources"][0]])  # the body reaches the cut edge
+        edge = {"left": seen[0] == 0, "right": seen[2] == image.width, "top": seen[1] == 0}
+        assert edge[side], (seed, side, seen)
+    assert sides == {"left", "right", "top"}
+
+
+@pytest.mark.parametrize("variant", ["train", "heldout"])
+def test_too_small_vehicle_is_under_40_px(variant):
+    import random
+
+    sources, kinds = _mixed_sources(), set()
+    colours = {s.sha256: CAR_COLOURS[i] for i, s in enumerate(sources)}
+    for seed in range(40):
+        image, reasons, params = synthetic.too_small(
+            random.Random(seed), sources, synthetic.VARIANTS[variant]
+        )
+        assert reasons == ["too_small"]
+        kinds.add(params["kind"])
+        height = params["vehicle_height"]
+        assert height in synthetic.VARIANTS[variant]["small_heights"]
+        assert height < data.MIN_VEHICLE_HEIGHT
+        x0, y0, x1, y1 = _extent(image, colours[params["sources"][0]])
+        assert 0.6 * height <= y1 - y0 < data.MIN_VEHICLE_HEIGHT, (seed, params)
+    assert kinds == {"resized", "on_canvas"}
+
+
+@pytest.mark.parametrize("variant", ["train", "heldout"])
+def test_artifacts_recipes(variant):
+    import random
+
+    sources, kinds = _mixed_sources(), set()
+    settings = synthetic.VARIANTS[variant]
+    for seed in range(60):
+        image, reasons, params = synthetic.artifacts(random.Random(seed), sources, settings)
+        assert reasons == ["artifacts"]
+        kinds.add(params["kind"])
+        raw, extension = synthetic.encode(image, params)
+        if params["kind"] == "jpeg":
+            assert extension == "jpg" and params["quality"] in settings["jpeg_qualities"]
+            estimated = data.jpeg_quality(data.open_raw(raw))
+            assert estimated == pytest.approx(params["quality"], abs=1)
+        else:
+            assert extension == "png"
+        if params["kind"] == "banner":
+            assert params["colour"] in settings["banners"]
+            assert params["coverage"] in settings["banner_coverages"]
+            box = params["banner_box"]
+            colour = Image.new("RGB", (1, 1), params["colour"]).getpixel((0, 0))
+            area = (box[2] - box[0]) * (box[3] - box[1])
+            assert _near(image.crop(box), colour, tolerance=3) >= 0.95 * area
+            body = params["vehicle_box"]
+            share = (box[3] - box[1]) / (body[3] - body[1])
+            assert share == pytest.approx(params["coverage"], abs=0.03)
+        if params["kind"] == "text":
+            assert params["text"] in settings["overlay_texts"]
+            assert params["font"] in settings["fonts"]
+        if params["kind"] == "updown":  # relative, so small sources degrade as much as large
+            assert params["down_factor"] in settings["down_factors"]
+            assert params["down_width"] == max(8, round(image.width / params["down_factor"]))
+        if params["kind"] == "blur":
+            assert params["radius"] in settings["blur_radii"]
+    assert kinds == {"jpeg", "updown", "blur", "text", "banner"}
+
+
+def test_bounds_recipes_skip_photo_backgrounds():
+    import random
+
+    photo = synthetic.Source("photo.png", "e" * 64, _photo())
+    sources = [*_mixed_sources(), photo]
+    for seed in range(20):
+        for recipe in (synthetic.cut_off, synthetic.too_small, synthetic.artifacts):
+            _, _, params = recipe(random.Random(seed), sources, synthetic.VARIANTS["train"])
+            assert photo.sha256 not in params["sources"]
+
+
 @pytest.fixture
 def frozen(tmp_path):
     """A minimal frozen usability dataset: per split 4 alpha + 1 opaque usable, 1 unusable."""
@@ -618,6 +747,10 @@ def test_synthesize_publishes_split_safe_items(frozen):
         assert all(split_of[s] == item["split"] for s in item["sources"])  # own split only
         raw = (first / item["file"]).read_bytes()
         assert hashlib.sha256(raw).hexdigest() == item["sha256"]
+        if item["params"].get("kind") == "jpeg":
+            assert item["file"].endswith(".jpg")
+            quality = data.jpeg_quality(data.open_raw(raw))
+            assert quality == pytest.approx(item["params"]["quality"], abs=1)
         assert "params" in item
     expected = {"train": 6, "validation": 4, "test": 4}
     assert counts == {(s, r): expected[s] for s in data.SPLITS for r in synthetic.RECIPES}

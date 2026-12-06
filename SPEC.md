@@ -137,10 +137,12 @@ uv run pytest && uv run ruff check src tests && uv run ruff format --check src t
     text cards such as "coming soon" or "photo to follow", and blank or gradient
     canvases.
   - `cut_off`: crop a usable image so that 25–60% of the vehicle's alpha bounds
-    falls outside the frame, on the left, right or top.
+    falls outside the frame, on the left, right or top. Vehicle bounds: alpha bounds of clean
+    cutouts, else the non-white extent of white-background images; photo
+    backgrounds are not used for `cut_off`, `too_small` or `artifacts`.
   - `too_small`: downscale a usable image so the vehicle is 15–38 px tall,
     optionally placed on a larger canvas.
-  - `artifacts`: JPEG quality 3–12, downscale to 32–80 px wide and upscale back,
+  - `artifacts`: JPEG quality 3–12, downscale by 5–12× and upscale back,
     Gaussian blur, large semi-transparent text across the body, a solid banner
     over 20–50% of the body.
 

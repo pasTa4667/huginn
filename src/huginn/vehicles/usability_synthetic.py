@@ -8,6 +8,7 @@ evaluation measures generalisation to unseen texts, fonts, colours and canvases.
 """
 
 import functools
+import io
 import json
 import random
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from uuid import uuid4
 
 import matplotlib
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .background import decode_full
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
@@ -39,6 +40,14 @@ VARIANTS = {
         "greys": ("#8c8c8c", "#a0a0a0", "#b4b4b4"),
         "gradients": (("#ffffff", "#c8c8c8"), ("#ffd200", "#ffb000")),
         "sizes": ((640, 360), (220, 128), (600, 400)),
+        "cut_fractions": (0.25, 0.35, 0.45, 0.55),
+        "small_heights": (15, 19, 23, 27, 31, 35),
+        "jpeg_qualities": (3, 5, 7, 9, 11),
+        "down_factors": (5, 7, 9, 11),
+        "blur_radii": (2.5, 3.5, 4.5),
+        "overlay_texts": ("SAMPLE", "DEMO", "WWW.AUTO-RENT.COM"),
+        "banners": ("#d40000", "#0050a0", "#111111"),
+        "banner_coverages": (0.2, 0.3, 0.4, 0.5),
     },
     "heldout": {
         "texts": ("NO PICTURE YET", "VEHICLE IMAGE PENDING", "OR SIMILAR", "PICTURE UNAVAILABLE"),
@@ -48,9 +57,20 @@ VARIANTS = {
         "greys": ("#7a7a7a", "#969696", "#aaaaaa"),
         "gradients": (("#e6eef7", "#9db4d0"), ("#fff5e1", "#e0c89a")),
         "sizes": ((480, 360), (300, 200), (260, 150)),
+        "cut_fractions": (0.3, 0.4, 0.5, 0.6),
+        "small_heights": (17, 21, 25, 29, 33, 37),
+        "jpeg_qualities": (4, 6, 8, 10, 12),
+        "down_factors": (6, 8, 10, 12),
+        "blur_radii": (3.0, 4.0, 5.0),
+        "overlay_texts": ("PREVIEW", "\u00a9 SUPPLIER", "WATERMARK"),
+        "banners": ("#008a3e", "#6a1b9a", "#ff6f00"),
+        "banner_coverages": (0.25, 0.35, 0.45),
     },
 }
 MAX_BOX_FILL = 0.9  # real cutouts fill ~0.7-0.8 of their alpha bounds
+NEAR_WHITE = 235  # every channel at least this: white canvas
+WHITE_BORDER = 0.98  # share of border pixels that must be white for non-white-extent bounds
+WORK_WIDTH = 640  # sources are fitted to at most this width before a recipe edits them
 MIN_VISIBLE = 0.4  # share of each car's pixels that must stay visible in multi-vehicle layouts
 
 
@@ -63,6 +83,10 @@ class Source:
     name: str
     sha256: str
     image: Image.Image  # RGBA
+
+    @functools.cached_property
+    def bounds(self):
+        return _vehicle_bounds(self)
 
     @functools.cached_property
     def clean_alpha(self) -> bool:
@@ -277,13 +301,194 @@ def no_vehicle(rng: random.Random, sources: list[Source], variant: dict):
     return image, ["no_vehicle"], params
 
 
-RECIPES = {"multiple_vehicles": multiple_vehicles, "no_vehicle": no_vehicle}
+# --- bounds-based recipes (cut_off, too_small, artifacts) -------------------------------
+
+
+def _flat(image: Image.Image, colour="white") -> Image.Image:
+    return Image.alpha_composite(Image.new("RGBA", image.size, colour), image).convert("RGB")
+
+
+def vehicle_bounds(source: Source):
+    """Vehicle box in source pixels: alpha bounds of a clean cutout, else the non-white
+    extent of a white-background image; None for anything else (photo backgrounds).
+    Cached per source (``Source.bounds``)."""
+    return source.bounds
+
+
+def _vehicle_bounds(source: Source):
+    if source.clean_alpha:
+        return source.image.getchannel("A").point(lambda v: 255 if v > 128 else 0).getbbox()
+    pixels = np.asarray(_flat(source.image))
+    border = np.concatenate([pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]])
+    if (border.min(axis=1) >= NEAR_WHITE).mean() < WHITE_BORDER:
+        return None
+    mask = pixels.min(axis=2) < NEAR_WHITE
+    if not mask.any():
+        return None
+    ys, xs = np.where(mask)
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def _bounded(sources: list[Source]) -> list[Source]:
+    bounded = [s for s in sources if vehicle_bounds(s) is not None]
+    if not bounded:
+        raise ValueError("no source with known vehicle bounds (clean alpha or white background)")
+    return bounded
+
+
+def _prepared(rng, source: Source, variant: dict, width: int = WORK_WIDTH):
+    """(RGB image, vehicle box, canvas colour) with the source fitted to at most ``width``.
+
+    Clean cutouts are composited on a variant canvas colour; white-background images keep
+    their white canvas.
+    """
+    image = source.image
+    if image.width > width:
+        height = max(1, round(image.height * width / image.width))
+        image = image.resize((width, height), Image.Resampling.LANCZOS)
+    resized = Source(source.name, source.sha256, image)
+    box = vehicle_bounds(resized) or (0, 0, *image.size)
+    colour = rng.choice(variant["canvas"]) if source.clean_alpha else "#ffffff"
+    return _flat(image, colour), box, colour
+
+
+def cut_off(rng: random.Random, sources: list[Source], variant: dict):
+    """Crop so a variant fraction of the vehicle bounds falls outside the left, right or top."""
+    source = rng.choice(_bounded(sources))
+    image, (left, top, right, bottom), colour = _prepared(rng, source, variant)
+    side = rng.choice(("left", "right", "top"))
+    fraction = rng.choice(variant["cut_fractions"])
+    if side == "left":
+        x0 = left + round(fraction * (right - left))
+        crop, box = (x0, 0, image.width, image.height), (left - x0, top, right - x0, bottom)
+    elif side == "right":
+        x1 = right - round(fraction * (right - left))
+        crop, box = (0, 0, x1, image.height), (left, top, right, bottom)
+    else:
+        y0 = top + round(fraction * (bottom - top))
+        crop, box = (0, y0, image.width, image.height), (left, top - y0, right, bottom - y0)
+    params = {
+        "kind": side,
+        "fraction": fraction,
+        "canvas": colour,
+        "vehicle_box": list(box),
+        "size": [crop[2] - crop[0], crop[3] - crop[1]],
+        "sources": [source.sha256],
+    }
+    return image.crop(crop), ["cut_off"], params
+
+
+def too_small(rng: random.Random, sources: list[Source], variant: dict):
+    """Shrink so the vehicle is a variant height under 40 px; cutouts may sit on a canvas."""
+    source = rng.choice(_bounded(sources))
+    height = rng.choice(variant["small_heights"])
+    on_canvas = source.clean_alpha and rng.random() < 0.5
+    if on_canvas:
+        car = _cutout(source)
+        car = car.resize(
+            (max(1, round(car.width * height / car.height)), height), Image.Resampling.LANCZOS
+        )
+        size = rng.choice(variant["sizes"])
+        colour = rng.choice(variant["canvas"])
+        canvas = Image.new("RGBA", size, colour)
+        x = rng.randint(0, max(0, size[0] - car.width))
+        y = rng.randint(0, max(0, size[1] - car.height))
+        canvas.alpha_composite(car, (x, y))
+        image = canvas.convert("RGB")
+        params = {"kind": "on_canvas", "canvas": colour, "position": [x, y]}
+    else:
+        flat, (_, top, _, bottom), colour = _prepared(rng, source, variant)
+        scale = height / max(1, bottom - top)
+        size = (max(8, round(flat.width * scale)), max(8, round(flat.height * scale)))
+        image = flat.resize(size, Image.Resampling.LANCZOS)
+        params = {"kind": "resized", "canvas": colour}
+    params |= {"vehicle_height": height, "size": list(image.size), "sources": [source.sha256]}
+    return image, ["too_small"], params
+
+
+ARTIFACT_KINDS = ("jpeg", "updown", "blur", "text", "banner")
+ARTIFACT_WIDTH = 400  # px; artifact edits work on the source fitted to this width
+
+
+def artifacts(rng: random.Random, sources: list[Source], variant: dict):
+    """Heavy JPEG, down-and-up scaling, blur, text across the body or a banner over it."""
+    source = rng.choice(_bounded(sources))
+    image, box, colour = _prepared(rng, source, variant, width=ARTIFACT_WIDTH)
+    left, top, right, bottom = box
+    kind = rng.choice(ARTIFACT_KINDS)
+    params = {"kind": kind, "canvas": colour, "vehicle_box": list(box)}
+    if kind == "jpeg":
+        params |= {"format": "jpeg", "quality": rng.choice(variant["jpeg_qualities"])}
+    elif kind == "updown":
+        factor = rng.choice(variant["down_factors"])
+        down = max(8, round(image.width / factor))
+        small = image.resize(
+            (down, max(1, round(image.height * down / image.width))), Image.Resampling.BILINEAR
+        )
+        image = small.resize(image.size, Image.Resampling.BICUBIC)
+        params |= {"down_factor": factor, "down_width": down}
+    elif kind == "blur":
+        radius = rng.choice(variant["blur_radii"])
+        image = image.filter(ImageFilter.GaussianBlur(radius))
+        params["radius"] = radius
+    elif kind == "text":
+        text, font_name = rng.choice(variant["overlay_texts"]), rng.choice(variant["fonts"])
+        ink = rng.choice(variant["ink"])
+        draw = ImageDraw.Draw(image)
+        face, bbox = _fit_text(draw, text, font_name, (right - left) * 0.95, (bottom - top) // 2)
+        layer = Image.new("RGBA", (bbox[2] - bbox[0] + 4, bbox[3] - bbox[1] + 4), (0, 0, 0, 0))
+        rgb = Image.new("RGB", (1, 1), ink).getpixel((0, 0))
+        alpha = rng.randint(150, 210)
+        ImageDraw.Draw(layer).text((2 - bbox[0], 2 - bbox[1]), text, font=face, fill=(*rgb, alpha))
+        angle = rng.uniform(-20, 20)
+        layer = layer.rotate(angle, expand=True, resample=Image.Resampling.BICUBIC)
+        centre = ((left + right) // 2, (top + bottom) // 2)
+        position = (centre[0] - layer.width // 2, centre[1] - layer.height // 2)
+        rgba = image.convert("RGBA")
+        rgba.alpha_composite(layer, (max(0, position[0]), max(0, position[1])))
+        image = rgba.convert("RGB")
+        params |= {"text": text, "font": font_name, "ink": ink, "alpha": alpha,
+                   "angle": round(angle, 1), "font_size": face.size}  # fmt: skip
+    else:  # banner: a solid band across the body covering a variant share of its height
+        banner, coverage = rng.choice(variant["banners"]), rng.choice(variant["banner_coverages"])
+        band = round(coverage * (bottom - top))
+        y0 = rng.randint(top, bottom - band)
+        banner_box = (left, y0, right, y0 + band)
+        ImageDraw.Draw(image).rectangle((left, y0, right - 1, y0 + band - 1), fill=banner)
+        params |= {"colour": banner, "coverage": coverage, "banner_box": list(banner_box)}
+    params["sources"] = [source.sha256]
+    return image, ["artifacts"], params
+
+
+def encode(image: Image.Image, params: dict) -> tuple[bytes, str]:
+    """Item bytes and extension: JPEG at the recipe's quality when it asks for it, else PNG."""
+    buffer = io.BytesIO()
+    if params.get("format") == "jpeg":
+        image.convert("RGB").save(buffer, format="JPEG", quality=params["quality"])
+        return buffer.getvalue(), "jpg"
+    image.save(buffer, format="PNG")
+    return buffer.getvalue(), "png"
+
+
+RECIPES = {
+    "multiple_vehicles": multiple_vehicles,
+    "no_vehicle": no_vehicle,
+    "cut_off": cut_off,
+    "too_small": too_small,
+    "artifacts": artifacts,
+}
 SHEET_ITEMS = 48  # sample sheet: first items per split and reason
 
 
 def _describe(item: dict) -> str:
     params = item["params"]
     detail = params.get("layout") or params.get("kind") or ""
+    if "fraction" in params:
+        detail += f" {params['fraction']}"
+    if "vehicle_height" in params:
+        detail += f" h{params['vehicle_height']}"
+    if "quality" in params:
+        detail += f" q{params['quality']}"
     return f"{item['id'].rsplit('-', 1)[-1]} {detail}"
 
 
@@ -338,8 +543,9 @@ def synthesize(
                     rng = random.Random(f"{seed}:{split}:{reason}:{index}")
                     image, reasons, params = recipe(rng, sources[split], VARIANTS[variant])
                     item_id = f"{split}-{reason}-{index:05}"
-                    file = f"images/{split}/{item_id}.png"
-                    image.save(staged / file, format="PNG")
+                    raw, extension = encode(image, params)
+                    file = f"images/{split}/{item_id}.{extension}"
+                    (staged / file).write_bytes(raw)
                     item = {
                         "id": item_id,
                         "split": split,
@@ -354,7 +560,8 @@ def synthesize(
                     }
                     items.append(item)
                     if index < SHEET_ITEMS:
-                        sheets.setdefault((split, reason), []).append((_describe(item), image))
+                        shown = Image.open(io.BytesIO(raw))  # as stored, e.g. JPEG blocks
+                        sheets.setdefault((split, reason), []).append((_describe(item), shown))
         for (split, reason), chunk in sheets.items():
             write_grid_sheets(chunk, staged / "sheets" / split / reason)
         _json(staged / "items.json", items)
