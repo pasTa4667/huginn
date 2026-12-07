@@ -485,8 +485,16 @@ threshold has meaning.
 **Estimated scope:** S
 
 ### Checkpoint 3 (human)
-- [ ] Validation report and error sheets reviewed with the user
-- [ ] Decide whether to mine and review more real positives before the single test run
+- [x] Validation report and error sheets reviewed with the user. The model was right on all
+      three reviewed errors; the labels/recipes are stricter than the user:
+      - the one false rejection (`5f786290d54a8aa0.png`, 90×57 px, vehicle 57 px tall) passes
+        the 40 px rule but would be upscaled ~3.3× for display; it really is unusable;
+      - `validation-artifacts-00005` (JPEG q12 at 400×231) looks fine; mild JPEG/pixelation
+        misses are not critical;
+      - `validation-cut_off-00053` (30% cut, the mildest held-out setting) would be acceptable.
+- [x] No more real positives and no constraint changes before the test run (user: results
+      are fine for now). Possible follow-ups: `too_small` to ~60 px (20 usable rows < 60 px,
+      3 in test), milder JPEG and `cut_off` settings counted as usable.
 
 ## Phase 4: Final test and docs
 
