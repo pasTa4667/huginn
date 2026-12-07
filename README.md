@@ -406,6 +406,64 @@ An earlier `left`/`right`/`unknown` run on 600 Wikimedia Commons images reached
 artifacts were removed. The current workflow uses supplier images from
 `ac-assets/public/vehicles` and two classes.
 
+## Vehicle image usability
+
+Rejects supplier images that can't be shown as a single vehicle cutout
+([spec](SPEC.md)). A small multi-label head on the frozen orientation encoder
+scores five reasons — `multiple_vehicles`, `no_vehicle`, `cut_off`, `too_small`
+(vehicle < 40 px tall in the source) and `artifacts` — plus an overall `unusable`
+score that alone drives the decision. Orientation output is unchanged: the head
+reads the encoder's `layer4` map from the same forward pass.
+
+```sh
+# 0. Find candidates with the COCO detector (never used for labels), see
+#    docs/vehicle-usability-mining.md.
+uv run python scripts/mine_vehicle_issues.py --help
+# 1. Review batch: mining candidates + orientation images + seeded random images.
+uv run huginn vehicles usability prepare data/vehicles/sources/<snapshot-id> \
+  --mining data/vehicles/usability/mining/<mining-id> --random 1000 --seed 42
+```
+
+`prepare` publishes `review.csv`, numbered sheets (dark and light) and a copy of the
+[labeling guide](docs/vehicle-usability-labeling-guide.md). The agent reviews first
+(`usability_data.apply_agent_review`, which never touches `checked_by`); then a
+human checks **every** row and sets `checked_by` / `checked_at`. Then:
+
+```sh
+# 2. Freeze: validates the review; grouped 70/15/15 splits (orientation splits kept).
+uv run huginn vehicles usability freeze data/vehicles/usability/labeling/<batch-id> \
+  --approve-review
+# 3. Seeded synthetic unusable images per split; held-out variants for validation/test.
+uv run huginn vehicles usability synthesize data/vehicles/usability/datasets/<dataset-id> \
+  --per-reason 500 --eval-per-reason 60
+# 4. Train the head (CPU, cached frozen features); threshold for <= 0.5% false
+#    rejection on real validation usable images.
+uv run huginn vehicles usability train data/vehicles/usability/datasets/<dataset-id> \
+  --synthetic data/vehicles/usability/synthetic/<synthetic-id> \
+  --orientation-run data/vehicles/runs/<orientation-run-id>
+# 5. Evaluate on validation (report, predictions.csv, error sheets).
+uv run huginn vehicles usability evaluate data/vehicles/usability/runs/<run-id>
+# 6. Orientation + usability for one image, one encoder pass, JSON.
+uv run huginn vehicles usability predict data/vehicles/usability/runs/<run-id> \
+  --image path/to/car.jpg
+```
+
+`predict` prints `orientation` (exactly `vehicles predict`) and `usability`
+(`decision`, `unusable_score`, `threshold`, `reason_scores`). Scores are not
+calibrated; only the run's threshold has meaning.
+`scripts/usability_latency.py <run>` measures the head's added CPU latency and
+`scripts/check_orientation_identity.py <run>` checks that orientation logits are
+bit-identical with the head attached.
+
+The test split is used **once per dataset**, after explicit user approval:
+`evaluate <run> --split test --approve-final-test` reserves the use in
+`data/vehicles/usability/datasets/.final-test-evaluations/` before inference.
+A new test evaluation needs a newly frozen dataset.
+
+Current result (orientation run `…d3e9b73`, usability run `…9147bb`): on test, false rejection
+0.32% (1/313) and recall 87.7% on real + held-out synthetic unusable images; see
+the SPEC "Outcome" for details and caveats.
+
 ## Vehicle background-removal evaluation
 
 Chooses a local CPU background remover for supplier vehicle images from evidence

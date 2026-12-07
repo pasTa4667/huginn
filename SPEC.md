@@ -276,21 +276,21 @@ encoder. No weight downloads.
 
 ## Success Criteria
 
-- [ ] A frozen real set in which every row is human-checked, containing:
+- [x] A frozen real set in which every row is human-checked, containing:
   - ≥ 1,500 usable images;
   - ≥ 40 unusable images, with counts per reason and per split reported;
   - ≥ 8 unusable images each in validation and in test.
-- [ ] Synthetic sets: ≥ 500 per reason for training, plus ≥ 50 per reason each
+- [x] Synthetic sets: ≥ 500 per reason for training, plus ≥ 50 per reason each
   for validation and test from held-out variants. The user approves one sample
   sheet per recipe and variant set.
-- [ ] Orientation predictions are bit-identical with the head attached, on the
+- [x] Orientation predictions are bit-identical with the head attached, on the
   orientation validation split.
-- [ ] Test split, one evaluation: false rejection ≤ 1% on real usable images and
+- [x] Test split, one evaluation: false rejection ≤ 1% on real usable images and
   recall ≥ 75% on real + held-out synthetic unusable images. Intervals,
   real-only recall, per-reason recall and the detector baseline are reported.
-- [ ] `predict` returns orientation + usability (decision, score, reason scores)
+- [x] `predict` returns orientation + usability (decision, score, reason scores)
   in one CPU forward pass; added latency is reported.
-- [ ] All tests and Ruff pass; README usage and a labeling guide exist.
+- [x] All tests and Ruff pass; README usage and a labeling guide exist.
 
 ## Out of Scope
 
@@ -313,3 +313,59 @@ encoder. No weight downloads.
    large canvas stay usable.
 3. Rare positives: mine more, and add held-out synthetic unusable examples to
    validation and test. False rejection stays measured on real images.
+4. After the validation review (Checkpoint 3) no more real positives were mined and
+   no constraint was changed before the test run. The model was right on the
+   reviewed errors; the labels and recipes are somewhat stricter than the user
+   (see Outcome).
+
+## Outcome
+
+**Both bars pass on the single test evaluation.**
+
+Artifacts (all under `data/vehicles/usability/`):
+- dataset `datasets/20261206T103652.676942Z-99439cfcc1344ad986efdcbeb84c317f`:
+  2,142 human-checked rows, 2,090 usable and 52 unusable (`no_vehicle` 22,
+  `multiple_vehicles` 19, `too_small` 9, `cut_off` 2, `artifacts` 0); train 1,500
+  (36 unusable), validation 321 (8), test 321 (8);
+- synthetic set `synthetic/20261206T115029.120943Z-828ae31b86c746c289a3042bdc80a564`:
+  5 reasons × train 500, validation 60, test 60;
+- run `runs/20261206T132149.828929Z-109466d7a78f4074a95fd2bb7d9147bb` on orientation run
+  `…d3e9e461`: epoch 21, threshold 0.952159;
+- test report `reports/20261207T074126.199219Z-3929e0392f694570b7847bd8fbca04e9`
+  (validation report `…161833.757921Z-e163dbbfdc18419d85903885604553da`).
+
+| Test (once) | Model | Detector baseline (real) |
+|---|---:|---:|
+| False rejection, real usable (bar ≤ 1%) | **1/313 = 0.32%** [0.06, 1.79] | 17/313 = 5.43% [3.42, 8.52] |
+| Recall, real + synthetic (bar ≥ 75%) | **270/308 = 87.7%** [83.5, 90.9] | – |
+| Recall, real only | 5/8 = 62.5% [30.6, 86.3] | 8/8 (biased: positives were mined) |
+| Recall, synthetic only | 265/300 = 88.3% [84.2, 91.5] | – |
+
+Per reason (all; real): `no_vehicle` 98.5% (4/5), `multiple_vehicles` 96.7% (0/1),
+`too_small` 87.1% (1/2), `cut_off` 85.0% (no real), `artifacts` 70.0% (no real).
+Wilson 95% intervals in brackets.
+
+Other criteria:
+- orientation logits are bit-identical with the head attached on all 149 images
+  of the orientation validation split (`reports/orientation-identity-20261207T074218…`);
+- the head adds 0.066 ms median CPU latency (head alone 0.037 ms; orientation
+  forward 7.4 ms), report `reports/latency-20261206T162640…`.
+
+Caveats:
+- Real recall rests on 8 positives per split. `cut_off` and `artifacts` have no
+  real positives in validation or test, so they are measured on synthetic images only.
+- Real misses on test: a two-car promo (score 0.012), a scooter (`no_vehicle`, 0.72)
+  and a small SUV (`too_small` score 0.94, `unusable` 0.93, just under the threshold).
+  The decision uses only the `unusable` score, even when a reason score is high.
+- Synthetic misses are mostly mild `artifacts` (JPEG q ≥ 9, pixelation), which the
+  user judged acceptable, but also some banners and watermarks across the body,
+  which are real misses.
+- The labels are stricter than the user in places: the one false rejection on
+  validation (90×57 px source, 57 px vehicle, ~3.3× upscale) really is unusable,
+  and the mildest held-out `cut_off` (30%) would be acceptable. The single
+  false rejection on test is a low-resolution sedan photo on a street background.
+
+Possible follow-ups (new spec or dataset): raise `too_small` to about 60 px
+(20 usable rows are under 60 px, 3 in test); treat mild JPEG and ≤ 30% `cut_off`
+as usable; mine real banner/watermark and multi-vehicle examples; consider
+rejecting on a high reason score as well as the `unusable` score.

@@ -506,11 +506,19 @@ synthesize → train → evaluate → predict). Record the outcome and report id
 SPEC.
 
 **Acceptance criteria:**
-- [ ] The test report exists and states the result against both bars.
-- [ ] README lets a new user run the flow; SPEC records the outcome.
+- [x] The test report exists and states the result against both bars.
+- [x] README lets a new user run the flow; SPEC records the outcome.
 
 **Verification:**
-- [ ] `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
+- [x] `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
+
+**Outcome:** test report
+`data/vehicles/usability/reports/20261207T074126.199219Z-3929e0392f694570b7847bd8fbca04e9`
+(user-approved single use, ledger reserved): false rejection 1/313 = 0.32% [0.06, 1.79],
+recall 270/308 = 87.7% [83.5, 90.9], real-only 5/8; both bars pass. Detector baseline:
+17/313 = 5.43% false rejection. Orientation identity checked on all 149 orientation
+validation images (`scripts/check_orientation_identity.py`, 149/149 bit-identical).
+README section "Vehicle image usability"; SPEC "Outcome" with caveats and follow-ups.
 
 **Dependencies:** Checkpoint 3
 
@@ -519,7 +527,7 @@ SPEC.
 **Estimated scope:** XS
 
 ### Checkpoint: Complete
-- [ ] All SPEC success criteria checked
+- [x] All SPEC success criteria checked
 
 ## Later ideas (not planned)
 
