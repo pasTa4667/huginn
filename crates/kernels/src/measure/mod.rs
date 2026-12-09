@@ -1,7 +1,12 @@
 //! Seeded inputs, timing and statistics for tests, benches and the report.
 
+mod peak;
 mod timing;
 
+pub use peak::{
+    FmaPoint, SANE_SIMD_PEAK, SWEEP_CHAINS, best_scalar, best_simd, fma_scalar, fma_simd,
+    fma_sweep, single_thread_peak,
+};
 pub use timing::{Samples, TimingConfig, gflops, time};
 
 use crate::matmul::Dims;

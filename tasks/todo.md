@@ -156,9 +156,15 @@ In the report:
 - A warning is printed if the SIMD peak is outside 30–300 GFLOP/s.
 
 **Acceptance criteria:**
-- [ ] SIMD peak at 1 thread is within the sanity range (expect ~100–140 GFLOP/s).
-- [ ] The sweep rises and then plateaus. Scalar peak is ≈ SIMD peak / 4.
-- [ ] `--peak-only` finishes in < 5 s. `naive` shows ~1–3% of peak.
+- [x] SIMD peak at 1 thread is within the sanity range (expect ~100–140 GFLOP/s).
+- [x] The sweep rises and then plateaus. Scalar peak is ≈ SIMD peak / 4.
+- [x] `--peak-only` finishes in < 5 s. `naive` shows ~1–3% of peak.
+
+Implemented; left uncommitted for review. SIMD reaches 128–130 GFLOP/s at 16–24 chains,
+which fits 4-cycle latency × 4 pipes. Scalar reaches 31.6 GFLOP/s (SIMD/4.1).
+`--peak-only` takes ~0.7 s. `naive` is at 2.3–3.4% of peak. Two probe pitfalls are fixed
+and explained in the module doc: the accumulator must be the `fmla` addend, and the
+scalar chains need an `asm!` barrier to stop SLP vectorisation.
 
 **Verification:** standard checks; `report -- --peak-only`; `report -- --quick`
 
