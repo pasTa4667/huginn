@@ -61,10 +61,10 @@ dispatches to the last registered variant. This follows the spec's Code Style sn
 - **NaN pre-fill.** C is pre-filled with NaN in every case.
 
 **Acceptance criteria:**
-- [ ] `naive` passes every case.
-- [ ] Manual check: an off-by-one in `naive`'s k loop fails the suite with a readable
+- [x] `naive` passes every case.
+- [x] Manual check: an off-by-one in `naive`'s k loop fails the suite with a readable
       message. Then revert it. (Spec success criterion 1.)
-- [ ] The generator is deterministic for a seed, stays within [−1, 1] and is
+- [x] The generator is deterministic for a seed, stays within [−1, 1] and is
       unit-tested.
 
 **Verification:** standard checks; `cargo test -p kernels --release` runs the 1024³ case.
