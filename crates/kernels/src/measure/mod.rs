@@ -4,6 +4,65 @@ mod timing;
 
 pub use timing::{Samples, TimingConfig, gflops, time};
 
+use crate::matmul::Dims;
+
+/// A named problem size for benches and the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub name: &'static str,
+    pub dims: Dims,
+}
+
+const fn square(name: &'static str, size: usize) -> Shape {
+    Shape {
+        name,
+        dims: Dims {
+            m: size,
+            k: size,
+            n: size,
+        },
+    }
+}
+
+const fn model(name: &'static str, m: usize, k: usize, n: usize) -> Shape {
+    Shape {
+        name,
+        dims: Dims { m, k, n },
+    }
+}
+
+/// The largest square size; only the full report runs it.
+pub const FULL_ONLY_SIZE: usize = 2048;
+
+/// Square n×n×n shapes, named by size, smallest first.
+pub const SQUARE_SHAPES: &[Shape] = &[
+    square("64", 64),
+    square("128", 128),
+    square("256", 256),
+    square("512", 512),
+    square("1024", 1024),
+    square("2048", FULL_ONLY_SIZE),
+];
+
+/// Convolutions as im2col matmuls: M = output channels, K = input channels × kernel
+/// area, N = output pixels. Illustrative until the `vision` model is designed.
+pub const MODEL_SHAPES: &[Shape] = &[
+    model("stem", 16, 27, 12544),     // 3×3 conv, 3→16 at 112×112
+    model("mid", 32, 144, 3136),      // 3×3 conv, 16→32 at 56×56
+    model("pointwise", 128, 64, 196), // 1×1 conv, 64→128 at 14×14
+    model("deep", 128, 1152, 49),     // 3×3 conv, 128→128 at 7×7
+];
+
+/// Square shapes up to `max_size` (2048 only if `full`), then every model-like shape.
+pub fn report_shapes(max_size: usize, full: bool) -> Vec<Shape> {
+    SQUARE_SHAPES
+        .iter()
+        .filter(|s| s.dims.m <= max_size && (full || s.dims.m < FULL_ONLY_SIZE))
+        .chain(MODEL_SHAPES)
+        .copied()
+        .collect()
+}
+
 /// xorshift64* generator: deterministic for a seed, no `rand` dependency.
 ///
 /// Good enough for test and benchmark inputs; not for anything statistical.
@@ -47,6 +106,56 @@ pub fn random_matrix(len: usize, seed: u64) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_shapes_match_the_spec() {
+        let got: Vec<_> = MODEL_SHAPES
+            .iter()
+            .map(|s| (s.name, s.dims.m, s.dims.k, s.dims.n))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("stem", 16, 27, 12544),
+                ("mid", 32, 144, 3136),
+                ("pointwise", 128, 64, 196),
+                ("deep", 128, 1152, 49),
+            ]
+        );
+    }
+
+    #[test]
+    fn square_shapes_are_named_by_size() {
+        let names: Vec<_> = SQUARE_SHAPES.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["64", "128", "256", "512", "1024", "2048"]);
+        for s in SQUARE_SHAPES {
+            assert_eq!(s.name, s.dims.m.to_string());
+            assert!(s.dims.m == s.dims.k && s.dims.k == s.dims.n);
+        }
+    }
+
+    #[test]
+    fn report_shapes_cap_square_sizes_and_keep_model_shapes() {
+        let names =
+            |max, full| -> Vec<_> { report_shapes(max, full).iter().map(|s| s.name).collect() };
+        assert_eq!(
+            names(512, true),
+            [
+                "64",
+                "128",
+                "256",
+                "512",
+                "stem",
+                "mid",
+                "pointwise",
+                "deep"
+            ]
+        );
+        assert_eq!(names(4096, false)[..5], ["64", "128", "256", "512", "1024"]);
+        assert_eq!(names(4096, false)[5], "stem");
+        assert_eq!(names(4096, true)[5], "2048");
+        assert_eq!(names(0, true), ["stem", "mid", "pointwise", "deep"]);
+    }
 
     #[test]
     fn same_seed_gives_same_values() {

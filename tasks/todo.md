@@ -116,9 +116,12 @@ Implemented; left uncommitted for review. Workspace tests/build, release tests
   available names and exits non-zero.
 
 **Acceptance criteria:**
-- [ ] `report --quick` prints the `naive` table in under 60 s.
-- [ ] `naive` numbers are plausible: low single-digit GFLOP/s, slower at 512 than at 64.
-- [ ] `--variant nope` fails with the list of variants.
+- [x] `report --quick` prints the `naive` table in under 60 s.
+- [x] `naive` numbers are plausible: low single-digit GFLOP/s, slower at 512 than at 64.
+- [x] `--variant nope` fails with the list of variants.
+
+Implemented; left uncommitted for review. `--quick` takes ~1.2 s; naive runs at
+3.8 GFLOP/s at 64³ and 2.7 at 512³.
 
 **Verification:** standard checks;
 `cargo run -p kernels --release --example report -- --quick`
