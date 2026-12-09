@@ -1,4 +1,8 @@
-//! Measurement helpers. For now: seeded inputs for tests, benches and the report.
+//! Seeded inputs, timing and statistics for tests, benches and the report.
+
+mod timing;
+
+pub use timing::{Samples, TimingConfig, gflops, time};
 
 /// xorshift64* generator: deterministic for a seed, no `rand` dependency.
 ///

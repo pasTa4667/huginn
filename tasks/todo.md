@@ -86,13 +86,17 @@ dispatches to the last registered variant. This follows the spec's Code Style sn
 - `gflops(dims, secs)`.
 
 **Acceptance criteria:**
-- [ ] Median and percentiles are correct on hand-built samples: odd, even and single
+- [x] Median and percentiles are correct on hand-built samples: odd, even and single
       sample. Empty samples panic.
-- [ ] `time` returns `samples` positive values and calls the closure at least that
+- [x] `time` returns `samples` positive values and calls the closure at least that
       many times.
-- [ ] `gflops(Dims {1024, 1024, 1024}, 1.0)` ≈ 2.147.
+- [x] `gflops(Dims {1024, 1024, 1024}, 1.0)` ≈ 2.147.
 
 **Verification:** standard checks
+
+Implemented; left uncommitted for review. Workspace tests/build, release tests
+(including 1024³), clippy and `cargo fmt -p kernels --check` pass. Workspace-wide
+`cargo fmt --check` flags existing formatting in `crates/tokenizer`; left unchanged.
 
 **Dependencies:** Task 1
 
