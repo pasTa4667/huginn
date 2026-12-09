@@ -1,0 +1,6 @@
+[package]
+name = "kernels"
+description = "CPU compute kernels (matmul first) and the tooling to measure them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

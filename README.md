@@ -408,8 +408,8 @@ artifacts were removed. The current workflow uses supplier images from
 
 ## Vehicle image usability
 
-Rejects supplier images that can't be shown as a single vehicle cutout
-([spec](SPEC.md)). A small multi-label head on the frozen orientation encoder
+Rejects supplier images that can't be shown as a single vehicle cutout. A small
+multi-label head on the frozen orientation encoder
 scores five reasons — `multiple_vehicles`, `no_vehicle`, `cut_off`, `too_small`
 (vehicle < 40 px tall in the source) and `artifacts` — plus an overall `unusable`
 score that alone drives the decision. Orientation output is unchanged: the head

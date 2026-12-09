@@ -1,538 +1,623 @@
-# Todo: Vehicle image usability
+# Todo: `kernels` crate — matmul and performance measurement
 
 Spec: [SPEC.md](../SPEC.md). Plan: [plan.md](plan.md).
-Focused tests: `uv run pytest tests/test_vehicle_usability.py`.
-Full checks: `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`.
 
-## Phase 1: Real data and early risk check
+**Standard checks** (every task):
 
-## Task 1: Taxonomy and extra mining signals
+```sh
+cargo test -p kernels
+cargo fmt --check
+cargo clippy -p kernels --all-targets --all-features -- -D warnings
+```
 
-**Description:** Create `usability_data.py` with the taxonomy (`REASONS`,
-`OUTPUTS`, `other`, label values) and pure mining-signal functions:
-- `edge_touch(box, size)`: the vehicle box touches the left or right image
-  edge;
-- `too_small(box)`: the detected vehicle is shorter than 40 px (was "narrower than
-  120 px"; changed at Checkpoint 1, see SPEC Decision 2);
-- `jpeg_quality(image)`: estimated from the quantisation tables, `None` for
-  non-JPEG;
-- `blur_score(image)`: Laplacian variance on grey.
+**Every task ends** with a commit (`feat(kernels): …` / `docs(kernels): …`), a short
+summary of what changed and why, and a **stop for review**.
 
-`scripts/mine_vehicle_issues.py` imports them and adds the flags `cut_off`,
-`too_small` and `artifacts` (JPEG quality < 30 or blur below a fixed value). Re-run
-the flags from the saved detections (`--detections`) with no model run.
+**Performance tasks additionally:**
+- save a criterion baseline *before* the change;
+- compare against it afterwards;
+- run `report --quick`;
+- add a perf-log row.
+
+---
+
+## Phase 1: First slice — correct and measured
+
+## Task 1: Crate skeleton, `Dims`, registry and `naive`
+
+**Description:** Create `crates/kernels` (workspace-inherited fields, no dependencies
+yet), with `Dims`, `MatmulFn`, `Variant { name, run, max_size, threaded }`,
+`VARIANTS`, the `naive` variant and the public `matmul()` entry point. `matmul()`
+dispatches to the last registered variant. This follows the spec's Code Style snippet.
 
 **Acceptance criteria:**
-- [x] Signal functions are tested on generated images: edge-touching vs centred
-      boxes, heights around 40 px, JPEG saved at q=10 vs q=90, sharp vs blurred.
-- [x] A new mining run (reusing detections) lists candidate counts for all flags.
+- [x] `matmul()` reproduces a hand-computed 2×3 · 3×2 product.
+- [x] A wrong length for A, B or C panics (three `#[should_panic]` tests).
+- [x] `cargo build --workspace` succeeds; `huginn-core` is unchanged.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: inspect the `cut_off`, `too_small` and `artifacts` candidate sheets
+**Verification:** standard checks; `cargo build --workspace`.
 
 **Dependencies:** None
 
-**Files likely touched:** `src/huginn/vehicles/usability_data.py`,
-`scripts/mine_vehicle_issues.py`, `tests/test_vehicle_usability.py`
+**Files:** `crates/kernels/Cargo.toml`, `src/lib.rs`, `src/matmul/mod.rs`,
+`src/matmul/naive.rs`, `tests/matmul.rs`
 
-**Estimated scope:** S
+**Scope:** Small
 
-## Task 2: `usability prepare`
+## Task 2: Correctness suite — seeded inputs and f64 oracle
 
-**Description:** `prepare_batch(snapshot, mining, random, seed, output_root)`
-builds the review pool, unique by SHA-256:
-- every mining candidate;
-- every image in orientation dataset `…d280e2e0`;
-- `random` further seeded images.
-
-It publishes a batch with:
-- `pool.json`: per image, hash, path, source size, mining flags and origin;
-- `review.csv` with the spec's columns, labels blank;
-- sheets: mining-flagged rows first, large, on dark and light backgrounds; then
-  the rest in a compact numbered grid;
-- a copy of `docs/vehicle-usability-labeling-guide.md` (written in this task)
-  with its hash;
-- a manifest.
-
-CLI: `vehicles usability prepare`.
+**Description:**
+- **Seeded generator.** `measure` gets a seeded xorshift generator and
+  `random_matrix(len, seed)` with values in [−1, 1].
+- **Oracle.** The test file gets an f64 reference that also returns Σ|a|·|b| per
+  element, and an `assert_within_bound` helper that checks the spec's
+  `2·k·ε·Σ|a||b|` bound and reports variant, shape and the worst element.
+- **Every registered variant runs on:**
+  - the edge-shape set: the full m×k×n product of the spec's sizes, or a fixed seeded
+    subset of 300 triples if the debug run exceeds 10 s;
+  - `k = 0`, `m = 0` and `n = 0`;
+  - 50 seeded random shapes ≤ 300;
+  - 1024³ in release only.
+- **NaN pre-fill.** C is pre-filled with NaN in every case.
 
 **Acceptance criteria:**
-- [x] Deterministic for a seed; no duplicate hashes; sources and the mining run
-      unchanged; never overwrites.
-- [x] Every mining candidate and orientation image is in the pool; `review.csv`
-      starts blank.
-- [x] The labeling guide defines each reason with examples, lists the usable
-      edge cases (front/rear, small on canvas, banners beside) and explains the
-      check flow.
+- [ ] `naive` passes every case.
+- [ ] Manual check: an off-by-one in `naive`'s k loop fails the suite with a readable
+      message. Then revert it. (Spec success criterion 1.)
+- [ ] The generator is deterministic for a seed, stays within [−1, 1] and is
+      unit-tested.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: real batch of about 2,100 rows; sheets readable
+**Verification:** standard checks; `cargo test -p kernels --release` runs the 1024³ case.
 
 **Dependencies:** Task 1
 
-**Files likely touched:** `src/huginn/vehicles/usability_data.py`, `src/huginn/cli.py`,
-`docs/vehicle-usability-labeling-guide.md`, `tests/test_vehicle_usability.py`
+**Files:** `src/measure/mod.rs`, `src/lib.rs`, `tests/matmul.rs`
 
-**Estimated scope:** M
+**Scope:** Small
 
-## Task 3: Agent first review
+## Task 3: Timing and sample statistics
 
-**Description:** Review every sheet by eye and fill `label`, `reasons`, `note`,
-`agent_label`, `agent_reasons` and `annotator=agent` through a small helper
-(`apply_agent_review(batch, decisions)`). The helper writes only the agent and
-label columns and never `checked_by`. Re-render a "flagged by agent" sheet set so
-the user can check unusable rows first.
-
-**Acceptance criteria:**
-- [x] Every row has an agent label; unusable rows have ≥ 1 reason; `other` has a
-      note.
-- [x] The helper refuses to touch `checked_by` / `checked_at` and rejects unknown
-      names or reasons (tested).
-- [x] A summary of counts per reason goes to the user.
-
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: the agent-flagged sheets show the expected kinds of problems
-
-**Outcome:** batch `data/vehicles/usability/labeling/20261205T192037.948986Z-a40acc31fbf840679b59d5ef0146a86f`
-(2,142 rows: 255 mining, 910 orientation, 1,000 random; 2 undecodable excluded).
-First pass: 2,059 usable, 83 unusable (`too_small` 40 under the old 120 px width rule).
-After the `too_small` rule change (vehicle < 40 px tall; the product crops to the vehicle
-and shows it 180–200 px tall) the agent labels were redone: **2,090 usable, 52 unusable** —
-`no_vehicle` 22, `multiple_vehicles` 19, `too_small` 9, `cut_off` 2, `artifacts` 0. 31 rows
-moved to usable (incl. row 107, a 150×123 px car mislabelled before, and row 98 at
-39–40 px, approved as usable). Height = non-white/alpha extent; no usable row is under
-40 px. All unusable rows are mining candidates; the 1,887 grid rows were all judged usable.
-Flagged rows: `agent-sheets/`.
-
-**Dependencies:** Task 2
-
-**Files likely touched:** `src/huginn/vehicles/usability_data.py`, `tests/test_vehicle_usability.py`
-
-**Estimated scope:** M (mostly review time)
-
-## Task 4: Head, feature cache and frozen-feature probe
-
-**Description:** In `usability_model.py`:
-- load the orientation run read-only (`training.load_run`) and expose its
-  `layer4` map and orientation logits from one forward pass;
-- implement `UsabilityHead` as in the spec (layer4 + log2 source size → 6
-  logits);
-- add a feature cache keyed by image hash and preprocessing version.
-
-Probe: on provisional data (agent labels, ~200 usable plus all agent-unusable
-images, plus a few hundred quick synthetic composites), run 5-fold
-cross-validated training of the head only. Report recall at ≤ 1% false
-rejection per reason.
+**Description:** Add `src/measure/timing.rs` with:
+- `TimingConfig` with two presets: `default` (100 ms warm-up, ≥ 10 ms per sample,
+  15 samples) and `quick` (20 ms warm-up, ≥ 2 ms per sample, 5 samples);
+- `time(config, f) -> Samples`: each sample repeats the call until the minimum time is
+  reached and records seconds per call;
+- `Samples::{median, percentile, min}` (linear interpolation);
+- `gflops(dims, secs)`.
 
 **Acceptance criteria:**
-- [x] Orientation logits are bit-identical with and without the head; encoder
-      parameters are unchanged after a head training step (tested with a tiny
-      model).
-- [x] The cache returns identical features to a fresh forward pass and is keyed
-      by hash and preprocessing version.
-- [x] The probe report exists. If the frozen features clearly fail (e.g. recall
-      < 50% at ≤ 1% false rejection on real positives), stop and discuss.
+- [ ] Median and percentiles are correct on hand-built samples: odd, even and single
+      sample. Empty samples panic.
+- [ ] `time` returns `samples` positive values and calls the closure at least that
+      many times.
+- [ ] `gflops(Dims {1024, 1024, 1024}, 1.0)` ≈ 2.147.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: probe numbers reviewed at Checkpoint 1
+**Verification:** standard checks
 
-**Outcome:** `scripts/probe_usability_head.py`, report (re-run on the relabelled batch)
-`data/vehicles/usability/reports/probe-20261206T090629.754814Z-59601e94e5f3469c848cf3ea17e7fa7a/`
-(5-fold CV grouped by source, 2,142 real rows with agent labels + 300 quick composites,
-threshold at ≤ 1% false rejection of real usable = 20/2,090):
+**Dependencies:** Task 1
 
-| Group | Recall |
-|---|---:|
-| real unusable (52) | 78.8% |
-| real `no_vehicle` (22) / `cut_off` (2) | 100% / 0% |
-| real `too_small` (9) | 77.8% |
-| real `multiple_vehicles` (19) | 63.2% |
-| synthetic `multiple_vehicles` / `no_vehicle` | 97% / 100% |
-| synthetic `too_small` / `artifacts` / `cut_off` | 92% / 78% / 57% |
+**Files:** `src/measure/timing.rs`, `src/measure/mod.rs`
 
-Above the "clearly fails" line (50% on real positives), so the frozen encoder looks
-viable. Weak spots: real multi-vehicle (often small 220×128 two-car promos), `cut_off`
-(real n=2; synthetic 57%). Missed real positives: `misses/` in the report (file names
-are 0-based `review.csv` row indices, i.e. `sheet_row` − 1). The first probe (old
-labels, 68.7%) is `probe-20261205T193020.697037Z-b06c19ca1b244bf2b1f02cf9ae14340d`.
+**Scope:** Small
 
-**Dependencies:** Task 3 (provisional labels)
+## Task 4: Report v0 — GFLOP/s table
 
-**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `tests/test_vehicle_usability.py`
-
-**Estimated scope:** M
-
-### Checkpoint 1 (human)
-- [x] Probe result accepted (remaining misses are real misses; `too_small` rule changed to
-      vehicle height < 40 px first)
-- [x] The user checks every row of `review.csv` and sets `checked_by` (`pasta`; human
-      changed rows 52, 76 → `cut_off` and 53, 65 → usable)
-
-## Phase 2: Dataset and synthetic examples
-
-## Task 5: `usability freeze`
-
-**Description:** `freeze_dataset(batch, approve_review, output_root)` validates
-`review.csv`:
-- every row has `checked_by` and `checked_at`;
-- `label` is usable or unusable;
-- unusable rows have known reasons, usable rows have none, and `other` has a
-  note;
-- hashes match `pool.json`.
-
-It then assigns splits (orientation membership kept, otherwise grouped 70/15/15
-by SHA-256 and pixel hash, stratified, seed 42). It copies images and publishes
-`examples.json`, `splits.json`, the review copy, and a manifest with counts per
-split, label and reason plus agent-vs-human agreement.
+**Description:**
+- **Shapes in the library.** The spec's shapes move into `measure`: square sizes and the
+  model-like set, each named.
+- **`examples/report.rs`.** Runs every registered variant on every shape (square sizes
+  capped by `max_size`; 2048 only without `--quick`) and prints a markdown table:
+  variant, shape, m×k×n, median / p10 / p90 ms, GFLOP/s.
+- **Flags:** `--quick` and `--variant <name>[,<name>]`. An unknown name prints the
+  available names and exits non-zero.
 
 **Acceptance criteria:**
-- [x] Rejects unchecked rows, bad labels or reasons, a usable row with a reason,
-      `other` without a note, hash mismatches and missing `--approve-review`.
-- [x] Orientation splits are preserved; groups never cross splits; counts are
-      correct (tested).
-- [x] Warns when the spec minimums are not met (≥ 1,500 usable, ≥ 40 unusable,
-      ≥ 8 unusable in validation and in test).
+- [ ] `report --quick` prints the `naive` table in under 60 s.
+- [ ] `naive` numbers are plausible: low single-digit GFLOP/s, slower at 512 than at 64.
+- [ ] `--variant nope` fails with the list of variants.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: freeze the checked real batch; counts printed
+**Verification:** standard checks;
+`cargo run -p kernels --release --example report -- --quick`
 
-**Outcome (code):** `freeze_dataset` + `vehicles usability freeze`. Dry run on a temporary copy
-of the real batch with placeholder checks (not published): 2,142 rows in 2,132 groups (10
-pixel-duplicate pairs); train 1,500 (36 unusable), validation 321 (8), test 321 (8); all 910
-orientation images kept their split; no warnings, but validation/test sit exactly at the
-8-unusable minimum.
+**Dependencies:** Tasks 2, 3
 
-**Outcome (real):** dataset
-`data/vehicles/usability/datasets/20261206T103652.676942Z-99439cfcc1344ad986efdcbeb84c317f`
-— 2,090 usable, 52 unusable (`no_vehicle` 22, `multiple_vehicles` 19, `too_small` 9,
-`cut_off` 2). train 1,500 (36 unusable), validation 321 (8), test 321 (8); no warnings.
-Agent/human label agreement 2,138/2,142. Both real `cut_off` images are in train, so
-validation/test measure `cut_off` only on synthetic held-out examples.
+**Files:** `examples/report.rs`, `src/measure/mod.rs` (shapes), `crates/kernels/Cargo.toml`
+(`anyhow` dev-dependency)
 
-**Dependencies:** Task 3 + Checkpoint 1
+**Scope:** Small
 
-**Files likely touched:** `src/huginn/vehicles/usability_data.py`, `src/huginn/cli.py`,
-`tests/test_vehicle_usability.py`
+### Checkpoint 1: First slice
+- [ ] Standard checks pass; `cargo test --workspace` passes.
+- [ ] `naive` is correct and its numbers are in the report.
+- [ ] Review with Felix.
 
-**Estimated scope:** M
+---
 
-## Task 6: Synthetic `multiple_vehicles`, `no_vehicle` + `synthesize`
+## Phase 2: How fast could it be?
 
-**Description:** `usability_synthetic.py` with:
-- a variant table (training vs held-out: text strings, fonts, colours,
-  backgrounds, parameter ranges);
-- recipe functions `(rng, sources, variant) -> (image, reasons, params)`;
-- `synthesize(dataset, per_reason, seed, output_root)`, which builds `train`
-  (training variants), `validation` and `test` (held-out variants, ≥ 50 per
-  reason), each from that split's sources only, and publishes images, an items
-  manifest and sample sheets.
+## Task 5: FMA peak probe — single thread, scalar and NEON
 
-Recipes:
-- `multiple_vehicles`: 2–3 alpha cutouts side by side, overlapping or staggered,
-  on varied canvases;
-- `no_vehicle`: a grey silhouette (± "?"), text cards, blank or gradient
-  canvases.
+**Description:** Add `src/measure/peak.rs`. It runs a fixed number of FMAs on `CHAINS`
+independent accumulators (a const generic), using scalar `f32::mul_add` and NEON
+`vfmaq_f32` (aarch64 only). Results are protected with `black_box`. It returns
+GFLOP/s.
+
+In the report:
+- `--peak-only` prints a sweep over 1, 2, 4, 8, 12, 16 and 24 chains for both
+  versions. This shows FMA latency against throughput.
+- The best result is the single-thread peak, which feeds a new `% of peak` column.
+- A warning is printed if the SIMD peak is outside 30–300 GFLOP/s.
 
 **Acceptance criteria:**
-- [x] Deterministic for a seed; every item records its recipe, variant,
-      parameters and source hashes; sources come only from the item's split
-      (tested).
-- [x] `multiple_vehicles` output has ≥ 2 separate alpha blobs; `no_vehicle`
-      contains no source RGB pixels (tested on generated cutouts).
-- [x] Training and held-out variants share no strings, fonts, colours or
-      backgrounds (tested).
+- [ ] SIMD peak at 1 thread is within the sanity range (expect ~100–140 GFLOP/s).
+- [ ] The sweep rises and then plateaus. Scalar peak is ≈ SIMD peak / 4.
+- [ ] `--peak-only` finishes in < 5 s. `naive` shows ~1–3% of peak.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: sample sheets per recipe look like the real mined examples (agent check;
-      user approval at Checkpoint 2)
+**Verification:** standard checks; `report -- --peak-only`; `report -- --quick`
 
-**Outcome:** `usability_synthetic.py` + `vehicles usability synthesize`. Set
-`data/vehicles/usability/synthetic/20261206T104641.377274Z-2a01e6f424874f60bf84fcfb512c47dc`
-(train 500 + validation 60 + test 60 per reason). Train variants: DejaVu fonts, white/light
-grey/yellow, 640×360/220×128/600×400; held-out: STIX fonts, light blue/cream/grey,
-480×360/300×200/260×150, other texts and inks (fonts ship with matplotlib, a main dependency).
-"Separate blobs" is tested as: every car fully in frame and ≥ 30% of its pixels visible
-(the recipe enforces ≥ 40%), since overlapping/staggered layouts merge into one alpha blob.
-Cutouts need clean alpha: both top corners of the alpha bounds transparent and ≤ 90% fill;
-this drops boxed cars (white rectangle on transparent canvas) — 583/147/124 clean cutouts
-remain in train/validation/test.
+**Dependencies:** Task 4
+
+**Files:** `src/measure/peak.rs`, `src/measure/mod.rs`, `examples/report.rs`
+
+**Scope:** Small
+
+## Task 6: Multi-thread FMA peak
+
+**Description:** `fma_peak_threads(threads)` runs the best-chain SIMD probe on N
+scoped threads that start together behind a barrier, and sums their GFLOP/s. The
+report's peak section shows 1, 6 and 12 threads, the scaling factor, and a note that
+macOS can't pin threads, so 12 threads mix P- and E-cores.
+
+**Acceptance criteria:**
+- [ ] 1 → 6 thread scaling ≥ 5× (spec success criterion 6).
+- [ ] The 12-thread result is reported and labelled as mixed P/E.
+
+**Verification:** standard checks; `report -- --peak-only`
 
 **Dependencies:** Task 5
 
-**Files likely touched:** `src/huginn/vehicles/usability_synthetic.py`, `src/huginn/cli.py`,
-`tests/test_vehicle_usability.py`
+**Files:** `src/measure/peak.rs`, `examples/report.rs`
 
-**Estimated scope:** M
+**Scope:** Small
 
-## Task 7: Synthetic `cut_off`, `too_small`, `artifacts`
+## Task 7: Memory bandwidth and roofline
 
-**Description:** Add three recipes:
-- `cut_off`: crop so 25–60% of the alpha bounds is outside the frame (left,
-  right or top);
-- `too_small`: the vehicle is 15–38 px tall, optionally on a larger canvas;
-- `artifacts`: JPEG quality 3–12, down- and upscaling (5–12×), blur, text across the
-  body, a banner over the body.
-
-Opaque sources need vehicle bounds: use alpha sources or the frozen mining
-detection box (recorded).
+**Description:**
+- **Bandwidth probe.** `bandwidth(working_set_bytes, threads)` repeatedly read-sums a
+  buffer and returns GB/s. It runs at 64 KiB, 1 MiB, 8 MiB, 64 MiB and 512 MiB, with
+  1 and 6 threads.
+- **Metrics in `measure`.** `intensity(dims)` and
+  `roofline(dims, peak, bandwidth)`, using DRAM bandwidth (the largest working set).
+- **Report.** Prints the bandwidth table and adds `FLOP/B` and `roofline GFLOP/s`
+  columns to the results table.
 
 **Acceptance criteria:**
-- [x] `cut_off` bounds really cross the frame edge; `too_small` vehicle height
-      < 40 px; `artifacts` JPEG items decode with the intended quality (tested).
-- [x] Every recipe has training and held-out variants; counts meet the spec
-      (≥ 500 training per reason, ≥ 50 per reason for validation and test).
+- [ ] Bandwidth steps down from L1 to L2 to DRAM sizes.
+- [ ] `intensity` and `roofline` are unit-tested on hand-computed shapes.
+- [ ] Peak and bandwidth together take < 15 s.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py`
-- [x] Manual: real `synthesize` run; sample sheets for all recipes
+**Verification:** standard checks; `report -- --peak-only`; `report -- --quick`
 
-**Outcome:** full set
-`data/vehicles/usability/synthetic/20261206T115029.120943Z-828ae31b86c746c289a3042bdc80a564`
-(5 reasons × train 500 / validation 60 / test 60; 17 s). It supersedes the Task 6 set.
-- Bounds: clean-alpha bounds, else the non-white extent of white-background images
-  (border ≥ 98% white); photo backgrounds are skipped. This replaces the planned mining
-  detection box, which the frozen dataset does not carry. Sources with bounds:
-  train 1,338, validation 283, test 275.
-- Held-out parameters are disjoint discrete values (cut 0.25/0.35/0.45/0.55 vs
-  0.3/…/0.6, heights 15…35 vs 17…37 px, JPEG q 3/5/7/9/11 vs 4/6/8/10/12, …).
-- Down-and-up scaling is a relative 5–12× factor: the spec's "32–80 px wide" assumed a
-  400 px image and left small 220 px sources barely degraded (looked usable).
-- JPEG items are stored as `.jpg` at the recipe quality (estimate matches on all items).
-- Fix during the run: vehicle bounds are cached per source (51 min → 17 s; identical
-  items.json).
-- For Checkpoint 2: JPEG q 9–12 items look only mildly degraded at full size.
+**Dependencies:** Task 5
 
-**Dependencies:** Task 6
+**Files:** `src/measure/peak.rs`, `src/measure/mod.rs`, `examples/report.rs`
 
-**Files likely touched:** `src/huginn/vehicles/usability_synthetic.py`, `tests/test_vehicle_usability.py`
+**Scope:** Small
 
-**Estimated scope:** M
+### Checkpoint 2: Ceilings
+- [ ] Standard checks pass.
+- [ ] Report shows peak, bandwidth, % of peak and roofline; the probes pass their
+      sanity checks.
+- [ ] Review with Felix.
 
-### Checkpoint 2 (human)
-- [x] The user approves one sample sheet per recipe and variant set (all sheets of set
-      `20261206T115029.120943Z-828ae31b86c746c289a3042bdc80a564` approved as is, incl. JPEG q9–12)
+---
 
-## Phase 3: Model
+## Phase 3: Recording and tooling
 
-## Task 8: `usability train`
+## Task 8: Machine info and report header
 
-**Description:** `train_head(dataset, synthetic, orientation_run, output_root)`:
-- cache features for real and synthetic training and validation images;
-- train the head with AdamW and BCE over the 6 outputs, seeded, on CPU;
-- select the epoch by validation loss;
-- set the threshold with `choose_threshold` on real validation usable images
-  (≤ 0.5%).
+**Description:** `src/measure/machine.rs` collects, best effort (`"unknown"` on failure,
+never an error):
+- CPU name, P/E core counts and cache sizes: `sysctl` on macOS, `/proc/cpuinfo` on
+  Linux;
+- OS and architecture;
+- enabled target features;
+- `rustc -V`;
+- build profile;
+- git short commit and dirty flag.
 
-The run stores head weights, config (reasons, threshold, preprocessing,
-orientation run id and model hash), history and manifest. The orientation weights
-are never copied or modified, only referenced by hash.
+The report prints a header and warns loudly in debug builds.
 
 **Acceptance criteria:**
-- [x] `choose_threshold` edge cases are tested (no usable images, all equal
-      scores, the 0.5% boundary).
-- [x] A toy separable set trains to high accuracy; the encoder hash is unchanged
-      after training.
-- [x] The run records the threshold and validation false rejection and recall
-      (real-only and with synthetic).
+- [ ] The header shows Apple M3 Pro, 6 + 6 cores, 128 KiB L1d and 16 MiB L2.
+- [ ] Parsing helpers are unit-tested on captured `sysctl` output.
+- [ ] A debug-build run prints the warning.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py` (83 passed)
-- [x] Manual: real training run finishes on CPU; history looks sane
-- [x] Full checks: 563 Python tests, 8 Rust tests, Ruff lint/format and `uv build` pass
+**Verification:** standard checks; `report -- --peak-only`;
+`cargo run -p kernels --example report -- --peak-only` (debug, shows the warning)
 
-**Outcome:** `train_head` + `vehicles usability train`, reusing the frozen feature cache
-and seeded AdamW/BCE loop. Tests cover validation-epoch restoration, threshold boundaries,
-repeatable artifacts/cache reuse, input integrity, split-safe synthetic provenance, output
-isolation and CLI errors; training never opens test images.
+**Dependencies:** Task 4
 
-Real run: `data/vehicles/usability/runs/20261206T132149.828929Z-109466d7a78f4074a95fd2bb7d9147bb`
-(approved dataset `…84c317f`, synthetic set `…80a564`, orientation run `…e9b73`).
-CPU, 2 threads, seed 42, 30 epochs, 1,500 real + 2,500 synthetic training images;
-321 real + 300 held-out synthetic validation images. Selected **epoch 21**, validation
-BCE **0.05361** (epoch 1: 0.16429; epoch 30: 0.06313). Threshold **0.952159**:
-- false rejection: **1/313 = 0.32%** of real usable images;
-- real-only recall: **5/8 = 62.5%**;
-- real + synthetic recall: **274/308 = 88.96%**.
+**Files:** `src/measure/machine.rs`, `src/measure/mod.rs`, `examples/report.rs`
 
-The orientation weights' hash is unchanged; only the head is saved. These are training
-validation summaries, not the Task 9 report with intervals/baseline/error sheets. The
-small real-positive count remains a concern for Checkpoint 3; no test evaluation was run.
+**Scope:** Small
 
-**Dependencies:** Tasks 4, 5, 7
+## Task 9: Report outputs and perf log
 
-**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `src/huginn/cli.py`,
-`tests/test_vehicle_usability.py`
-
-**Estimated scope:** M
-
-## Task 9: `usability evaluate`
-
-**Description:** `evaluate(run, split, approve_final_test, output_root)`
-reports on real and synthetic images:
-- false rejection (real usable);
-- recall overall, real-only and per reason;
-- Wilson 95% intervals;
-- confusion counts;
-- the detector-rule baseline on the same real images;
-- error sheets (false rejections and misses, dark and light).
-
-Test requires `--approve-final-test` and a ledger entry written before
-inference, so it can be used only once per dataset.
+**Description:**
+- **Formatting helpers in `measure`.** `report_id(unix_secs, commit)` produces
+  `YYYYMMDDTHHMMSSZ-<commit>` (UTC, no date crate), plus `perf_log_row(...)`.
+- **Files.** The report writes `results.json` (machine, peaks, bandwidth, results;
+  via `serde_json::json!`) and `summary.md` (the same tables as stdout) to
+  `data/kernels/reports/<id>/`. The root can be changed with `--output-root`.
+- **Perf-log rows.** It prints one row per variant: date, commit, variant, change
+  (left as `TODO`), 512³ and 1024³ GFLOP/s with % of peak, model-shape GFLOP/s, and
+  report id.
+- **Perf log.** Create `docs/kernels/perf-log.md` with a short intro, a machine and
+  peaks section, and the first `naive` row.
 
 **Acceptance criteria:**
-- [x] Metrics and Wilson intervals are tested on hand-built scores.
-- [x] Test without approval fails; a second test use fails (tested).
-- [x] The report states pass or fail against both bars.
+- [ ] `report_id` and the row format are unit-tested (fixed timestamps, including a
+      leap day).
+- [ ] The files are written and `results.json` parses.
+- [ ] `git status` shows only `perf-log.md`; reports stay ignored.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py` (98 passed)
-- [x] Manual: validation report on the real run
-- [x] Full checks: 576 Python tests, 8 Rust tests, Ruff lint/format and `uv build` pass
+**Verification:** standard checks; `report -- --quick`;
+`python3 -m json.tool data/kernels/reports/<id>/results.json`
 
-**Outcome:** `evaluate` + `vehicles usability evaluate <run> [--split test --approve-final-test]`.
-It loads the run with its file hashes checked (head, config, history, orientation model, dataset
-and synthetic manifests) and scores the split's real and held-out synthetic images at the
-run's threshold. The report has `report.json`, `predictions.csv`, `errors/{false-rejections,misses}/`
-(dark and light) and a manifest. The baseline rejects a real image when its frozen
-`mining_flags` contain a reason; review-only flags (`…_uncertain`, `small_vehicle`) do not count.
-The test ledger is `<datasets root>/.final-test-evaluations/<dataset id>.json`. It is reserved
-before inference, so a failure after that still uses up the test.
+**Dependencies:** Tasks 7, 8
 
-Real validation report
-`data/vehicles/usability/reports/20261206T161833.757921Z-e163dbbfdc18419d85903885604553da`
-(4 s, run `…bb`, threshold 0.952159; 321 real + 300 synthetic):
+**Files:** `src/measure/mod.rs`, `examples/report.rs`, `crates/kernels/Cargo.toml`
+(`serde_json` dev-dependency), `docs/kernels/perf-log.md`
 
-| | Model | Detector baseline (real) |
-|---|---:|---:|
-| False rejection (real usable) | **1/313 = 0.32%** [0.06, 1.79] | 11/313 = 3.51% [1.97, 6.18] |
-| Recall, real + synthetic | **274/308 = 89.0%** [85.0, 92.0] | – |
-| Recall, real | 5/8 = 62.5% [30.6, 86.3] | 8/8 (biased: positives were mined) |
+**Scope:** Medium
 
-Per reason (all; real): `multiple_vehicles` 92% (real 1/3), `no_vehicle` 98% (2/3), `cut_off`
-92% (no real), `too_small` 89% (2/2), `artifacts` 73% (no real). Bars on validation: pass.
-Misses on the real images: a scooter (`no_vehicle`, 0.920) and two two-car promos at
-unusable 0.945 and 0.950, just under the threshold, although their `multiple_vehicles` score
-is 1.00. The one false rejection is a blurry, upscaled silver SUV (0.966). For Checkpoint 3:
-the weakest synthetic reason is `artifacts` (watermarks and mild JPEG are missed), and the
-decision uses only the `unusable` score, even when one reason score is near 1.
+## Task 10: Criterion benchmarks
 
-**Dependencies:** Task 8
-
-**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `src/huginn/cli.py`,
-`tests/test_vehicle_usability.py`
-
-**Estimated scope:** M
-
-## Task 10: `usability predict`
-
-**Description:** `predict(run, image)` runs one encoder forward and returns:
-- orientation, identical to `vehicles predict`;
-- usability: the decision, the unusable score, the threshold and the reason
-  scores.
-
-Measure the head's added CPU latency on 100 real images.
+**Description:** Add `criterion` and `matrixmultiply` to `[workspace.dependencies]` and
+as dev-dependencies of `kernels`, and add `[[bench]] matmul` (`harness = false`).
+`benches/matmul.rs` has one group per shape and benchmarks every variant (respecting
+`max_size`) plus a `matrixmultiply` baseline. `Throughput::Elements(flops)` makes
+criterion's Gelem/s read as GFLOP/s.
 
 **Acceptance criteria:**
-- [x] The orientation part equals `training.predict` for the same image
-      (tested).
-- [x] Invalid images fail clearly; the JSON schema is documented.
-- [x] Added latency is reported (spec expects < 5 ms).
+- [ ] `cargo bench -p kernels --bench matmul` shows throughput per variant × shape,
+      including `matrixmultiply`.
+- [ ] `--save-baseline before` followed by `--baseline before` prints change %.
+- [ ] A filter such as `-- naive/256` runs only that case.
 
-**Verification:**
-- [x] `uv run pytest tests/test_vehicle_usability.py` (101 passed)
-- [x] Manual: predict on a few real usable and unusable images
-- [x] Full checks: 579 Python tests, 8 Rust tests, Ruff lint/format and `uv build` pass
+**Verification:** standard checks; the three bench commands above
 
-**Outcome:** `predict` + `vehicles usability predict <run> --image <path>`. It prints JSON:
-`image`, `run_id`, `orientation` (exactly `vehicles predict` without `image`: run_id, label,
-scores, reason) and `usability` (`decision`, `unusable_score`, `threshold`, `reason_scores`).
-The schema is in the `predict` docstring and the CLI description. It loads the run
-checksum-verified, makes one `UsabilityModel` pass (one encoder pass, tested) and writes
-nothing. Bad images raise `ValueError` ("invalid or unsupported image"), missing files
-`OSError`; the CLI exits 1.
+**Dependencies:** Task 4
 
-Latency (`scripts/usability_latency.py`; report
-`data/vehicles/usability/reports/latency-20261206T162640.248525Z-00d07c35f0d141e88f1b8befcc69c9c7`):
-100 seeded real validation images, batch 1, CPU, 6 threads, median of 5 repeats per image.
+**Files:** `Cargo.toml` (root), `crates/kernels/Cargo.toml`, `benches/matmul.rs`
 
-| | Median | p95 |
-|---|---:|---:|
-| Orientation forward | 7.43 ms | 8.54 ms |
-| Combined forward | 7.49 ms | 8.56 ms |
-| Head alone | **0.037 ms** | 0.038 ms |
-| Added (combined − orientation) | **0.066 ms** | 0.84 ms (timing noise) |
+**Scope:** Small
 
-Decode and preprocessing take 2.0 ms median, the same with or without the head. The head is
-far under the 5 ms expectation.
+## Task 11: Reference rows in the report
 
-Manual: 9 real validation images (5 unusable, the false rejection, 3 usable). The orientation
-output is identical to `vehicles predict` on all 9. Scores match the evaluation report (0.945
-and 0.950 for the two missed two-car promos, 0.966 for the false rejection). Ordinary usable
-images can still score around 0.54: the score is not calibrated, and only the 0.952
-threshold has meaning.
+**Description:** The report adds two reference rows:
+- **`matrixmultiply::sgemm`** on every platform;
+- **Accelerate `cblas_sgemm`** (row-major, no transpose) on macOS only, through an
+  `extern "C"` block with `#[link(name = "Accelerate", kind = "framework")]`.
 
-**Dependencies:** Task 8
-
-**Files likely touched:** `src/huginn/vehicles/usability_model.py`, `src/huginn/cli.py`,
-`tests/test_vehicle_usability.py`
-
-**Estimated scope:** S
-
-### Checkpoint 3 (human)
-- [x] Validation report and error sheets reviewed with the user. The model was right on all
-      three reviewed errors; the labels/recipes are stricter than the user:
-      - the one false rejection (`5f786290d54a8aa0.png`, 90×57 px, vehicle 57 px tall) passes
-        the 40 px rule but would be upscaled ~3.3× for display; it really is unusable;
-      - `validation-artifacts-00005` (JPEG q12 at 400×231) looks fine; mild JPEG/pixelation
-        misses are not critical;
-      - `validation-cut_off-00053` (30% cut, the mildest held-out setting) would be acceptable.
-- [x] No more real positives and no constraint changes before the test run (user: results
-      are fine for now). Possible follow-ups: `too_small` to ~60 px (20 usable rows < 60 px,
-      3 in test), milder JPEG and `cut_off` settings counted as usable.
-
-## Phase 4: Final test and docs
-
-## Task 11: Test evaluation, README, SPEC outcome
-
-**Description:** After explicit user approval, run the single test evaluation.
-Add a README usage section (prepare → agent review → human check → freeze →
-synthesize → train → evaluate → predict). Record the outcome and report id in
-SPEC.
+Before timing, each reference is checked against `naive` on 64³ within the error
+bound, so a wrong FFI call can't produce plausible but wrong numbers. The rows are
+marked `reference` in stdout, the summary and JSON. A note explains that Accelerate
+uses AMX and can exceed NEON peak.
 
 **Acceptance criteria:**
-- [x] The test report exists and states the result against both bars.
-- [x] README lets a new user run the flow; SPEC records the outcome.
+- [ ] Both rows appear, and the sanity check passes.
+- [ ] Without macOS (`cfg`), the crate builds and only the Accelerate row is missing.
 
-**Verification:**
-- [x] `uv run pytest && uv run ruff check src tests && uv run ruff format --check src tests`
+**Verification:** standard checks; `report -- --quick`
 
-**Outcome:** test report
-`data/vehicles/usability/reports/20261207T074126.199219Z-3929e0392f694570b7847bd8fbca04e9`
-(user-approved single use, ledger reserved): false rejection 1/313 = 0.32% [0.06, 1.79],
-recall 270/308 = 87.7% [83.5, 90.9], real-only 5/8; both bars pass. Detector baseline:
-17/313 = 5.43% false rejection. Orientation identity checked on all 149 orientation
-validation images (`scripts/check_orientation_identity.py`, 149/149 bit-identical).
-README section "Vehicle image usability"; SPEC "Outcome" with caveats and follow-ups.
+**Dependencies:** Tasks 9, 10
+
+**Files:** `examples/report.rs`
+
+**Scope:** Small
+
+## Task 12: Tracing feature and trace example
+
+**Description:**
+- **Dependencies.** Add `tracing`, `tracing-subscriber` and `tracing-chrome` to
+  workspace deps. `kernels` gets optional `tracing` and the feature
+  `trace = ["dep:tracing"]`.
+- **Span.** With `trace` enabled, `matmul()` enters a `trace_span!("matmul", variant,
+  m, k, n)`.
+- **Example.** `examples/trace.rs` (`required-features = ["trace"]`) runs the
+  model-like shapes three times as a fake forward pass under a Chrome layer, writes
+  `data/kernels/trace.json` and prints the path.
+- **Overhead bench.** A `span_overhead` criterion group (only with `trace`) compares an
+  8×8×8 `matmul()` with no subscriber against one with a subscriber.
+
+**Acceptance criteria:**
+- [ ] `trace.json` opens in https://ui.perfetto.dev with one span per call and the
+      fields shown.
+- [ ] `cargo tree -p kernels -e normal` lists no `tracing` without the feature.
+- [ ] The overhead is reported in ns per call.
+
+**Verification:** standard checks;
+`cargo run -p kernels --release --features trace --example trace`;
+`cargo bench -p kernels --features trace --bench matmul -- span_overhead`
+
+**Dependencies:** Task 10
+
+**Files:** `Cargo.toml` (root), `crates/kernels/Cargo.toml`, `src/matmul/mod.rs`,
+`examples/trace.rs`, `benches/matmul.rs`
+
+**Scope:** Medium
+
+## Task 13: Profiling profile and README
+
+**Description:**
+- **Profile.** Add `[profile.profiling]` (inherits `release`, `debug = true`) to the
+  root `Cargo.toml`.
+- **`crates/kernels/README.md`:**
+  - the "which tool answers which question" table;
+  - all commands;
+  - how to read the report (% of peak, roofline, p10/p90 spread);
+  - `samply` and `cargo-show-asm` how-tos, including what vectorised code looks like
+    (`fmla v0.4s, …`);
+  - a noise checklist: mains power, closed apps, repeated runs.
+- **Root README.** One-paragraph pointer to the crate README.
+
+**Acceptance criteria:**
+- [ ] A `profiling` build shows function names in `samply`. If `samply` or
+      `cargo-show-asm` isn't installed, ask Felix before installing.
+- [ ] Every README command runs as written.
+
+**Verification:** standard checks; README commands
+
+**Dependencies:** Tasks 9–12
+
+**Files:** `Cargo.toml` (root), `crates/kernels/README.md`, `README.md`
+
+**Scope:** Small
+
+### Checkpoint 3: Infrastructure complete
+- [ ] Spec success criteria 1–7 are met (walk through each).
+- [ ] `cargo test --workspace` passes.
+- [ ] Review with Felix.
+
+---
+
+## Phase 4: Memory hierarchy
+
+## Task 14: `reordered` (i-k-j)
+
+**Description:** New variant: for each row i of A and each p, broadcast `a[i,p]` and add
+`a[i,p] · B[p,:]` into `C[i,:]`. C rows are zeroed first. The inner loop now streams
+contiguous memory, so the compiler can auto-vectorise it. The doc comment explains
+why. Registered with `max_size: 1024`.
+
+**Acceptance criteria:**
+- [ ] Passes the correctness suite.
+- [ ] `cargo asm` shows `fmla …4s` in the inner loop, or the doc comment explains why not.
+- [ ] Criterion result against the `naive` baseline and the perf-log row are recorded.
+
+**Verification:** standard checks; criterion compare; `report -- --quick --variant naive,reordered`
 
 **Dependencies:** Checkpoint 3
 
-**Files likely touched:** `README.md`, `SPEC.md`
+**Files:** `src/matmul/reordered.rs`, `src/matmul/mod.rs`, `docs/kernels/perf-log.md`
 
-**Estimated scope:** XS
+**Scope:** Small
 
-### Checkpoint: Complete
-- [x] All SPEC success criteria checked
+## Task 15: `tiled` (cache blocking)
 
-## Later ideas (not planned)
+**Description:** New variant: block over i, k and j with constant block sizes, running
+i-k-j inside each block so that blocks of B stay in L1/L2 and are reused. The doc
+comment works out the reuse factor against 128 KiB L1d and 16 MiB L2. Try at most
+three block-size sets and record each in the perf log; keep the best. Registered with
+`max_size: 1024`.
 
-- **Non-uniform backgrounds.** `cut_off` is hard to judge on photo/scene backgrounds
-  (rows 53 and 65 looked sliced to the agent but are whole cars; row 52 really is cut).
-  If the model can't separate these reliably, consider treating every image without a
-  uniform (white/plain) background as unusable, i.e. a new reason. That would need a
-  spec change and a measure of how many usable images it would reject.
+**Acceptance criteria:**
+- [ ] Passes the correctness suite (block sizes that don't divide the shapes are covered
+      by the edge shapes).
+- [ ] Measurably faster than `reordered` at 512³ and above (criterion), or the perf log
+      explains why not.
+- [ ] Block-size attempts are recorded.
+
+**Verification:** standard checks; criterion compare; `report -- --quick`
+
+**Dependencies:** Task 14
+
+**Files:** `src/matmul/tiled.rs`, `src/matmul/mod.rs`, `docs/kernels/perf-log.md`
+
+**Scope:** Small
+
+### Checkpoint 4: Memory hierarchy
+- [ ] Perf log shows `naive` → `reordered` → `tiled` against the milestone expectations.
+- [ ] Review with Felix.
+
+---
+
+## Phase 5: Packed BLIS-style kernel
+
+## Task 16: Packing functions
+
+**Description:** `src/matmul/pack.rs`, not a variant yet:
+- `pack_a::<MR>` copies a block of A into MR-row panels, column-major inside each
+  panel.
+- `pack_b::<NR>` copies a block of B into NR-column panels, row-major inside each
+  panel.
+
+Edges are padded with zeros. The doc comment explains why this order lets the
+microkernel read both operands sequentially.
+
+**Acceptance criteria:**
+- [ ] Unit tests check the exact packed layout on small hand-written matrices,
+      including partial panels with zero padding.
+- [ ] Packing a sub-block (row, column and k offsets) is tested.
+
+**Verification:** standard checks
+
+**Dependencies:** Checkpoint 4
+
+**Files:** `src/matmul/pack.rs`, `src/matmul/mod.rs`
+
+**Scope:** Small
+
+## Task 17: Scalar microkernel with edge tiles
+
+**Description:** `microkernel_scalar::<MR, NR>(kc, a_panel, b_panel, c, ldc, rows, cols,
+accumulate)` keeps an `[[f32; NR]; MR]` accumulator tile in locals. For each step of
+kc it does a rank-1 update. It writes back only the valid `rows × cols` part: overwrite
+on the first k-block, add on later ones. The microkernel interface is a trait or a
+function type, so `neon` can replace it.
+
+**Acceptance criteria:**
+- [ ] A full tile and edge tiles (rows < MR, cols < NR) match the f64 oracle.
+- [ ] Overwrite and accumulate modes are both tested.
+
+**Verification:** standard checks
+
+**Dependencies:** Task 16
+
+**Files:** `src/matmul/packed.rs`, `src/matmul/mod.rs`
+
+**Scope:** Small
+
+## Task 18: `packed` variant — blocking loops
+
+**Description:** The five BLIS loops: jc over NC; pc over KC (pack B); ic over MC
+(pack A); jr over NR; ir over MR, calling the microkernel. Pack buffers are allocated
+once per call, outside the loops. The loop function is generic over the microkernel
+and MR/NR so `neon` can reuse it. MC, KC and NC are constants, and the doc comment
+derives them from the cache sizes. Registered with `max_size: 2048`.
+
+**Acceptance criteria:**
+- [ ] Passes the correctness suite.
+- [ ] Criterion and report against `tiled` are recorded, with a perf-log row.
+- [ ] No allocation inside the loops (checked by review).
+
+**Verification:** standard checks; criterion compare; `report -- --quick`
+
+**Dependencies:** Task 17
+
+**Files:** `src/matmul/packed.rs`, `src/matmul/mod.rs`, `docs/kernels/perf-log.md`
+
+**Scope:** Small
+
+### Checkpoint 5: Packed
+- [ ] `packed` is correct and measured; the structure is ready for a SIMD microkernel.
+- [ ] Review with Felix.
+
+---
+
+## Phase 6: SIMD
+
+## Task 19: `neon` microkernel
+
+**Description:** `src/matmul/neon.rs` (`cfg(target_arch = "aarch64")`) adds an 8×12
+microkernel:
+- 24 `float32x4_t` accumulators, with A broadcast via `vfmaq_laneq_f32`, so 29 of
+  the 32 vector registers are in use;
+- it reads the same packed layout;
+- edge tiles go through a small stack tile.
+
+The `neon` variant reuses the `packed` loops with this microkernel. Every `unsafe`
+block has a `// SAFETY:` comment. The doc comment explains the register budget and
+why 24 independent accumulators hide FMA latency.
+
+**Acceptance criteria:**
+- [ ] The microkernel matches the scalar one on full and edge tiles (unit tests).
+- [ ] The `neon` variant passes the correctness suite and is registered behind
+      `#[cfg(target_arch = "aarch64")]`.
+- [ ] Criterion and report against `packed` are recorded, with a perf-log row.
+
+**Verification:** standard checks; criterion compare; `report -- --quick`
+
+**Dependencies:** Checkpoint 5
+
+**Files:** `src/matmul/neon.rs`, `src/matmul/packed.rs`, `src/matmul/mod.rs`,
+`docs/kernels/perf-log.md`
+
+**Scope:** Medium
+
+## Task 20: `neon` tuning
+
+**Description:** Tune for the M3 Pro, one change at a time, each measured with
+criterion and recorded in the perf log whether it was kept or reverted:
+- KC, MC and NC;
+- unrolling the k loop by 4;
+- packing-buffer alignment.
+
+The goal is ≥ 50% of single-thread SIMD peak at 1024³, compared with
+`matrixmultiply`.
+
+**Acceptance criteria:**
+- [ ] Every attempt is in the perf log, with its result.
+- [ ] Final `neon` 1024³ result against the 50% target and `matrixmultiply` is recorded
+      (meeting the target is not a gate).
+
+**Verification:** standard checks; criterion compare per attempt; full `report`
+
+**Dependencies:** Task 19
+
+**Files:** `src/matmul/neon.rs`, `src/matmul/packed.rs`, `docs/kernels/perf-log.md`
+
+**Scope:** Small
+
+### Checkpoint 6: SIMD
+- [ ] `neon` is correct; the perf log shows the tuning history and the % of peak.
+- [ ] Review with Felix.
+
+---
+
+## Phase 7: Threads
+
+## Task 21: `parallel` variant and thread-count plumbing
+
+**Description:**
+- **Variant.** `parallel` uses `rayon` to run the ic (MC) blocks inside each pc
+  iteration in parallel. Each worker has its own packed-A buffer; packed B is
+  shared. Registered with `threaded: true`.
+- **Report.** `--threads 1,2,4,6,12` builds one `rayon::ThreadPool` per count and runs
+  threaded variants in it. A `speedup` column compares each count with 1 thread.
+
+**Acceptance criteria:**
+- [ ] Passes the correctness suite under the default pool.
+- [ ] The report shows speedups for 1–12 threads; non-threaded variants run only at
+      1 thread.
+- [ ] Perf-log row recorded.
+
+**Verification:** standard checks; `report -- --quick --variant neon,parallel --threads 1,6,12`
+
+**Dependencies:** Checkpoint 6
+
+**Files:** `src/matmul/parallel.rs`, `src/matmul/mod.rs`, `examples/report.rs`,
+`docs/kernels/perf-log.md`
+
+**Scope:** Medium
+
+## Task 22: Scaling study
+
+**Description:** Measure 1, 2, 4, 6 and 12 threads at 1024³ and 2048³. Investigate,
+one change at a time:
+- how finely the work is split (ic only vs a 2D ic × jc split);
+- false sharing on C tiles;
+- whether 12 threads (with E-cores) beats 6.
+
+Record the findings and the final scaling table in the perf log's notes.
+
+**Acceptance criteria:**
+- [ ] Scaling table recorded; 6-thread speedup compared with the ≥ 4.5× target.
+- [ ] Every change that was tried is recorded, kept or reverted.
+
+**Verification:** standard checks; full `report`
+
+**Dependencies:** Task 21
+
+**Files:** `src/matmul/parallel.rs`, `docs/kernels/perf-log.md`
+
+**Scope:** Small
+
+### Checkpoint 7: Done
+- [ ] The spec's milestone table is filled in from the perf log (actual against
+      expected).
+- [ ] All spec success criteria are met; `cargo test --workspace` passes.
+- [ ] `SPEC.md` status set to done, with a short outcome section.
+- [ ] Review with Felix.
