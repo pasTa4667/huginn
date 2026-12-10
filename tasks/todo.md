@@ -134,9 +134,19 @@ Implemented; left uncommitted for review. `--quick` takes ~1.2 s; naive runs at
 **Scope:** Small
 
 ### Checkpoint 1: First slice
-- [ ] Standard checks pass; `cargo test --workspace` passes.
-- [ ] `naive` is correct and its numbers are in the report.
+- [x] Standard checks pass; `cargo test --workspace` passes.
+- [x] `naive` is correct and its numbers are in the report.
 - [ ] Review with Felix.
+
+Agent review (done late, after Tasks 5–6 were committed): debug and release test
+suites pass, including 1024³; clippy and `cargo fmt -p kernels --check` are clean.
+Workspace `cargo fmt --check` still flags only the existing `crates/tokenizer`
+formatting. I re-checked success criterion 1 by hand: an off-by-one in `naive`'s k loop
+fails 3 suite tests and names the variant, shape and worst element. Then I reverted it.
+`report --quick --variant naive` takes 2.2 s and gives 2.7–4.3 GFLOP/s (2.1–3.4% of
+peak), slower at 512 than at 64. No code changes needed. Small notes: the commits use
+the `feat(matmul)` scope where the plan says `feat(kernels)`, and the Task 3–6 notes
+still say "left uncommitted".
 
 ---
 
