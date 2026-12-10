@@ -1,4 +1,4 @@
-//! FMA peak probes: how many floating-point operations per second one core can retire.
+//! FMA peak probes: how many floating-point operations per second cores can retire.
 //!
 //! Each probe runs `CHAINS` independent accumulators through `acc ← acc + m·a`. One
 //! chain is latency-bound: every FMA waits for the previous one. With enough chains
@@ -17,7 +17,9 @@
 use super::timing::{TimingConfig, time};
 use std::hint::black_box;
 use std::ops::RangeInclusive;
-use std::time::Duration;
+use std::sync::Barrier;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Chain counts swept by the report, from latency-bound (1) to throughput-bound.
 pub const SWEEP_CHAINS: [usize; 7] = [1, 2, 4, 8, 12, 16, 24];
@@ -89,6 +91,52 @@ pub fn fma_simd(chains: usize) -> Option<f64> {
     }
 }
 
+/// Aggregate SIMD GFLOP/s on `threads` scoped workers, or `None` off aarch64.
+///
+/// Selects the best SIMD chain count with a single-thread sweep, warms up each
+/// worker, then starts them behind a barrier for a shared 100 ms window and sums
+/// their rates. Independent per-worker minima can overstate concurrent throughput
+/// when workers migrate between cores. Thread creation, chain selection and warm-up
+/// are outside the measured work. No core affinity is set.
+///
+/// Panics if `threads` is zero.
+pub fn fma_peak_threads(threads: usize) -> Option<f64> {
+    assert!(threads > 0, "thread count must be positive");
+    let (chains, _) = best(
+        SWEEP_CHAINS
+            .iter()
+            .filter_map(|&chains| Some((chains, fma_simd(chains)?))),
+    )?;
+    let barrier = Barrier::new(threads);
+    let run = || {
+        #[cfg(target_arch = "aarch64")]
+        dispatch!(neon_step, chains);
+    };
+    Some(thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let (barrier, run) = (&barrier, &run);
+                scope.spawn(move || {
+                    time(PROBE_TIMING, run);
+                    barrier.wait();
+                    let start = Instant::now();
+                    let mut calls = 0;
+                    while start.elapsed() < Duration::from_millis(100) {
+                        run();
+                        calls += 1;
+                    }
+                    let secs = start.elapsed().as_secs_f64();
+                    2.0 * (4 * chains * ITERS) as f64 * calls as f64 / secs / 1e9
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("FMA probe worker panicked"))
+            .sum()
+    }))
+}
+
 /// The fastest scalar point as `(chains, GFLOP/s)`. Panics on an empty sweep.
 pub fn best_scalar(sweep: &[FmaPoint]) -> (usize, f64) {
     best(sweep.iter().map(|p| (p.chains, p.scalar))).expect("sweep must not be empty")
@@ -127,12 +175,14 @@ fn probe_scalar<const CHAINS: usize>() -> f64 {
 
 #[cfg(target_arch = "aarch64")]
 fn probe_neon<const CHAINS: usize>() -> f64 {
-    probe(4 * CHAINS * ITERS, || {
-        // SAFETY: NEON is part of the aarch64 baseline, so every aarch64 CPU has it.
-        black_box(unsafe {
-            neon_chains::<CHAINS>(black_box(ITERS), black_box(0.5), black_box(1.0))
-        });
-    })
+    probe(4 * CHAINS * ITERS, neon_step::<CHAINS>)
+}
+
+/// One fixed-work SIMD call, shared by single- and multi-thread measurements.
+#[cfg(target_arch = "aarch64")]
+fn neon_step<const CHAINS: usize>() {
+    // SAFETY: NEON is part of the aarch64 baseline, so every aarch64 CPU has it.
+    black_box(unsafe { neon_chains::<CHAINS>(black_box(ITERS), black_box(0.5), black_box(1.0)) });
 }
 
 /// Validates the chain count off aarch64, so both targets panic on the same input.
@@ -235,6 +285,24 @@ mod tests {
             simd.is_none_or(|g| g.is_finite() && g > 0.0),
             "simd {simd:?}"
         );
+    }
+
+    #[test]
+    fn threaded_simd_probes_return_positive_gflops_when_available() {
+        for threads in [1, 2] {
+            let peak = fma_peak_threads(threads);
+            assert_eq!(peak.is_some(), cfg!(target_arch = "aarch64"));
+            assert!(
+                peak.is_none_or(|g| g.is_finite() && g > 0.0),
+                "threads {threads}: {peak:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "thread count must be positive")]
+    fn threaded_peak_rejects_zero_threads() {
+        fma_peak_threads(0);
     }
 
     #[test]

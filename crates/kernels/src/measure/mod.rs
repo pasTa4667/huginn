@@ -4,8 +4,8 @@ mod peak;
 mod timing;
 
 pub use peak::{
-    FmaPoint, SANE_SIMD_PEAK, SWEEP_CHAINS, best_scalar, best_simd, fma_scalar, fma_simd,
-    fma_sweep, single_thread_peak,
+    FmaPoint, SANE_SIMD_PEAK, SWEEP_CHAINS, best_scalar, best_simd, fma_peak_threads, fma_scalar,
+    fma_simd, fma_sweep, single_thread_peak,
 };
 pub use timing::{Samples, TimingConfig, gflops, time};
 

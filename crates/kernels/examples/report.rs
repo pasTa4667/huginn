@@ -8,8 +8,8 @@
 use anyhow::{Context, Result, bail};
 use kernels::matmul::{VARIANTS, Variant};
 use kernels::measure::{
-    FmaPoint, SANE_SIMD_PEAK, Shape, TimingConfig, best_scalar, best_simd, fma_sweep, gflops,
-    random_matrix, report_shapes, single_thread_peak, time,
+    FmaPoint, SANE_SIMD_PEAK, Shape, TimingConfig, best_scalar, best_simd, fma_peak_threads,
+    fma_sweep, gflops, random_matrix, report_shapes, single_thread_peak, time,
 };
 use std::hint::black_box;
 
@@ -83,7 +83,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Prints the single-thread FMA sweep and returns the peak that "% of peak" uses.
+/// Prints the FMA sweep and thread scaling; returns the single-thread "% of peak" denominator.
 fn peaks() -> f64 {
     let sweep = fma_sweep();
     println!("## FMA peak, 1 thread\n");
@@ -114,6 +114,19 @@ fn peaks() -> f64 {
                     SANE_SIMD_PEAK
                 );
             }
+
+            println!("\n## SIMD FMA peak by thread count\n");
+            println!("| threads | SIMD GFLOP/s | scaling vs 1 thread |");
+            println!("|--:|--:|--:|");
+            println!("| 1 | {simd:.1} | 1.00× |");
+            for threads in [6, 12] {
+                let gflops = fma_peak_threads(threads).expect("SIMD was available in the sweep");
+                println!("| {threads} | {gflops:.1} | {:.2}× |", gflops / simd);
+            }
+            #[cfg(target_os = "macos")]
+            println!(
+                "\nmacOS can't pin threads to P-cores; 12 threads mix P- and E-cores (mixed P/E)."
+            );
         }
         None => println!("SIMD peak: no SIMD probe on this architecture"),
     }

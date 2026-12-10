@@ -182,8 +182,19 @@ report's peak section shows 1, 6 and 12 threads, the scaling factor, and a note 
 macOS can't pin threads, so 12 threads mix P- and E-cores.
 
 **Acceptance criteria:**
-- [ ] 1 → 6 thread scaling ≥ 5× (spec success criterion 6).
-- [ ] The 12-thread result is reported and labelled as mixed P/E.
+- [x] 1 → 6 thread scaling ≥ 5× (spec success criterion 6).
+- [x] The 12-thread result is reported and labelled as mixed P/E.
+
+Implemented; left uncommitted for review. On Apple M3 Pro (6 P + 6 E cores),
+`--peak-only` reports 129.3 / 678.9 / 914.9 GFLOP/s at 1 / 6 / 12 threads:
+5.25× and 7.08× scaling. Workers warm up before the barrier, then measure over
+concurrent 100 ms windows; summing independent per-worker minima inflated the
+12-thread result as workers migrated between cores. `--peak-only` takes ~1.5 s
+excluding compilation; `--quick` takes ~2.1 s. New tests cover positive results,
+SIMD availability and zero-thread rejection. Workspace tests/build, release tests
+(including 1024³), clippy and `cargo fmt -p kernels --check` pass. Workspace-wide
+`cargo fmt --check` still flags pre-existing formatting in `crates/tokenizer`;
+left unchanged.
 
 **Verification:** standard checks; `report -- --peak-only`
 
