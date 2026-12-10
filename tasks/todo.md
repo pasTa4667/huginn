@@ -326,10 +326,25 @@ cpuinfo and the header text.
   peaks section, and the first `naive` row.
 
 **Acceptance criteria:**
-- [ ] `report_id` and the row format are unit-tested (fixed timestamps, including a
+- [x] `report_id` and the row format are unit-tested (fixed timestamps, including a
       leap day).
-- [ ] The files are written and `results.json` parses.
-- [ ] `git status` shows only `perf-log.md`; reports stay ignored.
+- [x] The files are written and `results.json` parses.
+- [x] `git status` shows only `perf-log.md`; reports stay ignored.
+
+Implemented and committed for review. `report_id`, `utc_date` and `perf_log_row` live
+in `measure`; the UTC conversion is Hinnant's `civil_from_days` (tests: epoch, the last
+second of 2024-02-29, 2000-02-29 and the non-leap 2100). `PERF_LOG_HEADER` is shared by
+the report and the log, and a test keeps it in step with the row and `MODEL_SHAPES`.
+Row columns: date, commit, variant, change (`TODO`), 512³ and 1024³ GFLOP/s with % of
+peak, the four model shapes, report id; shapes that weren't run show `–`. The commit is
+`<short>-dirty` with uncommitted changes, in both the id and the row. The report writes
+through a `Tee` (stdout + `summary.md`, so the summary is exactly what was printed) and
+builds `results.json` with `json!` (machine, peaks incl. sweep and thread counts,
+bandwidth rows, per-shape results). The default root is the workspace's
+`data/kernels/reports`, whatever the cwd; `--output-root` overrides it. `--peak-only`
+also writes files, with empty results. `--quick` takes ~3.9 s, the full run ~6.5 s. The
+first perf-log row is `naive` from a full run (2.8 GFLOP/s, 2.2% at 512³); that run
+had load average ~7, noted in the log.
 
 **Verification:** standard checks; `report -- --quick`;
 `python3 -m json.tool data/kernels/reports/<id>/results.json`

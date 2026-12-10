@@ -88,6 +88,79 @@ pub fn roofline(dims: Dims, peak: f64, bandwidth: f64) -> f64 {
     peak.min(intensity(dims) * bandwidth)
 }
 
+/// Report directory name: `YYYYMMDDTHHMMSSZ-<commit>`, the UTC start time and the commit,
+/// so ids sort by time and point back at the code that produced them.
+pub fn report_id(unix_secs: u64, commit: &str) -> String {
+    let (year, month, day) = civil_from_days(unix_secs / 86_400);
+    let secs = unix_secs % 86_400;
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z-{commit}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// `YYYY-MM-DD` (UTC) for a Unix timestamp.
+pub fn utc_date(unix_secs: u64) -> String {
+    let (year, month, day) = civil_from_days(unix_secs / 86_400);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// (year, month, day) of a day count since 1970-01-01 in the proleptic Gregorian calendar.
+///
+/// Howard Hinnant's `civil_from_days`: shift the year to start on 1 March so the leap day
+/// is the last day of the year, then split days into 400-year eras of 146 097 days.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468; // days since 0000-03-01
+    let era = z / 146_097;
+    let doe = z % 146_097; // day of era, 0..=146_096
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // year of era
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of (March-based) year
+    let mp = (5 * doy + 2) / 153; // March = 0
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Square sizes with their own perf-log column (GFLOP/s and % of peak).
+pub const PERF_LOG_SQUARE_SIZES: [usize; 2] = [512, 1024];
+
+/// Header and separator of the perf-log table; [`perf_log_row`] fills one row.
+pub const PERF_LOG_HEADER: &str = "\
+| date | commit | variant | change | 512³ GFLOP/s | 1024³ GFLOP/s | stem | mid | pointwise | deep | report |
+|---|---|---|---|--:|--:|--:|--:|--:|--:|---|";
+
+/// One perf-log row for a variant. `gflops` maps shape names (as in [`SQUARE_SHAPES`] and
+/// [`MODEL_SHAPES`]) to measured GFLOP/s; square sizes also show `% of peak`. Shapes that
+/// weren't run show `–`. The change column is left as `TODO` to be written by hand.
+pub fn perf_log_row(
+    unix_secs: u64,
+    commit: &str,
+    variant: &str,
+    gflops: &[(&str, f64)],
+    peak: f64,
+) -> String {
+    let find = |name: &str| gflops.iter().find(|(n, _)| *n == name).map(|&(_, g)| g);
+    let squares = PERF_LOG_SQUARE_SIZES.map(|size| {
+        find(&size.to_string()).map_or("–".into(), |g| {
+            format!("{g:.1} ({:.1}%)", 100.0 * g / peak)
+        })
+    });
+    let models: Vec<String> = MODEL_SHAPES
+        .iter()
+        .map(|s| find(s.name).map_or("–".into(), |g| format!("{g:.1}")))
+        .collect();
+    format!(
+        "| {} | {commit} | {variant} | TODO | {} | {} | {} |",
+        utc_date(unix_secs),
+        squares.join(" | "),
+        models.join(" | "),
+        report_id(unix_secs, commit),
+    )
+}
+
 /// xorshift64* generator: deterministic for a seed, no `rand` dependency.
 ///
 /// Good enough for test and benchmark inputs; not for anything statistical.
@@ -216,6 +289,82 @@ mod tests {
             n: 1024,
         };
         assert_eq!(roofline(cube, 100.0, 50.0), 100.0);
+    }
+
+    #[test]
+    fn report_id_is_utc_timestamp_and_commit() {
+        assert_eq!(report_id(0, "abc1234"), "19700101T000000Z-abc1234");
+        assert_eq!(
+            report_id(1_796_893_387, "9df57a0"),
+            "20261210T090307Z-9df57a0"
+        );
+    }
+
+    #[test]
+    fn report_id_handles_leap_days_and_century_rules() {
+        // 2024 is a leap year: the last second of 29 February, then 1 March.
+        assert_eq!(report_id(1_709_251_199, "c"), "20240229T235959Z-c");
+        assert_eq!(report_id(1_709_251_200, "c"), "20240301T000000Z-c");
+        // 2000 is a leap year (divisible by 400); 2100 is not (divisible by 100).
+        assert_eq!(report_id(951_827_696, "c"), "20000229T123456Z-c");
+        assert_eq!(report_id(4_107_542_400, "c"), "21000301T000000Z-c");
+        assert_eq!(report_id(4_107_542_400 - 1, "c"), "21000228T235959Z-c");
+    }
+
+    #[test]
+    fn utc_date_is_iso() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_709_251_199), "2024-02-29");
+    }
+
+    #[test]
+    fn perf_log_row_formats_every_column() {
+        let gflops = [
+            ("64", 4.0),
+            ("512", 2.6),
+            ("1024", 65.0),
+            ("stem", 3.04),
+            ("mid", 3.1),
+            ("pointwise", 3.25),
+            ("deep", 2.96),
+        ];
+        assert_eq!(
+            perf_log_row(1_709_251_199, "abc1234", "naive", &gflops, 130.0),
+            "| 2024-02-29 | abc1234 | naive | TODO | 2.6 (2.0%) | 65.0 (50.0%) \
+             | 3.0 | 3.1 | 3.2 | 3.0 | 20240229T235959Z-abc1234 |"
+        );
+    }
+
+    #[test]
+    fn perf_log_row_marks_shapes_that_were_not_run() {
+        let row = perf_log_row(0, "c", "naive", &[("512", 2.6)], 130.0);
+        assert_eq!(
+            row,
+            "| 1970-01-01 | c | naive | TODO | 2.6 (2.0%) | – | – | – | – | – \
+             | 19700101T000000Z-c |"
+        );
+    }
+
+    #[test]
+    fn perf_log_header_matches_rows_and_model_shapes() {
+        let mut lines = PERF_LOG_HEADER.lines();
+        let header = lines.next().unwrap();
+        let separator = lines.next().unwrap();
+        assert_eq!(lines.next(), None);
+        let row = perf_log_row(0, "c", "naive", &[], 1.0);
+        let columns = |line: &str| line.matches('|').count();
+        assert_eq!(columns(header), columns(row.as_str()));
+        assert_eq!(columns(separator), columns(row.as_str()));
+        for shape in MODEL_SHAPES {
+            assert!(
+                header.contains(&format!("| {} |", shape.name)),
+                "{}",
+                shape.name
+            );
+        }
+        for size in PERF_LOG_SQUARE_SIZES {
+            assert!(header.contains(&format!("| {size}³ GFLOP/s |")));
+        }
     }
 
     #[test]
