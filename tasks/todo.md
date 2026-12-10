@@ -226,9 +226,21 @@ left unchanged.
   columns to the results table.
 
 **Acceptance criteria:**
-- [ ] Bandwidth steps down from L1 to L2 to DRAM sizes.
-- [ ] `intensity` and `roofline` are unit-tested on hand-computed shapes.
-- [ ] Peak and bandwidth together take < 15 s.
+- [x] Bandwidth steps down from L1 to L2 to DRAM sizes.
+- [x] `intensity` and `roofline` are unit-tested on hand-computed shapes.
+- [x] Peak and bandwidth together take < 15 s.
+
+Implemented and committed for review. Read bandwidth at 1 thread: about 160 GB/s at
+64 KiB (L1), 90–100 GB/s at 1 and 8 MiB (L2), and 65–74 GB/s at 64 and 512 MiB (DRAM).
+At 6 threads: about 730 GB/s (L1), 500–600 GB/s (L2), and 70–105 GB/s (DRAM; noisy
+under background load). The working set is the total over all threads, split evenly.
+A plain `fold` sum vectorised to only 4 `add.2d` accumulators and capped L1 at ~117
+GB/s, which is add latency, not bandwidth. `read_sum` now keeps 32 lanes (16
+registers). The buffer is filled with ones so it can't be served from the zero page.
+The FMA and bandwidth probes share one `concurrent` harness: warm up, barrier, then a
+shared 100 ms window. The roofline uses 1-thread DRAM bandwidth. Every current shape is
+compute-bound: the lowest intensity, `stem` at 5.0 FLOP/B × ~66 GB/s, is above peak.
+`--peak-only` takes ~2.7 s and `--quick` ~3.5 s.
 
 **Verification:** standard checks; `report -- --peak-only`; `report -- --quick`
 

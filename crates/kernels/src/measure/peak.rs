@@ -1,4 +1,5 @@
-//! FMA peak probes: how many floating-point operations per second cores can retire.
+//! Hardware ceilings: FMA peak (how many floating-point operations per second cores can
+//! retire) and memory bandwidth (how many bytes per second they can read).
 //!
 //! Each probe runs `CHAINS` independent accumulators through `acc ← acc + m·a`. One
 //! chain is latency-bound: every FMA waits for the previous one. With enough chains
@@ -13,6 +14,12 @@
 //!   four scalar chains into one NEON `fmla.4s`, and the scalar probe measures SIMD.
 //!
 //! With m·a = 0.5 an accumulator reaches 50 000 per call: exact, finite, no denormals.
+//!
+//! The bandwidth probe read-sums a buffer of `u64`s. Integer addition is associative,
+//! so LLVM vectorises the sum and splits it over several accumulators. An f32 sum would
+//! be one serial chain of adds, bound by add latency, not by memory. The buffer is
+//! filled with ones because a zeroed allocation can map every page to the shared zero
+//! page, and then the reads never reach DRAM.
 
 use super::timing::{TimingConfig, time};
 use std::hint::black_box;
@@ -26,6 +33,13 @@ pub const SWEEP_CHAINS: [usize; 7] = [1, 2, 4, 8, 12, 16, 24];
 
 /// Single-thread SIMD peaks outside this range usually mean the probe is broken.
 pub const SANE_SIMD_PEAK: RangeInclusive<f64> = 30.0..=300.0;
+
+/// Bandwidth-probe working sets in bytes. On the M3 Pro they land in L1 (64 KiB),
+/// L2 (1 MiB, 8 MiB) and DRAM (64 MiB, 512 MiB).
+pub const BANDWIDTH_SIZES: [usize; 5] = [64 << 10, 1 << 20, 8 << 20, 64 << 20, 512 << 20];
+
+/// Length of the shared measurement window in [`concurrent`].
+const WINDOW: Duration = Duration::from_millis(100);
 
 /// GFLOP/s at one chain count. `simd` is `None` where there is no SIMD probe.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,13 +107,8 @@ pub fn fma_simd(chains: usize) -> Option<f64> {
 
 /// Aggregate SIMD GFLOP/s on `threads` scoped workers, or `None` off aarch64.
 ///
-/// Selects the best SIMD chain count with a single-thread sweep, warms up each
-/// worker, then starts them behind a barrier for a shared 100 ms window and sums
-/// their rates. Independent per-worker minima can overstate concurrent throughput
-/// when workers migrate between cores. Thread creation, chain selection and warm-up
-/// are outside the measured work. No core affinity is set.
-///
-/// Panics if `threads` is zero.
+/// Selects the best SIMD chain count with a single-thread sweep, then runs it on every
+/// worker in a shared window ([`concurrent`]). Panics if `threads` is zero.
 pub fn fma_peak_threads(threads: usize) -> Option<f64> {
     assert!(threads > 0, "thread count must be positive");
     let (chains, _) = best(
@@ -107,34 +116,94 @@ pub fn fma_peak_threads(threads: usize) -> Option<f64> {
             .iter()
             .filter_map(|&chains| Some((chains, fma_simd(chains)?))),
     )?;
-    let barrier = Barrier::new(threads);
-    let run = || {
+    let flops = concurrent(threads, |_| {
         #[cfg(target_arch = "aarch64")]
         dispatch!(neon_step, chains);
-    };
-    Some(thread::scope(|scope| {
+        2.0 * (4 * chains * ITERS) as f64
+    });
+    Some(flops / 1e9)
+}
+
+/// Aggregate read bandwidth in GB/s (10⁹ bytes) for a total working set split evenly
+/// over `threads` workers.
+///
+/// The working set is the total over all workers, so it picks the cache level. For
+/// example, 8 MiB fits the shared L2 at any thread count. Each worker read-sums its own
+/// slice in a shared window ([`concurrent`]). Panics if `threads` is zero or the
+/// working set has less than one `u64` per thread.
+pub fn bandwidth(working_set_bytes: usize, threads: usize) -> f64 {
+    assert!(threads > 0, "thread count must be positive");
+    let words = working_set_bytes / threads / size_of::<u64>();
+    assert!(
+        words > 0,
+        "working set must hold at least one u64 per thread"
+    );
+    let buffer = vec![1u64; words * threads];
+    let slices: Vec<&[u64]> = buffer.chunks_exact(words).collect();
+    let bytes = concurrent(threads, |worker| {
+        black_box(read_sum(black_box(slices[worker])));
+        (words * size_of::<u64>()) as f64
+    });
+    bytes / 1e9
+}
+
+/// Summed rate, in units per second, of `call(worker)` running on `threads` scoped
+/// workers. Each call returns the units of work it did (FLOPs, bytes).
+///
+/// Each worker warms up on its own. Then all workers start behind a barrier, run for
+/// the same [`WINDOW`], and their rates are added. Taking each worker's best time on
+/// its own would overstate the concurrent rate when workers move between cores.
+/// Thread creation and warm-up are not measured. No core affinity is set.
+fn concurrent(threads: usize, call: impl Fn(usize) -> f64 + Sync) -> f64 {
+    assert!(threads > 0, "thread count must be positive");
+    let barrier = Barrier::new(threads);
+    thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                let (barrier, run) = (&barrier, &run);
+            .map(|worker| {
+                let (barrier, call) = (&barrier, &call);
                 scope.spawn(move || {
-                    time(PROBE_TIMING, run);
+                    time(PROBE_TIMING, || {
+                        call(worker);
+                    });
                     barrier.wait();
                     let start = Instant::now();
-                    let mut calls = 0;
-                    while start.elapsed() < Duration::from_millis(100) {
-                        run();
-                        calls += 1;
+                    let mut work = 0.0;
+                    while start.elapsed() < WINDOW {
+                        work += call(worker);
                     }
-                    let secs = start.elapsed().as_secs_f64();
-                    2.0 * (4 * chains * ITERS) as f64 * calls as f64 / secs / 1e9
+                    work / start.elapsed().as_secs_f64()
                 })
             })
             .collect();
         workers
             .into_iter()
-            .map(|worker| worker.join().expect("FMA probe worker panicked"))
+            .map(|worker| worker.join().expect("probe worker panicked"))
             .sum()
-    }))
+    })
+}
+
+/// Words summed per step of [`read_sum`]: 16 NEON registers of 2 lanes, enough
+/// independent adds that add latency doesn't cap L1 bandwidth.
+const SUM_LANES: usize = 32;
+
+/// Wrapping sum of every word: one read per word, vectorised by LLVM.
+///
+/// A plain `fold` vectorises to only 4 accumulators. At 2 cycles of add latency that
+/// caps out at 32 B/cycle, which is below L1 bandwidth.
+#[inline(never)]
+fn read_sum(words: &[u64]) -> u64 {
+    let chunks = words.chunks_exact(SUM_LANES);
+    let tail = chunks
+        .remainder()
+        .iter()
+        .fold(0, |s: u64, &w| s.wrapping_add(w));
+    let mut acc = [0u64; SUM_LANES];
+    for chunk in chunks {
+        for (a, &w) in acc.iter_mut().zip(chunk) {
+            *a = a.wrapping_add(w);
+        }
+    }
+    acc.iter().fold(tail, |s, &a| s.wrapping_add(a))
 }
 
 /// The fastest scalar point as `(chains, GFLOP/s)`. Panics on an empty sweep.
@@ -303,6 +372,36 @@ mod tests {
     #[should_panic(expected = "thread count must be positive")]
     fn threaded_peak_rejects_zero_threads() {
         fma_peak_threads(0);
+    }
+
+    #[test]
+    fn read_sum_adds_every_word_with_wrapping() {
+        assert_eq!(read_sum(&[]), 0);
+        assert_eq!(read_sum(&[1, 2, 3, 4, 5]), 15);
+        assert_eq!(read_sum(&[u64::MAX, 2]), 1);
+        // Full chunks plus a remainder.
+        let words: Vec<u64> = (1..=100).collect();
+        assert_eq!(read_sum(&words), 5050);
+    }
+
+    #[test]
+    fn bandwidth_returns_positive_gb_per_s() {
+        for threads in [1, 2] {
+            let gbs = bandwidth(64 * 1024, threads);
+            assert!(gbs.is_finite() && gbs > 0.0, "threads {threads}: {gbs}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "thread count must be positive")]
+    fn bandwidth_rejects_zero_threads() {
+        bandwidth(1024, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "working set must hold at least one u64 per thread")]
+    fn bandwidth_rejects_a_working_set_smaller_than_the_threads() {
+        bandwidth(15, 2);
     }
 
     #[test]

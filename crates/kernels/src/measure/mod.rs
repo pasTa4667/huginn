@@ -4,8 +4,8 @@ mod peak;
 mod timing;
 
 pub use peak::{
-    FmaPoint, SANE_SIMD_PEAK, SWEEP_CHAINS, best_scalar, best_simd, fma_peak_threads, fma_scalar,
-    fma_simd, fma_sweep, single_thread_peak,
+    BANDWIDTH_SIZES, FmaPoint, SANE_SIMD_PEAK, SWEEP_CHAINS, bandwidth, best_scalar, best_simd,
+    fma_peak_threads, fma_scalar, fma_simd, fma_sweep, single_thread_peak,
 };
 pub use timing::{Samples, TimingConfig, gflops, time};
 
@@ -66,6 +66,24 @@ pub fn report_shapes(max_size: usize, full: bool) -> Vec<Shape> {
         .chain(MODEL_SHAPES)
         .copied()
         .collect()
+}
+
+/// Arithmetic intensity in FLOP/byte: FLOPs over compulsory traffic, which reads A and B
+/// and writes C once, 4·(mk + kn + mn) bytes. 0 for an empty problem.
+pub fn intensity(dims: Dims) -> f64 {
+    let Dims { m, k, n } = dims;
+    let bytes = 4 * (m * k + k * n + m * n);
+    if bytes == 0 {
+        0.0
+    } else {
+        dims.flops() / bytes as f64
+    }
+}
+
+/// Roofline bound in GFLOP/s: `min(peak, intensity × bandwidth)`, with `peak` in GFLOP/s
+/// and `bandwidth` in GB/s. Below `peak`, the shape is memory-bound.
+pub fn roofline(dims: Dims, peak: f64, bandwidth: f64) -> f64 {
+    peak.min(intensity(dims) * bandwidth)
 }
 
 /// xorshift64* generator: deterministic for a seed, no `rand` dependency.
@@ -160,6 +178,42 @@ mod tests {
         assert_eq!(names(4096, false)[5], "stem");
         assert_eq!(names(4096, true)[5], "2048");
         assert_eq!(names(0, true), ["stem", "mid", "pointwise", "deep"]);
+    }
+
+    #[test]
+    fn intensity_is_flops_per_compulsory_byte() {
+        // 2·2·3·2 = 24 FLOPs over 4·(6 + 6 + 4) = 64 bytes.
+        assert_eq!(intensity(Dims { m: 2, k: 3, n: 2 }), 0.375);
+        // n³: 2n³ / 12n² = n / 6.
+        let cube = |n| Dims { m: n, k: n, n };
+        assert!((intensity(cube(64)) - 64.0 / 6.0).abs() < 1e-12);
+        assert!((intensity(cube(1024)) - 1024.0 / 6.0).abs() < 1e-9);
+        // deep: 14 450 688 FLOPs over 4·(147 456 + 56 448 + 6272) = 840 704 bytes.
+        let deep = Dims {
+            m: 128,
+            k: 1152,
+            n: 49,
+        };
+        assert!((intensity(deep) - 14_450_688.0 / 840_704.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn intensity_of_empty_problems_is_zero() {
+        assert_eq!(intensity(Dims { m: 0, k: 5, n: 3 }), 0.0);
+        assert_eq!(intensity(Dims { m: 0, k: 0, n: 0 }), 0.0);
+    }
+
+    #[test]
+    fn roofline_is_the_lower_of_compute_and_memory_bounds() {
+        // Memory-bound: 0.375 FLOP/B × 50 GB/s = 18.75 GFLOP/s < 100.
+        assert_eq!(roofline(Dims { m: 2, k: 3, n: 2 }, 100.0, 50.0), 18.75);
+        // Compute-bound: 1024/6 FLOP/B × 50 GB/s ≈ 8533 GFLOP/s > 100.
+        let cube = Dims {
+            m: 1024,
+            k: 1024,
+            n: 1024,
+        };
+        assert_eq!(roofline(cube, 100.0, 50.0), 100.0);
     }
 
     #[test]

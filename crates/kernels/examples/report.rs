@@ -1,5 +1,5 @@
-//! Scoreboard: the FMA peak sweep, then every registered variant on every shape as a
-//! markdown table with GFLOP/s and % of peak.
+//! Scoreboard: the FMA peak sweep and memory bandwidth, then every registered variant on
+//! every shape as a markdown table with GFLOP/s, % of peak and the roofline bound.
 //!
 //! ```sh
 //! cargo run -p kernels --release --example report -- [--quick] [--peak-only] [--variant <name>[,<name>]]
@@ -8,10 +8,14 @@
 use anyhow::{Context, Result, bail};
 use kernels::matmul::{VARIANTS, Variant};
 use kernels::measure::{
-    FmaPoint, SANE_SIMD_PEAK, Shape, TimingConfig, best_scalar, best_simd, fma_peak_threads,
-    fma_sweep, gflops, random_matrix, report_shapes, single_thread_peak, time,
+    BANDWIDTH_SIZES, FmaPoint, SANE_SIMD_PEAK, Shape, TimingConfig, bandwidth, best_scalar,
+    best_simd, fma_peak_threads, fma_sweep, gflops, intensity, random_matrix, report_shapes,
+    roofline, single_thread_peak, time,
 };
 use std::hint::black_box;
+
+/// Thread counts in the bandwidth table; the first is the roofline's.
+const BANDWIDTH_THREADS: [usize; 2] = [1, 6];
 
 const USAGE: &str = "usage: report [--quick] [--peak-only] [--variant <name>[,<name>]]";
 
@@ -68,16 +72,20 @@ fn main() -> Result<()> {
     }
 
     let peak = peaks();
+    let dram = bandwidths();
     if args.peak_only {
         return Ok(());
     }
 
     println!("\n## Results\n");
-    println!("| variant | shape | m×k×n | median ms | p10 ms | p90 ms | GFLOP/s | % of peak |");
-    println!("|---|---|---|--:|--:|--:|--:|--:|");
+    println!(
+        "| variant | shape | m×k×n | median ms | p10 ms | p90 ms | GFLOP/s | % of peak \
+         | FLOP/B | roofline GFLOP/s |"
+    );
+    println!("|---|---|---|--:|--:|--:|--:|--:|--:|--:|");
     for variant in &args.variants {
         for shape in report_shapes(variant.max_size, !args.quick) {
-            row(variant, shape, config, peak);
+            row(variant, shape, config, peak, dram);
         }
     }
     Ok(())
@@ -135,8 +143,35 @@ fn peaks() -> f64 {
     peak
 }
 
+/// Prints read bandwidth by working set and thread count; returns the single-thread DRAM
+/// bandwidth (largest working set) for the roofline.
+fn bandwidths() -> f64 {
+    println!("\n## Read bandwidth\n");
+    println!("| working set | 1 thread GB/s | 6 threads GB/s |");
+    println!("|--:|--:|--:|");
+    let mut dram = 0.0;
+    for bytes in BANDWIDTH_SIZES {
+        let gbs = BANDWIDTH_THREADS.map(|threads| bandwidth(bytes, threads));
+        println!("| {} | {:.1} | {:.1} |", size_label(bytes), gbs[0], gbs[1]);
+        dram = gbs[0];
+    }
+    println!(
+        "\nroofline uses {dram:.1} GB/s (1 thread, {}): compulsory traffic from DRAM",
+        size_label(BANDWIDTH_SIZES[BANDWIDTH_SIZES.len() - 1])
+    );
+    dram
+}
+
+fn size_label(bytes: usize) -> String {
+    if bytes >= 1 << 20 {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{} KiB", bytes >> 10)
+    }
+}
+
 /// Times one variant on one shape and prints its table row.
-fn row(variant: &Variant, shape: Shape, config: TimingConfig, peak: f64) {
+fn row(variant: &Variant, shape: Shape, config: TimingConfig, peak: f64, dram: f64) {
     let d = shape.dims;
     let a = random_matrix(d.m * d.k, 1);
     let b = random_matrix(d.k * d.n, 2);
@@ -147,7 +182,7 @@ fn row(variant: &Variant, shape: Shape, config: TimingConfig, peak: f64) {
     let median = samples.median();
     let gflops = gflops(d, median);
     println!(
-        "| {} | {} | {}×{}×{} | {:.3} | {:.3} | {:.3} | {:.2} | {:.1} |",
+        "| {} | {} | {}×{}×{} | {:.3} | {:.3} | {:.3} | {:.2} | {:.1} | {:.1} | {:.1} |",
         variant.name,
         shape.name,
         d.m,
@@ -158,5 +193,7 @@ fn row(variant: &Variant, shape: Shape, config: TimingConfig, peak: f64) {
         samples.percentile(90.0) * 1e3,
         gflops,
         100.0 * gflops / peak,
+        intensity(d),
+        roofline(d, peak, dram),
     );
 }
