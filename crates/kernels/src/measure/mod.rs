@@ -1,8 +1,10 @@
 //! Seeded inputs, timing and statistics for tests, benches and the report.
 
+mod machine;
 mod peak;
 mod timing;
 
+pub use machine::{Cpu, Machine, cpu_from_cpuinfo, cpu_from_sysctl, key_values, size_label};
 pub use peak::{
     BANDWIDTH_SIZES, FmaPoint, SANE_SIMD_PEAK, SWEEP_CHAINS, bandwidth, best_scalar, best_simd,
     fma_peak_threads, fma_scalar, fma_simd, fma_sweep, single_thread_peak,

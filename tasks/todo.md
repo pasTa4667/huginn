@@ -284,9 +284,23 @@ never an error):
 The report prints a header and warns loudly in debug builds.
 
 **Acceptance criteria:**
-- [ ] The header shows Apple M3 Pro, 6 + 6 cores, 128 KiB L1d and 16 MiB L2.
-- [ ] Parsing helpers are unit-tested on captured `sysctl` output.
-- [ ] A debug-build run prints the warning.
+- [x] The header shows Apple M3 Pro, 6 + 6 cores, 128 KiB L1d and 16 MiB L2.
+- [x] Parsing helpers are unit-tested on captured `sysctl` output.
+- [x] A debug-build run prints the warning.
+
+Implemented and committed for review. `Machine::collect()` runs one `sysctl` call with
+all keys (it exits 1 on an unknown oid but still prints the rest, so stdout is used
+whatever the exit status), plus `rustc -V` and `git`, from the crate directory. On
+Apple silicon the P-core caches come from `hw.perflevel0.*`, because the plain
+`hw.l1dcachesize`/`hw.l2cachesize` report the E-cores (64 KiB / 4 MiB). Intel Macs fall
+back to the plain keys. On Linux, `/proc/cpuinfo` gives the model name and processor
+count; caches stay unknown. Target features are the compile-time SIMD ones (`neon,
+fp16, dotprod` here). The profile comes from `debug_assertions`, so `profiling` shows
+as `release`. `dirty` counts untracked files. `Machine::header()` returns the markdown
+header, ready for `summary.md` in Task 9, and adds a bold `WARNING` line in debug
+builds; the stderr warning stays. `size_label` moved from the report into `measure`.
+10 new unit tests use captured M3 Pro output, an Intel-style fallback, garbled input,
+cpuinfo and the header text.
 
 **Verification:** standard checks; `report -- --peak-only`;
 `cargo run -p kernels --example report -- --peak-only` (debug, shows the warning)

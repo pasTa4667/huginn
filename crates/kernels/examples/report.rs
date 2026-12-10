@@ -1,4 +1,4 @@
-//! Scoreboard: the FMA peak sweep and memory bandwidth, then every registered variant on
+//! Scoreboard: a machine header, the FMA peak sweep and memory bandwidth, then every registered variant on
 //! every shape as a markdown table with GFLOP/s, % of peak and the roofline bound.
 //!
 //! ```sh
@@ -8,9 +8,9 @@
 use anyhow::{Context, Result, bail};
 use kernels::matmul::{VARIANTS, Variant};
 use kernels::measure::{
-    BANDWIDTH_SIZES, FmaPoint, SANE_SIMD_PEAK, Shape, TimingConfig, bandwidth, best_scalar,
-    best_simd, fma_peak_threads, fma_sweep, gflops, intensity, random_matrix, report_shapes,
-    roofline, single_thread_peak, time,
+    BANDWIDTH_SIZES, FmaPoint, Machine, SANE_SIMD_PEAK, Shape, TimingConfig, bandwidth,
+    best_scalar, best_simd, fma_peak_threads, fma_sweep, gflops, intensity, random_matrix,
+    report_shapes, roofline, single_thread_peak, size_label, time,
 };
 use std::hint::black_box;
 
@@ -67,7 +67,9 @@ fn main() -> Result<()> {
     } else {
         TimingConfig::default()
     };
-    if cfg!(debug_assertions) {
+    let machine = Machine::collect();
+    println!("{}", machine.header());
+    if machine.profile == "debug" {
         eprintln!("warning: debug build; timings are meaningless (use --release)");
     }
 
@@ -160,14 +162,6 @@ fn bandwidths() -> f64 {
         size_label(BANDWIDTH_SIZES[BANDWIDTH_SIZES.len() - 1])
     );
     dram
-}
-
-fn size_label(bytes: usize) -> String {
-    if bytes >= 1 << 20 {
-        format!("{} MiB", bytes >> 20)
-    } else {
-        format!("{} KiB", bytes >> 10)
-    }
 }
 
 /// Times one variant on one shape and prints its table row.
