@@ -9,6 +9,8 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
+criterion = "0.8"
+matrixmultiply = "0.3"
 rayon = "1.12"
 regex = "1.13"
 unicode-normalization = "0.1"

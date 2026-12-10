@@ -365,10 +365,21 @@ as dev-dependencies of `kernels`, and add `[[bench]] matmul` (`harness = false`)
 criterion's Gelem/s read as GFLOP/s.
 
 **Acceptance criteria:**
-- [ ] `cargo bench -p kernels --bench matmul` shows throughput per variant × shape,
+- [x] `cargo bench -p kernels --bench matmul` shows throughput per variant × shape,
       including `matrixmultiply`.
-- [ ] `--save-baseline before` followed by `--baseline before` prints change %.
-- [ ] A filter such as `-- naive/256` runs only that case.
+- [x] `--save-baseline before` followed by `--baseline before` prints change %.
+- [x] A filter such as `-- naive/256` runs only that case.
+
+Implemented; left uncommitted for review. `criterion 0.8` and `matrixmultiply 0.3` are
+workspace dev-dependencies; `cargo tree -p kernels -e normal` is still empty. One group
+per shape from `report_shapes(usize::MAX, false)` (2048 is left to the full report);
+variants are skipped above their `max_size`. Ids are `<shape>/<variant>/<shape>`, so
+the spec's `-- naive/256` filter matches exactly one case. Before benchmarking,
+`sgemm` is checked against `VARIANTS[0]` on 64³; transposed B strides fail it (max
+error 14.2), checked by hand and reverted. Config: 1 s warm-up, 3 s measurement, 20
+samples above 1e8 FLOPs. A full run takes ~1m50s (load average ~5): `naive`
+2.1–3.8 GFLOP/s, `matrixmultiply` 55–97 GFLOP/s. `pointwise/naive` prints criterion's
+"unable to complete 100 samples" warning; harmless, it just runs a bit longer.
 
 **Verification:** standard checks; the three bench commands above
 
