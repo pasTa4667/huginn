@@ -251,10 +251,19 @@ compute-bound: the lowest intensity, `stem` at 5.0 FLOP/B × ~66 GB/s, is above 
 **Scope:** Small
 
 ### Checkpoint 2: Ceilings
-- [ ] Standard checks pass.
-- [ ] Report shows peak, bandwidth, % of peak and roofline; the probes pass their
+- [x] Standard checks pass.
+- [x] Report shows peak, bandwidth, % of peak and roofline; the probes pass their
       sanity checks.
 - [ ] Review with Felix.
+
+Agent review: the debug test suite, clippy and `cargo fmt -p kernels --check` pass.
+`report --quick` takes 4.8 s and prints the sweep, the thread table, bandwidth, and
+`% of peak`, `FLOP/B` and `roofline` columns. The first run happened under background
+load (load average ~3, OrbStack ~65% CPU) and gave 112.7 GFLOP/s SIMD and only 3.98×
+scaling to 6 threads. Three `--peak-only` reruns gave 124.6–127.7 GFLOP/s, 4.97–5.31×
+to 6 threads and 6.1–6.9× to 12 threads. Criterion 6 holds with the machine quiet but
+is load-sensitive, so run peak checks with other apps closed. Bandwidth steps down from
+L1 (~94–160 GB/s) to DRAM (~61–72 GB/s). No code changes.
 
 ---
 
