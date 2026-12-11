@@ -13,6 +13,12 @@ fn matmul_matches_hand_computed_product() {
 }
 
 #[test]
+fn variants_are_registered_slowest_first() {
+    let names: Vec<_> = VARIANTS.iter().map(|v| v.name).collect();
+    assert_eq!(names, ["naive", "reordered"]);
+}
+
+#[test]
 fn flops_counts_one_multiply_and_one_add_per_term() {
     assert_eq!(D.flops(), 24.0);
 }

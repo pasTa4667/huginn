@@ -1,6 +1,7 @@
 //! f32 matrix multiplication: one file per variant, all behind the same signature.
 
 mod naive;
+mod reordered;
 
 /// Matrix dimensions: A is m×k, B is k×n, C is m×n; all row-major and contiguous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,12 +37,20 @@ pub struct Variant {
 }
 
 /// Every implementation, slowest first. Tests, benches and the report iterate this list.
-pub const VARIANTS: &[Variant] = &[Variant {
-    name: "naive",
-    run: naive::matmul,
-    max_size: 512,
-    threaded: false,
-}];
+pub const VARIANTS: &[Variant] = &[
+    Variant {
+        name: "naive",
+        run: naive::matmul,
+        max_size: 512,
+        threaded: false,
+    },
+    Variant {
+        name: "reordered",
+        run: reordered::matmul,
+        max_size: 1024,
+        threaded: false,
+    },
+];
 
 /// The last (fastest) registered variant; indexing in a const fails the build if the list is empty.
 const DEFAULT: &Variant = &VARIANTS[VARIANTS.len() - 1];

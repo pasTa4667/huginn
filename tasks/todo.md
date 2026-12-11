@@ -550,9 +550,25 @@ contiguous memory, so the compiler can auto-vectorise it. The doc comment explai
 why. Registered with `max_size: 1024`.
 
 **Acceptance criteria:**
-- [ ] Passes the correctness suite.
-- [ ] `cargo asm` shows `fmla …4s` in the inner loop, or the doc comment explains why not.
-- [ ] Criterion result against the `naive` baseline and the perf-log row are recorded.
+- [x] Passes the correctness suite.
+- [x] `cargo asm` shows `fmla …4s` in the inner loop, or the doc comment explains why not.
+- [x] Criterion result against the `naive` baseline and the perf-log row are recorded.
+
+Implemented; left uncommitted for review. `reordered.rs` zeroes C, then runs i-k-j with
+`chunks_exact`/`zip`, so the inner loop has no bounds checks. k = 0 and n = 0 return
+after the fill (`chunks_exact(0)` panics). RED first: a new
+`variants_are_registered_slowest_first` test listed `["naive", "reordered"]` and failed
+before registration. Debug and release suites pass (incl. 1024³), as does the
+`trace` test, now that `DEFAULT` is `reordered`. `cargo-show-asm` isn't installed, so the asm
+came from `objdump` of the profiling build. The inner loop does 16 floats per iteration
+with `ldp q`, `fmul.4s v, v, v0[0]`, `fadd.4s` and `stp q`. There's no `fmla`, because
+Rust doesn't contract `+=` of a product; the doc comment explains this and why the
+variant plateaus. Criterion (saved baseline `before-reordered` for `naive`): about 10×
+on every shape, e.g. 512³ 2.8 → 29.0 GFLOP/s, 1024³ 28.7. In the full report, 512³ is 29.6
+GFLOP/s and 1024³ is 28.6 (23.4% / 22.6% of the logged 126.4 peak; the run's own
+peak was 115.5 under load average ~3.8). The README asm table gets the
+`fmul.4s` + `fadd.4s` row. Checkpoint 3's walk-through of criteria 1–7 hasn't been
+done yet.
 
 **Verification:** standard checks; criterion compare; `report -- --quick --variant naive,reordered`
 

@@ -126,13 +126,15 @@ On aarch64:
 |---|---|
 | `fmla v0.4s, v1.4s, v2.4s` | vectorised FMA: 4 f32 lanes in one instruction (the goal) |
 | `ldr q1, …` / `ld1 {v1.4s}, …` | 128-bit vector loads |
+| `fmul.4s v1, v1, v0[0]` then `fadd.4s v1, v5, v1` | vectorised but not fused: two instructions per 4 FMAs |
 | `fmadd s0, s1, s2, s0` | scalar FMA: one lane |
 | `fmul s1, s1, s2` then `fadd s0, s0, s1` | scalar multiply and add, not even fused |
 
 `naive` today is the last row: `ldr s1` / `ldr s2` / `fmul s1, s1, s2` /
 `fadd s0, s0, s1`. Rust doesn't reorder float additions or fuse them into FMAs on its
 own, because both change the rounding. So a dot-product reduction stays scalar. Loop
-orders that need no reduction in the inner loop (`reordered`, i-k-j) let LLVM vectorise.
+orders that need no reduction in the inner loop (`reordered`, i-k-j) let LLVM vectorise:
+`reordered` is the second-to-last row, `fmul.4s` by a broadcast lane plus `fadd.4s`.
 
 ## Noise checklist
 
