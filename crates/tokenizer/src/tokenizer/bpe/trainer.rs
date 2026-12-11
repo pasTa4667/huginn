@@ -169,7 +169,8 @@ impl BPETrainer {
 
         for (id, occ) in self.occurances.iter().enumerate() {
             if occ.count > 0 {
-                self.prio_queue.push(PrioQueueItem::new(occ.count, id, occ.value));
+                self.prio_queue
+                    .push(PrioQueueItem::new(occ.count, id, occ.value));
             }
         }
     }
@@ -335,7 +336,8 @@ impl BPETrainer {
             occ.count = occ.count.saturating_sub(1);
         }
 
-        self.prio_queue.push(PrioQueueItem::new(occ.count, occ_id, pair));
+        self.prio_queue
+            .push(PrioQueueItem::new(occ.count, occ_id, pair));
     }
 
     fn shift_indices(&mut self, word_id: usize, after: usize) {

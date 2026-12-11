@@ -8,8 +8,5 @@ use crate::text::PreTokenized;
 use crate::tokenizer::Symbol;
 
 pub fn to_bytes(input: &PreTokenized) -> Vec<Symbol> {
-    input
-        .words()
-        .map(|word| word.as_bytes().to_vec())
-        .collect()
+    input.words().map(|word| word.as_bytes().to_vec()).collect()
 }

@@ -30,10 +30,7 @@ impl PreTokenizer for SplitPreTokenizer {
     fn pre_tokenize(input: NormalizedText) -> anyhow::Result<PreTokenized> {
         let buffer = input.into_string();
         let re = Regex::new(r"\s+\S+|\S+")?;
-        let spans: Vec<_> = re
-            .find_iter(&buffer)
-            .map(|m| m.start()..m.end())
-            .collect();
+        let spans: Vec<_> = re.find_iter(&buffer).map(|m| m.start()..m.end()).collect();
         Ok(PreTokenized::new(buffer, spans))
     }
 }
@@ -46,10 +43,9 @@ mod tests {
 
     #[test]
     fn split_pre_tokenizer_preserves_leading_whitespace_on_tokens() {
-        let tokens = SplitPreTokenizer::pre_tokenize(NormalizedText::new(
-            "hello  world".to_string(),
-        ))
-        .unwrap();
+        let tokens =
+            SplitPreTokenizer::pre_tokenize(NormalizedText::new("hello  world".to_string()))
+                .unwrap();
         assert_eq!(tokens.words().collect::<Vec<_>>(), vec!["hello", "  world"]);
     }
 }
