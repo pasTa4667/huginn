@@ -129,6 +129,9 @@ crates/kernels/
 │   └── matmul.rs        every registered variant vs the f64 reference
 ├── benches/
 │   └── matmul.rs        criterion: variant × shape, plus the matrixmultiply baseline
+├── support/
+│   └── reference.rs     matrixmultiply and Accelerate references + sanity check; included
+│                        via #[path] by benches and examples, not part of the library
 └── examples/
     ├── report.rs        stdout table + data/kernels/reports/<id>/{results.json,summary.md}
     └── trace.rs         model-like matmul sequence under a tracing-chrome layer

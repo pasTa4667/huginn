@@ -2,6 +2,11 @@
 //! every shape as a markdown table with GFLOP/s, % of peak and the roofline bound, and finally perf-log rows
 //! ready to paste into `docs/kernels/perf-log.md`.
 //!
+//! After the variants come reference rows, marked `(reference)`: `matrixmultiply`'s sgemm
+//! everywhere, and Accelerate's `cblas_sgemm` on macOS. They show what tuned code reaches on
+//! this machine; the library never calls them. They live in `support/reference.rs`, shared
+//! with the criterion bench.
+//!
 //! Everything printed also goes to `summary.md`, and the raw numbers to `results.json`, in
 //! `<output root>/<report id>/` (default root: `data/kernels/reports` in the workspace).
 //!
@@ -11,6 +16,9 @@
 //! ```
 
 use anyhow::{Context, Result, bail};
+#[path = "../support/reference.rs"]
+mod reference;
+
 use kernels::matmul::{VARIANTS, Variant};
 use kernels::measure::{
     BANDWIDTH_SIZES, FmaPoint, Machine, PERF_LOG_HEADER, SANE_SIMD_PEAK, Shape, TimingConfig,
@@ -23,6 +31,8 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use reference::{REFERENCES, check_references};
 
 /// Thread counts in the bandwidth table; the first is the roofline's.
 const BANDWIDTH_THREADS: [usize; 2] = [1, 6];
@@ -94,6 +104,9 @@ impl std::fmt::Write for Tee {
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    if !args.peak_only {
+        check_references()?;
+    }
     let config = if args.quick {
         TimingConfig::quick()
     } else {
@@ -126,21 +139,44 @@ fn main() -> Result<()> {
              | FLOP/B | roofline GFLOP/s |"
         )?;
         writeln!(out, "|---|---|---|--:|--:|--:|--:|--:|--:|--:|")?;
-        for variant in &args.variants {
+        let rows = args
+            .variants
+            .iter()
+            .map(|&v| (v, false))
+            .chain(REFERENCES.iter().map(|v| (v, true)));
+        for (variant, reference) in rows.clone() {
             for shape in report_shapes(variant.max_size, !args.quick) {
-                results.push(measure(&mut out, variant, shape, config, peak, dram)?);
+                let m = measure(&mut out, variant, reference, shape, config, peak, dram)?;
+                results.push(m);
             }
         }
+        writeln!(
+            out,
+            "\nReference rows are not variants and never used by the library. `matrixmultiply` \
+             is a tuned pure-Rust BLIS-style sgemm."
+        )?;
+        #[cfg(target_os = "macos")]
+        writeln!(
+            out,
+            "`accelerate` is Apple's `cblas_sgemm`; it runs on the AMX coprocessor and can \
+             exceed the NEON peak (over 100% of peak)."
+        )?;
 
         writeln!(out, "\n## Perf-log rows\n")?;
         writeln!(out, "{PERF_LOG_HEADER}")?;
-        for variant in &args.variants {
+        for (variant, reference) in rows {
             let gflops: Vec<(&str, f64)> = results
                 .iter()
                 .filter(|r| r.variant == variant.name)
                 .map(|r| (r.shape.name, r.gflops))
                 .collect();
-            let row = perf_log_row(unix_secs, &commit, variant.name, &gflops, peak);
+            let row = perf_log_row(
+                unix_secs,
+                &commit,
+                &label(variant, reference),
+                &gflops,
+                peak,
+            );
             writeln!(out, "{row}")?;
         }
     }
@@ -289,9 +325,19 @@ fn bandwidths(out: &mut Tee) -> Result<(f64, Value)> {
     Ok((dram, json!({ "rows": rows, "roofline_gbs": dram })))
 }
 
-/// One variant on one shape.
+/// Row label: the variant name, with ` (reference)` for reference rows.
+fn label(variant: &Variant, reference: bool) -> String {
+    if reference {
+        format!("{} (reference)", variant.name)
+    } else {
+        variant.name.to_string()
+    }
+}
+
+/// One variant (or reference) on one shape.
 struct Measured {
     variant: &'static str,
+    reference: bool,
     shape: Shape,
     median: f64,
     p10: f64,
@@ -307,6 +353,7 @@ impl Measured {
         let d = self.shape.dims;
         json!({
             "variant": self.variant,
+            "reference": self.reference,
             "shape": self.shape.name,
             "m": d.m,
             "k": d.k,
@@ -327,6 +374,7 @@ impl Measured {
 fn measure(
     out: &mut Tee,
     variant: &'static Variant,
+    reference: bool,
     shape: Shape,
     config: TimingConfig,
     peak: f64,
@@ -343,6 +391,7 @@ fn measure(
     let gflops = gflops(d, median);
     let m = Measured {
         variant: variant.name,
+        reference,
         shape,
         median,
         p10: samples.percentile(10.0),
@@ -355,7 +404,7 @@ fn measure(
     writeln!(
         out,
         "| {} | {} | {}×{}×{} | {:.3} | {:.3} | {:.3} | {:.2} | {:.1} | {:.1} | {:.1} |",
-        m.variant,
+        label(variant, reference),
         shape.name,
         d.m,
         d.k,

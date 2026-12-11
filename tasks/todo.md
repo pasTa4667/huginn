@@ -402,14 +402,36 @@ marked `reference` in stdout, the summary and JSON. A note explains that Acceler
 uses AMX and can exceed NEON peak.
 
 **Acceptance criteria:**
-- [ ] Both rows appear, and the sanity check passes.
-- [ ] Without macOS (`cfg`), the crate builds and only the Accelerate row is missing.
+- [x] Both rows appear, and the sanity check passes.
+- [x] Without macOS (`cfg`), the crate builds and only the Accelerate row is missing.
+
+Implemented; left uncommitted for review. References are `Variant`s (`MATRIXMULTIPLY`,
+`ACCELERATE`, unlimited `max_size`) in a `REFERENCES` list, so they share the timing,
+table and JSON code. They live in `crates/kernels/support/reference.rs`, which the report
+and the bench both include with `#[path]`. Outside `examples/` and `benches/`, Cargo doesn't
+make it a target, and the library never sees it. The bench now uses `MATRIXMULTIPLY` and
+the shared `check_references()` (the rigorous bound) instead of its own copy and `< 1e-3`
+check. Its cases are unchanged: Accelerate is checked but not benchmarked.
+They always run after the selected variants, including with `--variant`, because they are
+the comparison point. Rows are labelled `<name> (reference)` in stdout, `summary.md` and
+the perf-log rows; JSON results have `"reference": true|false`. Accelerate is an
+`unsafe extern "C"` `cblas_sgemm`
+(row-major, no transpose, leading dims `max(1)` as BLAS requires). `check_references`
+runs before the peaks and exits non-zero unless every reference is within
+2 × `2·k·ε·Σ|a||b|` of `naive` on 64³ (both are within the bound of the exact product).
+Checked by hand, then reverted: a transposed-B Accelerate call fails (error 1.25 vs bound
+4e-4), and so does `naive` perturbed by 1e-3. The non-macOS path was checked by swapping
+`target_os = "macos"` for `"none"` (no other targets are installed): clippy is clean and
+the report prints only the `matrixmultiply` row. `--quick` (~6.5 s): `matrixmultiply` 72–109 GFLOP/s (84%
+of peak at 512³/1024³), Accelerate 430–1590 GFLOP/s (up to ~1220% of the NEON peak). The
+Accelerate numbers stay the same with `VECLIB_MAXIMUM_THREADS=1`, so this is one AMX
+unit, not extra threads.
 
 **Verification:** standard checks; `report -- --quick`
 
 **Dependencies:** Tasks 9, 10
 
-**Files:** `examples/report.rs`
+**Files:** `examples/report.rs`, `support/reference.rs`, `benches/matmul.rs`
 
 **Scope:** Small
 
