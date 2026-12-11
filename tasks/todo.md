@@ -451,9 +451,31 @@ unit, not extra threads.
 
 **Acceptance criteria:**
 - [ ] `trace.json` opens in https://ui.perfetto.dev with one span per call and the
-      fields shown.
-- [ ] `cargo tree -p kernels -e normal` lists no `tracing` without the feature.
-- [ ] The overhead is reported in ns per call.
+      fields shown. (File checked, not yet opened in the UI; see note.)
+- [x] `cargo tree -p kernels -e normal` lists no `tracing` without the feature.
+- [x] The overhead is reported in ns per call.
+
+Implemented; left uncommitted for review. `tracing 0.1`, `tracing-subscriber 0.3` and
+`tracing-chrome 0.7` are workspace deps. `kernels` gets optional `tracing` (feature
+`trace = ["dep:tracing"]`); the other two are dev-dependencies. `DEFAULT` is now
+`&Variant`, so `matmul()` can name the variant. It enters
+`trace_span!("matmul", variant = %name, m, k, n)`. With `%`, Perfetto shows `naive`
+instead of `"naive"`. New `tests/trace.rs` (`#![cfg(feature = "trace")]`, so run it
+with `--features trace`) records spans with a small `Layer`. It checks one `matmul`
+span per call with all four fields, and that C is unchanged. It failed before the span
+was added. `examples/trace.rs` (`required-features = ["trace"]`) allocates inputs up
+front, then runs the four model shapes three times. Each pass is in an `info`-level
+`forward` span. It writes `data/kernels/trace.json` at the workspace root and prints
+the path. The file has 12 `matmul` B/E pairs inside 3 `forward` pairs, with the
+fields as `args`. It still needs opening in the Perfetto UI by hand. Without
+`--features trace`, Cargo refuses the example with a clear message. The
+`span_overhead` group times an 8×8×8 call three ways: `direct` (variant fn, no span)
+242 ns; `no_subscriber` 242 ns (disabled span ≈ 0–1 ns); `registry` 293–296 ns
+(≈ +51 ns per call). Two runs, load average ~6.6, `registry` CI ±~20 ns. The cases
+run in that order: once a subscriber has existed, the callsite's cached interest is no
+longer "never", so filter to one case to time it alone. Without `trace`,
+`cargo tree -p kernels -e normal` is empty. With it, it lists `tracing` +
+`tracing-core`, plus the `tracing-attributes` proc macro (default feature, unused).
 
 **Verification:** standard checks;
 `cargo run -p kernels --release --features trace --example trace`;

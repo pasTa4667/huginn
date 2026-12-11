@@ -44,9 +44,21 @@ pub const VARIANTS: &[Variant] = &[Variant {
 }];
 
 /// The last (fastest) registered variant; indexing in a const fails the build if the list is empty.
-const DEFAULT: MatmulFn = VARIANTS[VARIANTS.len() - 1].run;
+const DEFAULT: &Variant = &VARIANTS[VARIANTS.len() - 1];
 
 /// C = A·B with the fastest registered variant. Overwrites C; panics on a shape mismatch.
+///
+/// With feature `trace`, each call runs inside a `trace`-level `matmul` span with fields
+/// `variant`, `m`, `k` and `n`. Variants themselves never carry spans.
 pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], dims: Dims) {
-    DEFAULT(a, b, c, dims)
+    #[cfg(feature = "trace")]
+    let _span = tracing::trace_span!(
+        "matmul",
+        variant = %DEFAULT.name,
+        m = dims.m,
+        k = dims.k,
+        n = dims.n
+    )
+    .entered();
+    (DEFAULT.run)(a, b, c, dims)
 }

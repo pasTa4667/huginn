@@ -5,11 +5,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A `trace`-level span on `matmul()`; see `examples/trace.rs`.
+trace = ["dep:tracing"]
+
+[dependencies]
+tracing = { workspace = true, optional = true }
+
 [dev-dependencies]
 anyhow.workspace = true
 criterion.workspace = true
 matrixmultiply.workspace = true
 serde_json.workspace = true
+tracing-chrome.workspace = true
+tracing-subscriber.workspace = true
+
+[[example]]
+name = "trace"
+required-features = ["trace"]
 
 [[bench]]
 name = "matmul"
