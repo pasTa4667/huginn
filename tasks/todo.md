@@ -505,7 +505,25 @@ longer "never", so filter to one case to time it alone. Without `trace`,
 **Acceptance criteria:**
 - [ ] A `profiling` build shows function names in `samply`. If `samply` or
       `cargo-show-asm` isn't installed, ask Felix before installing.
-- [ ] Every README command runs as written.
+- [ ] Every README command runs as written. (All except the `samply` and `cargo asm`
+      lines; see note.)
+
+Implemented; left uncommitted for review. `[profile.profiling]` (`inherits = "release"`,
+`debug = true`) is in the root `Cargo.toml`. The profiling build has
+`kernels::matmul::naive::matmul` in its symbol table. On macOS the DWARF stays in the
+`.o` files (default `split-debuginfo = "unpacked"`), which samply should read; add
+`split-debuginfo = "packed"` (a `.dSYM`) if it shows no source lines.
+`crates/kernels/README.md` has the tool table, all commands, report flags, how to read
+the report, samply and cargo-show-asm how-tos and a noise checklist. Commands that need
+tasks not yet built are left out: `--threads` (Task 21) and `tiled` (Task 15) are
+replaced by `naive`. The asm table was checked against `naive`'s real inner loop
+(`objdump` of the profiling build): scalar `ldr s` / `fmul s` / `fadd s`, no FMA and no
+vectorisation. The root README gets a `kernels/` tree line and a short section. Every
+other README command ran as written: the three test commands, the three report commands
+(full report 15 s), trace, `--save-baseline` then `--baseline` (17 `change:` lines),
+`-- naive/256`, `span_overhead`, fmt, clippy and `cargo tree` (empty). Workspace-wide
+`cargo fmt --check` is now clean. `samply` and `cargo-show-asm` are not installed:
+waiting for Felix before `cargo install samply cargo-show-asm`.
 
 **Verification:** standard checks; README commands
 

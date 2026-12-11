@@ -6,6 +6,7 @@ Model training application with a Rust core.
 huginn/
 ├── crates/
 │   ├── tokenizer/        Pure Rust: byte-level BPE (normalize → pre-tokenize → train/encode)
+│   ├── kernels/          Pure Rust: CPU compute kernels (matmul) and their measurement tools
 │   └── huginn-core/     PyO3 bindings → Python package `huginn_core` (tokenizer today;
 │                         embedding, tensor, ... later, one submodule per crate)
 ├── src/huginn/          Python app: config, Postgres+pgvector (SQLAlchemy/Alembic), CLI, training
@@ -39,6 +40,15 @@ uv run huginn bpe train-hf --max-rows 1000 --vocab-size 8000
 uv run alembic revision --autogenerate -m "add thing"
 docker compose run --rm app huginn db check # run the app inside Docker
 ```
+
+## CPU kernels
+
+`crates/kernels` takes f32 matmul from a naive triple loop towards hardware peak and
+measures every step: a correctness suite against an f64 reference, criterion A/B
+benchmarks, a `report` scoreboard with FMA peak, bandwidth and roofline, `tracing` spans
+and profiling. It is not used by `huginn-core` yet. See the
+[crate README](crates/kernels/README.md) for commands and how to read the results, and
+[`docs/kernels/perf-log.md`](docs/kernels/perf-log.md) for the history.
 
 ## Tokenizer training artifacts
 

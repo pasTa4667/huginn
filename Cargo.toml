@@ -22,3 +22,8 @@ tracing-subscriber = "0.3"
 
 # Internal crates
 tokenizer = { path = "crates/tokenizer" }
+
+# Release codegen plus debug info, so profilers such as samply can name functions.
+[profile.profiling]
+inherits = "release"
+debug = true
