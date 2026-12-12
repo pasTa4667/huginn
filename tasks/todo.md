@@ -643,9 +643,22 @@ Edges are padded with zeros. The doc comment explains why this order lets the
 microkernel read both operands sequentially.
 
 **Acceptance criteria:**
-- [ ] Unit tests check the exact packed layout on small hand-written matrices,
+- [x] Unit tests check the exact packed layout on small hand-written matrices,
       including partial panels with zero padding.
-- [ ] Packing a sub-block (row, column and k offsets) is tested.
+- [x] Packing a sub-block (row, column and k offsets) is tested.
+
+Implemented; left uncommitted for review. `pack.rs` has `pack_a::<MR>(a, lda, rows,
+ks, out)`, `pack_b::<NR>(b, ldb, ks, cols, out)` and `packed_len(extent, tile, kc)`.
+The pack functions write only the `packed_len` prefix of `out`, so one buffer sized for
+MC × KC / KC × NC also serves edge blocks. They panic if the buffer is too short or the
+block runs past the leading dimension. RED first: 13 of 14 tests failed against
+`todo!()` stubs. The tests pack into NaN-filled buffers one float longer than needed. This
+shows the zero padding is written and nothing past the prefix changes. They cover full
+and partial panels, sub-blocks with row, column and k offsets, MR/NR larger than the
+block, empty blocks, and both panics. The module is unused outside tests until Task 18,
+so `mod pack;` carries `#[cfg_attr(not(test), expect(dead_code, ...))]`. Once `packed`
+uses the module, the unmet expectation becomes a warning and clippy's `-D warnings`
+fails, so the attribute can't be forgotten.
 
 **Verification:** standard checks
 

@@ -1,6 +1,11 @@
 //! f32 matrix multiplication: one file per variant, all behind the same signature.
 
 mod naive;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the `packed` variant from Task 18")
+)]
+mod pack;
 mod reordered;
 mod tiled;
 
