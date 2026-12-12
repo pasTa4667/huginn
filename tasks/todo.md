@@ -677,8 +677,26 @@ on the first k-block, add on later ones. The microkernel interface is a trait or
 function type, so `neon` can replace it.
 
 **Acceptance criteria:**
-- [ ] A full tile and edge tiles (rows < MR, cols < NR) match the f64 oracle.
-- [ ] Overwrite and accumulate modes are both tested.
+- [x] A full tile and edge tiles (rows < MR, cols < NR) match the f64 oracle.
+- [x] Overwrite and accumulate modes are both tested.
+
+Implemented; left uncommitted for review. The interface is a function type,
+`Microkernel = fn(a_panel, b_panel, c, ldc, rows, cols, accumulate)`. The blocking
+loops will take it together with MR/NR as const generics, so `neon` only swaps the
+function. kc is not an argument: it comes from the exact panel lengths
+(`a_panel.len() / MR`, asserted equal to `b_panel.len() / NR`). That keeps the function
+at 7 arguments, so clippy's `too_many_arguments` doesn't fire. `microkernel_scalar::<MR, NR>`
+runs kc rank-1 updates on an `[[f32; NR]; MR]` accumulator with `chunks_exact`/`zip`
+(no bounds checks), then writes back only `rows × cols`. It panics if the tile is
+larger than MR × NR or the panel depths differ. `mod packed;` has the same
+`expect(dead_code)` as `pack` until Task 18. RED first: all 7 tests failed against a
+`todo!()` stub. The `check_tile` helper takes any `Microkernel`, so Task 19 can reuse
+it for `neon`. It packs real A/B through `pack_a`/`pack_b`, so the layout contract is
+tested too. C has a NaN gap after each row and a NaN spare row. The tile is checked
+against an f64 oracle under the suite's bound, with c0 counted as an extra term when
+accumulating. Cases: 4×8 and 8×12; full, short rows, short columns, both, and 1×1 tiles;
+both modes; kc = 37, 1 and 0. Checked by hand, then reverted: ignoring `accumulate`,
+writing all NR columns, writing all MR rows and skipping step 0 each fail the tests.
 
 **Verification:** standard checks
 

@@ -6,6 +6,11 @@ mod naive;
     expect(dead_code, reason = "used by the `packed` variant from Task 18")
 )]
 mod pack;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the `packed` variant's loops arrive in Task 18")
+)]
+mod packed;
 mod reordered;
 mod tiled;
 
