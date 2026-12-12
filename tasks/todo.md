@@ -503,10 +503,9 @@ longer "never", so filter to one case to time it alone. Without `trace`,
 - **Root README.** One-paragraph pointer to the crate README.
 
 **Acceptance criteria:**
-- [ ] A `profiling` build shows function names in `samply`. If `samply` or
+- [x] A `profiling` build shows function names in `samply`. If `samply` or
       `cargo-show-asm` isn't installed, ask Felix before installing.
-- [ ] Every README command runs as written. (All except the `samply` and `cargo asm`
-      lines; see note.)
+- [x] Every README command runs as written.
 
 Implemented; left uncommitted for review. `[profile.profiling]` (`inherits = "release"`,
 `debug = true`) is in the root `Cargo.toml`. The profiling build has
@@ -522,8 +521,18 @@ vectorisation. The root README gets a `kernels/` tree line and a short section. 
 other README command ran as written: the three test commands, the three report commands
 (full report 15 s), trace, `--save-baseline` then `--baseline` (17 `change:` lines),
 `-- naive/256`, `span_overhead`, fmt, clippy and `cargo tree` (empty). Workspace-wide
-`cargo fmt --check` is now clean. `samply` and `cargo-show-asm` are not installed:
-waiting for Felix before `cargo install samply cargo-show-asm`.
+`cargo fmt --check` is now clean.
+
+Follow-up after Felix's OK: installed `samply 0.13.1` and `cargo-show-asm 0.2.65` with
+`cargo install samply cargo-show-asm`. I ran both README commands as written; for a
+headless check, `samply record` also got `--save-only --unstable-presymbolicate -o …`.
+Samples resolve to names: `read_sum` 51%, `naive::matmul` 12%, `neon_chains::<16>` 11%,
+`matrixmultiply` 4% (all threads, so the 6-thread bandwidth probe dominates). The symbol
+file includes `kernels/src/matmul/naive.rs`, so source lines resolve with the default
+`split-debuginfo`; no `.dSYM` needed. `cargo asm -p kernels --lib
+"kernels::matmul::naive::matmul"` works, and its inner loop matches the README table
+(`fmul s1, s1, s2` / `fadd s0, s0, s1`, and for `reordered`
+`fmul.4s v1, v1, v0[0]` / `fadd.4s v1, v5, v1`). No README changes needed.
 
 **Verification:** standard checks; README commands
 
@@ -587,11 +596,24 @@ three block-size sets and record each in the perf log; keep the best. Registered
 `max_size: 1024`.
 
 **Acceptance criteria:**
-- [ ] Passes the correctness suite (block sizes that don't divide the shapes are covered
+- [x] Passes the correctness suite (block sizes that don't divide the shapes are covered
       by the edge shapes).
-- [ ] Measurably faster than `reordered` at 512³ and above (criterion), or the perf log
+- [x] Measurably faster than `reordered` at 512³ and above (criterion), or the perf log
       explains why not.
-- [ ] Block-size attempts are recorded.
+- [x] Block-size attempts are recorded.
+
+Implemented; left uncommitted for review. `tiled.rs` zeroes C, then loops i-tile →
+k-tile → j-tile with `reordered`'s i-k-j loops inside a tile (per-row slices, so the
+inner loop has no bounds checks; `cargo asm` shows the same 16-wide `fmul.4s`/`fadd.4s`
+loop). RED first: `variants_are_registered_slowest_first` expected `tiled` and failed
+before registration. Debug, release (incl. 1024³) and `--features trace` suites pass;
+MB = KB = 64 is crossed by the edge sizes 65 and 127, NB = 256 by the random shapes
+≤ 300 and 1024³. Three block sets, timed side by side as temporary registry entries
+(removed again): 32 × 128 × 128, 64 × 64 × 256 and 64 × 64 × 64; kept 64 × 64 × 256.
+Criterion `reordered` → `tiled`: 256³ 28.7 → 37.6, 512³ 29.0 → 33.3, stem 28.5 → 35.6,
+mid 29.2 → 36.7, but 1024³ 29.2 → 25.5. The perf log explains 1024³: power-of-two n
+maps the B tile's rows onto 32 of 128 L1 sets (1000³ and 1040³ gain 25%), which
+packing fixes. One unexplained outlier (32 × 128 × 128 at 1040³) is noted there.
 
 **Verification:** standard checks; criterion compare; `report -- --quick`
 

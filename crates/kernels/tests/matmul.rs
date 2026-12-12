@@ -15,7 +15,7 @@ fn matmul_matches_hand_computed_product() {
 #[test]
 fn variants_are_registered_slowest_first() {
     let names: Vec<_> = VARIANTS.iter().map(|v| v.name).collect();
-    assert_eq!(names, ["naive", "reordered"]);
+    assert_eq!(names, ["naive", "reordered", "tiled"]);
 }
 
 #[test]

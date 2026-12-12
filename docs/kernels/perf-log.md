@@ -36,6 +36,7 @@ compute-bound against 1-thread DRAM bandwidth.
 |---|---|---|---|--:|--:|--:|--:|--:|--:|---|
 | 2026-12-10 | 9df57a0-dirty | naive | baseline i-j-k triple loop (unchanged since 9df57a0; only the report was dirty) | 2.8 (2.2%) | – | 4.3 | 3.0 | 3.9 | 2.8 | 20261210T115631Z-9df57a0-dirty |
 | 2026-12-11 | e3f889f-dirty | reordered | i-k-j loop order: contiguous inner loop, auto-vectorised (`fmul.4s` + `fadd.4s`, no `fmla`) | 29.6 (25.6%) | 28.6 (24.7%) | 27.7 | 29.5 | 36.2 | 18.6 | 20261211T150255Z-e3f889f-dirty |
+| 2026-12-12 | 070c0e0-dirty | tiled | cache blocking, MB × KB × NB = 64 × 64 × 256 (64 KiB B tile in L1); faster except at power-of-two n | 33.8 (26.2%) | 25.8 (20.0%) | 34.5 | 36.8 | 36.8 | 21.1 | 20261212T100320Z-070c0e0-dirty |
 
 `naive` stops at 512³ (`max_size`), so it has no 1024³ entry.
 
@@ -53,3 +54,39 @@ half the FMA peak even in theory. 128³ and `pointwise` (n = 128–196) are fast
 the C row and B stay in L1. `deep` (n = 49) is slowest: 48 columns go through the
 16-wide loop, the last one through the scalar tail, and the per-p loop overhead is
 large relative to 49 elements.
+
+**`tiled`** (`-dirty` = the uncommitted variant itself; that run measured 129.2 GFLOP/s
+peak, so against the 126.4 above it is 26.7% at 512³ and 20.4% at 1024³). Same inner
+loop as `reordered` (checked with `cargo asm`), run over MB × KB × NB tiles in the order
+i-tile → k-tile → j-tile, so a B tile is loaded into L1 once and used by MB rows.
+Three block-size sets were tried, all with ~64 KiB B tiles except the last. GFLOP/s,
+scratch timing (`quick` config, load average ~3), `reordered` alongside for reference:
+
+| MB × KB × NB | B tile | 512³ | 520³ | 1000³ | 1024³ | 1040³ |
+|---|--:|--:|--:|--:|--:|--:|
+| `reordered` | – | 28.6–30.4 | 28.5–29.4 | 28.6–29.7 | 29.7–29.9 | 29.2–29.6 |
+| 32 × 128 × 128 | 64 KiB | 27.8–28.4 | 31.3–33.1 | 32.4–32.8 | 24.4–24.6 | 18.9–19.2 |
+| **64 × 64 × 256** (kept) | 64 KiB | 33.7–34.2 | 34.2–35.1 | 37.3–37.6 | 26.0–26.6 | 36.2–36.5 |
+| 64 × 64 × 64 | 16 KiB | 23.3–24.1 | 24.3–25.6 | 25.2–25.8 | 20.8–20.9 | 25.4–26.1 |
+
+On the model shapes (`report --quick`) 64 × 64 × 256 beat or tied the other sets: stem
+36.0 / 35.7 / 26.2, mid 37.1 / 37.1 / 25.2, pointwise 37.6 / 33.0 / 23.7, deep 21.7 /
+21.3 / 20.2 (kept / 32 × 128 × 128 / 64 × 64 × 64). Criterion, `reordered` → `tiled` in the same run (median
+Gelem/s): 64³ 26.5 → 25.3, 128³ 37.7 → 36.5, 256³ 28.7 → 37.6, 512³ 29.0 → 33.3,
+1024³ 29.2 → 25.5; stem 28.5 → 35.6, mid 29.2 → 36.7, pointwise 36.9 → 36.3, deep
+19.0 → 21.0.
+
+Why it isn't faster at 1024³: set conflicts. A B tile is KB rows of NB floats, 4n bytes
+apart. With 128-byte lines (`hw.cachelinesize`) and assuming 8 ways (128 sets), a
+power-of-two n maps those rows onto few sets. Counting lines per set for one tile: at
+n = 1024 the kept tile's 512 lines land in 32 sets, 256 of them over the 8 ways; the
+128 × 128 tile lands in 16 sets (also 32 sets at n = 512, which is why it loses there
+too). At n = 520, 1000 or 1040 every tile spreads over all 128 sets with no overflow, and
+tiling wins by 15–30%. The model doesn't explain 32 × 128 × 128 at 1040³ (19 GFLOP/s,
+no predicted conflicts, reproducible); not investigated further. The fix is to copy
+each tile into a contiguous buffer, which is `packed` (Tasks 16–18).
+
+The ceiling is otherwise unchanged: tiling removes B's L2 misses (64 reuses per L2 load
+instead of 1), but the C row is still loaded and stored for every p and the loop is still
+`fmul` + `fadd`, so it tops out around 37 GFLOP/s (~29%). Shapes that already fit L1
+(64³, 128³, `pointwise`) gain nothing and lose a little to the extra loop overhead.

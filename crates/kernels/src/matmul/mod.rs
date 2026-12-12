@@ -2,6 +2,7 @@
 
 mod naive;
 mod reordered;
+mod tiled;
 
 /// Matrix dimensions: A is m×k, B is k×n, C is m×n; all row-major and contiguous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,12 @@ pub const VARIANTS: &[Variant] = &[
     Variant {
         name: "reordered",
         run: reordered::matmul,
+        max_size: 1024,
+        threaded: false,
+    },
+    Variant {
+        name: "tiled",
+        run: tiled::matmul,
         max_size: 1024,
         threaded: false,
     },
