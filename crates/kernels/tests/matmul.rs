@@ -15,7 +15,7 @@ fn matmul_matches_hand_computed_product() {
 #[test]
 fn variants_are_registered_slowest_first() {
     let names: Vec<_> = VARIANTS.iter().map(|v| v.name).collect();
-    assert_eq!(names, ["naive", "reordered", "tiled"]);
+    assert_eq!(names, ["naive", "reordered", "tiled", "packed"]);
 }
 
 #[test]
@@ -171,6 +171,28 @@ fn every_variant_matches_reference_on_random_shapes() {
         for &d in &shapes {
             check(variant, d, seed_for(d));
         }
+    }
+}
+
+#[test]
+fn packed_matches_reference_across_block_boundaries() {
+    let packed = VARIANTS.iter().find(|v| v.name == "packed").unwrap();
+    // MC = KC = 128, NC = 1024: full blocks, a short last block in every
+    // dimension, and three k-blocks to exercise repeated accumulation.
+    for d in [
+        Dims {
+            m: 128,
+            k: 128,
+            n: 1024,
+        },
+        Dims {
+            m: 129,
+            k: 129,
+            n: 1025,
+        },
+        Dims { m: 5, k: 257, n: 9 },
+    ] {
+        check(packed, d, seed_for(d));
     }
 }
 

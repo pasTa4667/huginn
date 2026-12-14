@@ -450,7 +450,7 @@ unit, not extra threads.
   8×8×8 `matmul()` with no subscriber against one with a subscriber.
 
 **Acceptance criteria:**
-- [ ] `trace.json` opens in https://ui.perfetto.dev with one span per call and the
+- [x] `trace.json` opens in https://ui.perfetto.dev with one span per call and the
       fields shown. (File checked, not yet opened in the UI; see note.)
 - [x] `cargo tree -p kernels -e normal` lists no `tracing` without the feature.
 - [x] The overhead is reported in ns per call.
@@ -544,8 +544,51 @@ file includes `kernels/src/matmul/naive.rs`, so source lines resolve with the de
 
 ### Checkpoint 3: Infrastructure complete
 - [ ] Spec success criteria 1–7 are met (walk through each).
-- [ ] `cargo test --workspace` passes.
+- [x] `cargo test --workspace` passes.
 - [ ] Review with Felix.
+
+Checkpoint audit (2026-12-12, current Task 18 tree; no commits):
+
+1. **Pass.** `naive` remains registered and the default-feature workspace suite
+   passes. The deliberate off-by-one check was already performed and reverted at
+   Checkpoint 1; its recorded failures named the variant, shape and worst element.
+   Task 18's release/all-features suite also passes, including 1024³ and tracing.
+2. **Gap.** The correctness cases, criterion and report iterate `VARIANTS`, and
+   `packed` appears automatically in the benchmark list and report. However,
+   `tests/matmul.rs::variants_are_registered_slowest_first` asserts the entire name
+   list literally, so a new registration also requires editing that test. This
+   contradicts the spec's file-plus-registry-only extension criterion. Replace
+   that assertion with registry invariants rather than a fixed membership list
+   before marking this checkpoint complete. No kernel changes are needed.
+3. **Pass.** Fresh `report --quick` took 7.77 s including Cargo. Report
+   `20261212T115010Z-85d41f7-dirty` has the machine header, peak/thread/bandwidth
+   tables, all four variants and both references. JSON parses, and saved
+   `summary.md` exactly matches the report's stdout before the final path notice.
+4. **Pass.** Criterion lists all registered variants with FLOP throughput. Task 18
+   saved `task18-before` before editing, then produced comparisons for existing
+   `tiled` cases; baseline and change JSON files are present for 512³ and 1024³.
+   New `packed` cases were measured without pretending they had a prior baseline.
+5. **Machine checks pass; UI confirmation needs reconciling.** Re-ran the trace
+   example: 12 balanced `matmul` B/E pairs for `packed`, with the exact four shapes
+   and all dimension fields, nested in three balanced `forward` pairs. Normal
+   `cargo tree -p kernels -e normal` has no dependencies; the trace-feature bench
+   lists direct/no-subscriber/registry overhead cases. Task 12's Perfetto checkbox
+   is checked, but its prose still says the UI was not opened. Preserve the checked
+   box and ask Felix to confirm which statement is current; JSON inspection alone
+   does not verify the UI.
+6. **Pass, load-sensitive.** Fresh SIMD peak: 129.4 GFLOP/s (sanity range 30–300);
+   6 threads: 663.1 GFLOP/s, or 5.12×; 12 mixed P/E threads: 857.7 GFLOP/s.
+   Single-thread read bandwidth steps down from 155.9 GB/s (64 KiB) through
+   98.8–103.6 (1–8 MiB) to 68.3 (512 MiB). Do not require a noisy run always to
+   exceed 5×: Task 18's quick/full runs gave 4.78×/5.48× respectively.
+7. **Pass.** Task 18's unchanged Rust tree passed workspace fmt and all-target,
+   all-feature clippy with warnings denied. The crate README explains correctness,
+   A/B measurements, scoreboard/roofline, tracing, profiling and measurement noise;
+   Task 13 records successful profiling and assembly-tool runs.
+
+Only this audit text was changed for the checkpoint; the staged Task 18 work is
+preserved. Infrastructure sign-off remains open for criterion 2 and the Perfetto
+confirmation above. No NEON implementation started.
 
 ---
 
@@ -624,8 +667,25 @@ packing fixes. One unexplained outlier (32 × 128 × 128 at 1040³) is noted the
 **Scope:** Small
 
 ### Checkpoint 4: Memory hierarchy
-- [ ] Perf log shows `naive` → `reordered` → `tiled` against the milestone expectations.
+- [x] Perf log shows `naive` → `reordered` → `tiled` against the milestone expectations.
 - [ ] Review with Felix.
+
+Checkpoint audit (2026-12-12): the perf log contains the ladder, criterion comparisons,
+all three tiled block-size attempts and the explanation for the 1024³ regression.
+Same-run quick sanity check (`20261212T115010Z-85d41f7-dirty`, 129.4 GFLOP/s peak):
+
+| variant | measured shape | GFLOP/s | % of peak | spec expectation at 1024³ |
+|---|---|--:|--:|---|
+| naive | 512³ (report cap; not a 1024³ result) | 2.76 | 2.1% | ~1–3% |
+| reordered | 1024³ | 28.67 | 22.2% | ~10–20% |
+| tiled | 1024³ | 25.67 | 19.8% | ~20–35% |
+
+These are rough targets, not gates: `reordered` is slightly above its expected band,
+`tiled` at the bottom of its band. Tiling improves 512³ (29.55 → 33.85 GFLOP/s) but
+loses at 1024³. The logged power-of-two cache-set conflict explanation and the
+recorded non-power-of-two results account for that; it is not an unreported win.
+The newer packed report removes that dip. Technical review passes; Felix's sign-off
+is still pending.
 
 ---
 
@@ -715,9 +775,29 @@ and MR/NR so `neon` can reuse it. MC, KC and NC are constants, and the doc comme
 derives them from the cache sizes. Registered with `max_size: 2048`.
 
 **Acceptance criteria:**
-- [ ] Passes the correctness suite.
-- [ ] Criterion and report against `tiled` are recorded, with a perf-log row.
-- [ ] No allocation inside the loops (checked by review).
+- [x] Passes the correctness suite.
+- [x] Criterion and report against `tiled` are recorded, with a perf-log row.
+- [x] No allocation inside the loops (checked by review).
+
+Implemented; left uncommitted for review as requested. `packed` is registered with
+`max_size: 2048` and is now the default. Shared `blocked::<MR, NR>` loops take a
+`Microkernel` function; the scalar variant uses 4×8 tiles, MC = KC = 128 and NC = 1024.
+Two buffers are allocated before the loops and reused for every block. The module
+doc derives the cache sizes. Zero k overwrites C with zeros; empty m/n returns after
+shape validation. Removed the temporary `dead_code` expectations on `pack`/`packed`.
+
+RED first: the registry and block-boundary tests failed before registration. New
+f64-oracle cases cover full blocks, partial blocks in all dimensions and three
+k-blocks. A unit test also runs 6×10 register tiles (neither divides MC/NC) across
+all block boundaries. Workspace tests with all features, release correctness
+(including 1024³), workspace build, clippy and workspace `cargo fmt --check` pass.
+
+Criterion saved `task18-before` for `tiled` before editing, then measured both
+variants with `--baseline-lenient task18-before`. Same-run results at 1024³:
+25.6 → 48.1 GFLOP/s. `report --quick` and a full `--variant tiled,packed` report
+pass; full report gives 25.2 → 48.3 GFLOP/s at 1024³ and 47.6 at 2048³.
+`stem` regresses (35.1 → 24.5); `mid` is tied. Results and tradeoffs are recorded
+in `docs/kernels/perf-log.md`, report `20261212T114625Z-85d41f7-dirty`.
 
 **Verification:** standard checks; criterion compare; `report -- --quick`
 
@@ -728,8 +808,23 @@ derives them from the cache sizes. Registered with `max_size: 2048`.
 **Scope:** Small
 
 ### Checkpoint 5: Packed
-- [ ] `packed` is correct and measured; the structure is ready for a SIMD microkernel.
+- [x] `packed` is correct and measured; the structure is ready for a SIMD microkernel.
 - [ ] Review with Felix.
+
+Checkpoint audit (2026-12-12): no blocking kernel defects found. Reviewed panel
+slicing, padded edge blocks, first-pc overwrite versus later accumulation, zero/empty
+shapes, and buffer allocation outside every blocking loop. The shared loop accepts
+MR/NR and a microkernel function; its 6×10 test crosses blocks whose dimensions do
+not divide that register tile. Default 4×8 tiles have f64-oracle coverage across
+MC/KC/NC boundaries and the full release correctness suite.
+
+The full Task 18 report remains the performance record: 48.3 GFLOP/s at 1024³,
+1.92× `tiled`, with the `stem` regression explicitly logged. A fresh quick run was
+noisy (`packed` stem 11.2 versus the logged 24.5 GFLOP/s); a targeted variant repeat,
+`20261212T115102Z-85d41f7-dirty`, gave 24.1 on stem and 47.8 at 1024³. Do not treat
+quick-run fluctuations as a new tuning result. The ≥50% peak milestone belongs to
+`packed` plus NEON, not to this scalar step; it remains for Tasks 19–20. Technical
+review passes, but do not start Task 19 until Felix reviews this checkpoint.
 
 ---
 

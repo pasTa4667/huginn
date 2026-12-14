@@ -1,15 +1,7 @@
 //! f32 matrix multiplication: one file per variant, all behind the same signature.
 
 mod naive;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the `packed` variant from Task 18")
-)]
 mod pack;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the `packed` variant's loops arrive in Task 18")
-)]
 mod packed;
 mod reordered;
 mod tiled;
@@ -65,6 +57,12 @@ pub const VARIANTS: &[Variant] = &[
         name: "tiled",
         run: tiled::matmul,
         max_size: 1024,
+        threaded: false,
+    },
+    Variant {
+        name: "packed",
+        run: packed::matmul,
+        max_size: 2048,
         threaded: false,
     },
 ];

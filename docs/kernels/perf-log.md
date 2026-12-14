@@ -37,6 +37,7 @@ compute-bound against 1-thread DRAM bandwidth.
 | 2026-12-10 | 9df57a0-dirty | naive | baseline i-j-k triple loop (unchanged since 9df57a0; only the report was dirty) | 2.8 (2.2%) | – | 4.3 | 3.0 | 3.9 | 2.8 | 20261210T115631Z-9df57a0-dirty |
 | 2026-12-11 | e3f889f-dirty | reordered | i-k-j loop order: contiguous inner loop, auto-vectorised (`fmul.4s` + `fadd.4s`, no `fmla`) | 29.6 (25.6%) | 28.6 (24.7%) | 27.7 | 29.5 | 36.2 | 18.6 | 20261211T150255Z-e3f889f-dirty |
 | 2026-12-12 | 070c0e0-dirty | tiled | cache blocking, MB × KB × NB = 64 × 64 × 256 (64 KiB B tile in L1); faster except at power-of-two n | 33.8 (26.2%) | 25.8 (20.0%) | 34.5 | 36.8 | 36.8 | 21.1 | 20261212T100320Z-070c0e0-dirty |
+| 2026-12-12 | 85d41f7-dirty | packed | BLIS loops, MC × KC × NC = 128 × 128 × 1024, scalar 4×8 register tile; packing included | 49.0 (42.4%) | 48.3 (41.8%) | 24.5 | 35.5 | 39.9 | 36.6 | 20261212T114625Z-85d41f7-dirty |
 
 `naive` stops at 512³ (`max_size`), so it has no 1024³ entry.
 
@@ -90,3 +91,33 @@ The ceiling is otherwise unchanged: tiling removes B's L2 misses (64 reuses per 
 instead of 1), but the C row is still loaded and stored for every p and the loop is still
 `fmul` + `fadd`, so it tops out around 37 GFLOP/s (~29%). Shapes that already fit L1
 (64³, 128³, `pointwise`) gain nothing and lose a little to the extra loop overhead.
+
+**`packed`** (`-dirty` = the uncommitted blocking loops and registry entry). Uses the
+existing scalar 4×8 microkernel, with MC × KC × NC = 128 × 128 × 1024: packed A
+is at most 64 KiB, a B micro-panel is 4 KiB, and the packed B block is 512 KiB.
+There are two allocations per nonempty call, both before the five loops; packing and
+allocation are included in every timing. The loops take MR/NR and a microkernel
+function, ready for NEON. No SIMD-specific kernel or block-size tuning in this step.
+
+Criterion baseline saved before editing, then compared with both variants:
+
+```sh
+cargo bench -p kernels --bench matmul -- 'tiled/' --save-baseline task18-before
+cargo bench -p kernels --bench matmul -- '(tiled|packed)/' --baseline-lenient task18-before
+```
+
+The lenient comparison checks existing `tiled` cases against the saved baseline and
+measures new `packed` cases without a historical baseline. Same-run point estimates
+(GFLOP/s), `tiled` → `packed`: 64³ 26.2 → 37.3, 128³ 36.7 → 42.6,
+256³ 37.2 → 47.2, 512³ 33.1 → 47.7, 1024³ 25.6 → 48.1; stem 34.3 → 23.7,
+mid 35.8 → 34.8, pointwise 35.5 → 40.0, deep 20.2 → 37.0. The unchanged
+`tiled` moved by up to ~10% from the saved baseline, so use the same-run comparison
+rather than attributing baseline drift to this change.
+
+`report --quick` passes. The full `--variant tiled,packed` report above measures a
+115.4 GFLOP/s peak: `packed` reaches 48.3 GFLOP/s at 1024³ (1.92× `tiled`,
+41.8% of that run's peak; 38.2% of the 126.4 GFLOP/s reference peak above), and
+47.6 GFLOP/s at 2048³. The power-of-two slowdown is gone. It is not a universal win:
+`stem` falls from 35.1 to 24.5 GFLOP/s, consistent with packing overhead on its short
+k = 27 and little reuse across m = 16 rows; `mid` is essentially tied. These
+regressions are retained and recorded, not hidden behind shape-specific dispatch.

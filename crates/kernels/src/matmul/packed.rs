@@ -1,5 +1,4 @@
-//! Packed BLIS-style variant. So far: the microkernel interface and its scalar version;
-//! the blocking loops that call it follow in Task 18.
+//! Packed BLIS-style variant: five blocking loops around a register-tiled microkernel.
 //!
 //! The microkernel computes one MR × NR tile of C from an MR-row panel of packed A and an
 //! NR-column panel of packed B (layouts in `pack`). It keeps the whole tile in an
@@ -16,6 +15,79 @@
 //! The kernel overwrites C on the first k-block and adds to it on later ones (when kc < k
 //! the blocking loops split k into several blocks). Overwriting on the first block means
 //! C never has to be zeroed up front.
+//!
+//! Cache blocks target the M3 Pro P-core's 128 KiB L1d and 16 MiB L2:
+//! MC × KC × 4 = 64 KiB of packed A plus KC × NR × 4 = 4 KiB of B per
+//! micro-panel fits comfortably in L1, with room for C. KC × NC × 4 = 512 KiB
+//! of packed B, reused across all MC-row blocks, fits in L2 alongside the A block
+//! and MC × NC × 4 = 512 KiB C block.
+
+use super::Dims;
+use super::pack::{pack_a, pack_b, packed_len};
+
+// Register tile for the scalar kernel; NEON can supply a different tile and kernel.
+const MR: usize = 4;
+const NR: usize = 8;
+
+const MC: usize = 128;
+const KC: usize = 128;
+const NC: usize = 1024;
+
+pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], d: Dims) {
+    blocked::<MR, NR>(a, b, c, d, microkernel_scalar::<MR, NR>);
+}
+
+/// Shared jc → pc → ic → jr → ir loops. A new microkernel supplies its MR/NR and
+/// function; packing, block sizes and edge handling stay the same.
+///
+/// Both pack buffers are allocated once per call, before any blocking loop. Only the
+/// active packed prefixes are read, so edge blocks reuse the same storage.
+pub(super) fn blocked<const MR: usize, const NR: usize>(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    d: Dims,
+    kernel: Microkernel,
+) {
+    d.check(a, b, c);
+    let Dims { m, k, n } = d;
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        c.fill(0.0);
+        return;
+    }
+    let mut ap = vec![0.0; packed_len(m.min(MC), MR, k.min(KC))];
+    let mut bp = vec![0.0; packed_len(n.min(NC), NR, k.min(KC))];
+
+    for jc in (0..n).step_by(NC) {
+        let nc = (n - jc).min(NC);
+        for pc in (0..k).step_by(KC) {
+            let kc = (k - pc).min(KC);
+            pack_b::<NR>(b, n, pc..pc + kc, jc..jc + nc, &mut bp);
+            for ic in (0..m).step_by(MC) {
+                let mc = (m - ic).min(MC);
+                pack_a::<MR>(a, k, ic..ic + mc, pc..pc + kc, &mut ap);
+                for jr in (0..nc).step_by(NR) {
+                    let b_panel = &bp[jr * kc..(jr + NR) * kc];
+                    for ir in (0..mc).step_by(MR) {
+                        let a_panel = &ap[ir * kc..(ir + MR) * kc];
+                        kernel(
+                            a_panel,
+                            b_panel,
+                            &mut c[(ic + ir) * n + jc + jr..],
+                            n,
+                            (mc - ir).min(MR),
+                            (nc - jr).min(NR),
+                            pc != 0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Computes one tile of C from a packed A panel and a packed B panel.
 ///
@@ -153,6 +225,22 @@ mod tests {
         ] {
             check_tile::<MR, NR>(kernel, rows, kc, cols, accumulate);
         }
+    }
+
+    #[test]
+    fn blocking_supports_a_different_register_tile() {
+        // Neither MC nor NC is a multiple of this tile. Each block needs padding,
+        // and all five loops must still cover every output exactly once per pc.
+        let d = Dims {
+            m: MC + 1,
+            k: KC + 1,
+            n: NC + 1,
+        };
+        let a = vec![1.0; d.m * d.k];
+        let b = vec![1.0; d.k * d.n];
+        let mut c = vec![f32::NAN; d.m * d.n];
+        blocked::<6, 10>(&a, &b, &mut c, d, microkernel_scalar::<6, 10>);
+        assert!(c.iter().all(|&value| value == d.k as f32));
     }
 
     #[test]
