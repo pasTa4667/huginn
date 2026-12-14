@@ -1,7 +1,8 @@
 //! NEON variant: the `packed` blocking loops with an 8 × 12 FMA microkernel.
 //!
-//! Only the microkernel is new. Packing, cache blocking and the overwrite-then-accumulate
-//! protocol are `packed`'s, so this file is all the aarch64-specific code.
+//! Only the microkernel and the block sizes are new. Packing, the blocking loops and the
+//! overwrite-then-accumulate protocol are `packed`'s, so this file is all the
+//! aarch64-specific code.
 //!
 //! **Register budget.** aarch64 has 32 128-bit vector registers. The 8 × 12 tile of C
 //! is 8 rows × 3 vectors = 24 `float32x4_t` accumulators. Each step p loads the A column
@@ -21,13 +22,29 @@
 //! **Edges.** Full tiles are stored straight to C. Partial tiles (the last rows or
 //! columns of a block) go through an 8 × 12 tile on the stack, then `write_tile` copies
 //! out the valid corner, the same code the scalar kernel uses.
+//!
+//! **Block sizes** (tuned in Task 20; every attempt is in `docs/kernels/perf-log.md`).
+//! - KC = 1024. A tile finishes kc FMA steps, then loads, adds and stores its 24 C
+//!   vectors once per k-block. At KC = 128 that write-back came every 128 steps
+//!   (~770 cycles), so it cost a few percent; KC = 1024 amortises it 8× better. The
+//!   B micro-panel (KC × NR × 4 = 48 KiB) and one A micro-panel (KC × MR × 4 = 32 KiB)
+//!   still fit the 128 KiB L1d together.
+//! - MC = 128. The packed A block (MC × KC × 4 = 512 KiB) lives in L2. 64 and 256
+//!   measured the same.
+//! - NC = 2040 = 170 × NR. A full block has no edge tiles, and every n up to 2040 is a
+//!   single block, so A is packed once per k-block. (NC = 1020 split n = 1024 into
+//!   1020 + 4 and packed A a second time for a 4-column sliver.) The packed B block
+//!   (KC × NC × 4 ≈ 8 MiB) fills half of the shared 16 MiB L2.
+//!
+//! Unrolling the k loop by 2 or 4 and aligning the pack buffers to 128-byte lines or
+//! 16 KiB pages made no measurable difference, so neither is done.
 
 use std::arch::aarch64::{
     float32x4_t, vaddq_f32, vdupq_n_f32, vfmaq_laneq_f32, vld1q_f32, vst1q_f32,
 };
 
 use super::Dims;
-use super::packed::{blocked, write_tile};
+use super::packed::{Blocks, blocked, write_tile};
 
 const MR: usize = 8;
 const NR: usize = 12;
@@ -42,8 +59,15 @@ const _: () = assert!(cfg!(target_feature = "neon"));
 /// Accumulators: `acc[i][j]` holds row i, columns `4j .. 4j + 4` of the tile.
 type Tile = [[float32x4_t; NR / LANES]; MR];
 
+/// Cache block sizes; derived in the module doc.
+const BLOCKS: Blocks = Blocks {
+    mc: 128,
+    kc: 1024,
+    nc: 2040,
+};
+
 pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], d: Dims) {
-    blocked::<MR, NR>(a, b, c, d, microkernel);
+    blocked::<MR, NR>(a, b, c, d, BLOCKS, microkernel);
 }
 
 /// `packed::Microkernel` for an 8 × 12 tile; same contract as `microkernel_scalar`.

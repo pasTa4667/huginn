@@ -39,6 +39,7 @@ compute-bound against 1-thread DRAM bandwidth.
 | 2026-12-12 | 070c0e0-dirty | tiled | cache blocking, MB × KB × NB = 64 × 64 × 256 (64 KiB B tile in L1); faster except at power-of-two n | 33.8 (26.2%) | 25.8 (20.0%) | 34.5 | 36.8 | 36.8 | 21.1 | 20261212T100320Z-070c0e0-dirty |
 | 2026-12-12 | 85d41f7-dirty | packed | BLIS loops, MC × KC × NC = 128 × 128 × 1024, scalar 4×8 register tile; packing included | 49.0 (42.4%) | 48.3 (41.8%) | 24.5 | 35.5 | 39.9 | 36.6 | 20261212T114625Z-85d41f7-dirty |
 | 2026-12-12 | 85d41f7-dirty | neon | `packed` loops (same MC × KC × NC) with an 8×12 NEON microkernel: 24 `fmla.4s` accumulators, untuned | 101.6 (78.4%) | 107.9 (83.3%) | 48.5 | 68.6 | 82.3 | 65.5 | 20261212T122301Z-85d41f7-dirty |
+| 2026-12-14 | 2d811ce-dirty | neon | tuned blocks MC × KC × NC = 128 × 1024 × 2040 (was 128 × 128 × 1024); k-unroll and buffer alignment tried, no effect | 103.5 (79.8%) | 110.3 (85.1%) | 49.7 | 69.9 | 81.7 | 66.3 | 20261214T142520Z-2d811ce-dirty |
 
 `naive` stops at 512³ (`max_size`), so it has no 1024³ entry.
 
@@ -145,3 +146,79 @@ Likely causes, not yet tested: stem has k = 27, so each tile does only 27 FMA st
 per load and store of C, and each packed B block is reused by only 16 rows of A. deep
 has n = 49, so one of its five 12-column tile columns is an edge tile through the
 stack path. Task 20 tunes from here.
+
+**`neon` tuning** (Task 20; `-dirty` = the uncommitted tuning). Each attempt is one
+change against the Task 19 kernel. Screening used a scratch interleaved A/B harness
+(not committed): the candidates run round-robin, 15 rounds of 40 ms bursts, best call
+per burst, median over rounds. At load average 5–8 it repeats to about ±1–2%, where
+plain back-to-back runs drifted by up to 10%. Kept changes were then confirmed with
+criterion, old and new in the same run.
+
+Baseline saved before any change:
+
+```sh
+cargo bench -p kernels --bench matmul -- '/(neon|matrixmultiply)/' --save-baseline task20-before
+```
+
+1. **KC** (MC = 128, NC = 1020), GFLOP/s, scratch harness:
+
+   | KC | 256³ | 512³ | 1024³ | 2048³ | stem | mid | deep |
+   |--:|--:|--:|--:|--:|--:|--:|--:|
+   | 128 (Task 19) | 98.5 | 105.5 | 106.8 | 103.6 | 49.6 | 69.4 | 66.4 |
+   | 256 | 100.5 | 108.4 | 105.9 | 102.5 | 50.2 | 72.2 | 67.4 |
+   | 512 | 100.4 | 110.6 | 108.1 | 107.3 | 50.1 | 71.2 | 67.3 |
+   | 768 | 100.3 | 110.8 | 108.2 | 110.8 | 50.2 | 71.1 | 68.0 |
+   | **1024** (kept) | 100.4 | 110.3 | 109.0 | 113.1 | 50.3 | 72.1 | 68.6 |
+
+   Kept. A tile loads, adds and stores its 24 C vectors once per k-block. At KC = 128
+   that happens every 128 FMA steps (~770 cycles), which is a few percent; KC = 1024
+   amortises it 8× better. The B micro-panel (48 KiB) and an A micro-panel (32 KiB)
+   still fit L1 together. 64³, 128³ and `pointwise` have k ≤ 128 and don't change.
+2. **MC** at KC = 1024 (NC = 1020): 64 / 128 / 256 gave 109.6 / 109.8 / 109.5 at
+   1024³ and 110.5 / 110.9 / 110.8 at 2048³, with the model shapes within 1%. MC = 96
+   at KC = 512 was also the same. No effect, so MC stays 128 (512 KiB packed A in L2).
+3. **NC** at KC = 1024 (MC = 128): 510 / 1020 / 2040 gave 108.7 / 109.8 / 111.9 at
+   1024³ and 109.9 / 110.9 / 111.3 at 2048³. 510 also lost 4% at 512³ and 3% on mid.
+   **2040** (kept, 170 × NR). Any n up to 2040 is then a single jc block. With NC = 1020,
+   n = 1024 split into 1020 + 4 columns and A was packed a second time for the 4-column
+   sliver. The packed B block is ~8 MiB, half the shared L2.
+4. **Unroll the k loop by 2 and by 4** (inner `for u in 0..U` over a `chunks_exact(MR·U)`
+   block plus a remainder loop). `cargo asm` confirmed 48 and 96 `fmla` per iteration.
+   U = 1 / 2 / 4: 1024³ 112.6 / 111.1 / 111.3, 2048³ 112.5 / 111.6 / 111.3,
+   512³ 111.1 / 107.7 / 107.8, mid 71.8 / 73.4 / 72.2. No gain, so it was **reverted**.
+   The loop is 24 `fmla` + 3 loads + 3 loop instructions; on the M3's wide front end the
+   loop overhead fits in issue slots the FMA pipes leave free anyway.
+5. **Pack-buffer alignment** (start of packed A and B at the allocator's address /
+   128-byte line / 16 KiB page / deliberately 4 bytes past a line): 1024³ 113.2 /
+   113.8 / 114.2 / 113.6, 512³ 111.0 / 111.1 / 111.1 / 108.3. Two reruns of 64³, 512³
+   and `pointwise` stayed within ±1.5% in random order. A one-off `pointwise` 91.5 for
+   128-byte alignment didn't reproduce (86.2, 86.3). Even misaligned loads cost nothing
+   measurable: the panels are read sequentially and the prefetcher keeps them in L1.
+   **Reverted.**
+
+Criterion, same run (`--baseline-lenient task20-before`, load average ~3–5), Task 19
+blocks (temporary `neon_base`) → tuned `neon`: 256³ 94.2 → 97.0, 512³ 103.6 → 107.7,
+1024³ 105.4 → 110.9; stem 48.1 → 48.7, mid 67.1 → 69.8, deep 64.4 → 66.4; 64³, 128³ and
+pointwise tied. Against the saved baseline `neon` showed +16% at 1024³, but
+`matrixmultiply` also moved +12% because the machine was quieter, so only the
+same-run numbers count.
+
+The full `--variant packed,neon` report above (129.7 GFLOP/s peak, load average ~3.5):
+`neon` reaches 110.3 GFLOP/s at 1024³, **85.1% of single-thread peak**: above the
+≥ 50% target and the 75% stretch. That is 97% of `matrixmultiply` in the same run
+(113.2, 87.3%). At 2048³ `neon` is ahead, 111.1 vs 105.6. The model shapes still trail
+`matrixmultiply` by 15–30% (stem 49.7 vs 76.0, mid 69.9 vs 97.3, pointwise 81.7 vs
+97.3, deep 66.3 vs 78.8). Block sizes don't help there. The likely causes are per-call
+overhead: zeroed allocation and packing of both operands even when one fits in cache,
+and edge tiles through the stack path (deep: n = 49). None of these were in this task's
+scope.
+
+**Regression caught on the way.** `blocked` now takes its block sizes as an argument, so
+`packed` and `neon` can use different ones. After that change the release build of
+`packed::matmul` inlined the scalar microkernel without vectorising it, and `packed`
+fell from 48 to 11.8 GFLOP/s. The `cargo asm --lib` build still looked vectorised; the
+example binary didn't (probably a different codegen-unit split; not investigated
+further). `microkernel_scalar` is now `#[inline(never)]`. Compiled on its own, it is
+vectorised in both builds. `packed` is back at
+48.4 at 1024³ in the report above. The NEON microkernel uses intrinsics, so it doesn't
+depend on the auto-vectoriser; it was already compiled as a separate function.

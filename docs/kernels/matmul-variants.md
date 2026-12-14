@@ -275,6 +275,8 @@ each step p:       load 8 floats from A panel, 12 from B panel
 
 Same **pack** layout idea; tile lives in **vector registers** for all **kc** steps, then stores once (full tiles straight to **C**; partial tiles via a stack buffer + `write_tile`).
 
+**Tuned block sizes (`neon.rs`):** MC=128, **KC=1024**, **NC=2040** (= 170 × NR). A longer **KC** means the 24 **C** vectors are loaded, added and stored once per 1024 FMA steps instead of once per 128. With **NC** ≥ 1024, n = 1024 is a single block. The tuning history is in `perf-log.md`.
+
 ---
 
 ## Side-by-side: innermost work for one output row

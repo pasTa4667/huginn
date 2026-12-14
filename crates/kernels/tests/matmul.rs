@@ -194,9 +194,10 @@ fn every_variant_matches_reference_on_random_shapes() {
 
 #[test]
 fn packed_loops_match_reference_across_block_boundaries() {
-    // Every variant built on the packed loops (MC = KC = 128, NC = 1024): full blocks,
-    // a short last block in every dimension, and three k-blocks to exercise repeated
-    // accumulation.
+    // Every variant built on the packed loops: full blocks, a short last block in every
+    // dimension, and three k-blocks to exercise repeated accumulation. `packed` uses
+    // MC × KC × NC = 128 × 128 × 1024, `neon` 128 × 1024 × 2040; each shape is
+    // small in the dimensions it doesn't test, so debug runs stay fast.
     let blocked: Vec<_> = VARIANTS
         .iter()
         .filter(|v| ["packed", "neon"].contains(&v.name))
@@ -214,6 +215,22 @@ fn packed_loops_match_reference_across_block_boundaries() {
             n: 1025,
         },
         Dims { m: 5, k: 257, n: 9 },
+        // neon: short last block in k, then three k-blocks, then in n.
+        Dims {
+            m: 129,
+            k: 1025,
+            n: 13,
+        },
+        Dims {
+            m: 9,
+            k: 2049,
+            n: 13,
+        },
+        Dims {
+            m: 9,
+            k: 3,
+            n: 2041,
+        },
     ] {
         for v in &blocked {
             check(v, d, seed_for(d));

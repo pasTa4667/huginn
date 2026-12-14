@@ -18,9 +18,10 @@
 //!
 //! Cache blocks target the M3 Pro P-core's 128 KiB L1d and 16 MiB L2:
 //! MC × KC × 4 = 64 KiB of packed A plus KC × NR × 4 = 4 KiB of B per
-//! micro-panel (6 KiB for `neon`'s NR = 12) fits comfortably in L1, with room for C. KC × NC × 4 = 512 KiB
+//! micro-panel fits comfortably in L1, with room for C. KC × NC × 4 = 512 KiB
 //! of packed B, reused across all MC-row blocks, fits in L2 alongside the A block
-//! and MC × NC × 4 = 512 KiB C block.
+//! and MC × NC × 4 = 512 KiB C block. The loops take the block sizes as an argument;
+//! `neon` uses its own, tuned ones.
 
 use super::Dims;
 use super::pack::{pack_a, pack_b, packed_len};
@@ -29,16 +30,28 @@ use super::pack::{pack_a, pack_b, packed_len};
 const MR: usize = 4;
 const NR: usize = 8;
 
-const MC: usize = 128;
-const KC: usize = 128;
-const NC: usize = 1024;
-
-pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], d: Dims) {
-    blocked::<MR, NR>(a, b, c, d, microkernel_scalar::<MR, NR>);
+/// Cache block sizes for the blocking loops: an MC × KC block of A and a KC × NC block of
+/// B are packed at a time. Each variant built on the loops supplies its own. Any positive
+/// sizes are correct; they need not be multiples of MR or NR.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Blocks {
+    pub mc: usize,
+    pub kc: usize,
+    pub nc: usize,
 }
 
-/// Shared jc → pc → ic → jr → ir loops. A new microkernel supplies its MR/NR and
-/// function; packing, block sizes and edge handling stay the same.
+const BLOCKS: Blocks = Blocks {
+    mc: 128,
+    kc: 128,
+    nc: 1024,
+};
+
+pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], d: Dims) {
+    blocked::<MR, NR>(a, b, c, d, BLOCKS, microkernel_scalar::<MR, NR>);
+}
+
+/// Shared jc → pc → ic → jr → ir loops. A new microkernel supplies its MR/NR, block
+/// sizes and function; packing and edge handling stay the same.
 ///
 /// Both pack buffers are allocated once per call, before any blocking loop. Only the
 /// active packed prefixes are read, so edge blocks reuse the same storage.
@@ -47,6 +60,7 @@ pub(super) fn blocked<const MR: usize, const NR: usize>(
     b: &[f32],
     c: &mut [f32],
     d: Dims,
+    blocks: Blocks,
     kernel: Microkernel,
 ) {
     d.check(a, b, c);
@@ -58,16 +72,16 @@ pub(super) fn blocked<const MR: usize, const NR: usize>(
         c.fill(0.0);
         return;
     }
-    let mut ap = vec![0.0; packed_len(m.min(MC), MR, k.min(KC))];
-    let mut bp = vec![0.0; packed_len(n.min(NC), NR, k.min(KC))];
+    let mut ap = vec![0.0; packed_len(m.min(blocks.mc), MR, k.min(blocks.kc))];
+    let mut bp = vec![0.0; packed_len(n.min(blocks.nc), NR, k.min(blocks.kc))];
 
-    for jc in (0..n).step_by(NC) {
-        let nc = (n - jc).min(NC);
-        for pc in (0..k).step_by(KC) {
-            let kc = (k - pc).min(KC);
+    for jc in (0..n).step_by(blocks.nc) {
+        let nc = (n - jc).min(blocks.nc);
+        for pc in (0..k).step_by(blocks.kc) {
+            let kc = (k - pc).min(blocks.kc);
             pack_b::<NR>(b, n, pc..pc + kc, jc..jc + nc, &mut bp);
-            for ic in (0..m).step_by(MC) {
-                let mc = (m - ic).min(MC);
+            for ic in (0..m).step_by(blocks.mc) {
+                let mc = (m - ic).min(blocks.mc);
                 pack_a::<MR>(a, k, ic..ic + mc, pc..pc + kc, &mut ap);
                 for jr in (0..nc).step_by(NR) {
                     let b_panel = &bp[jr * kc..(jr + NR) * kc];
@@ -103,6 +117,13 @@ pub(super) fn blocked<const MR: usize, const NR: usize>(
 pub(super) type Microkernel = fn(&[f32], &[f32], &mut [f32], usize, usize, usize, bool);
 
 /// The portable microkernel: plain scalar code over an `[[f32; NR]; MR]` accumulator.
+///
+/// `inline(never)`: compiled on its own, LLVM vectorises the rank-1 update into
+/// `fmul.4s` + `fadd.4s`. Inlined into the blocking loops, it sometimes doesn't: when
+/// `blocked` started taking its block sizes as an argument (Task 20), the release build
+/// of `packed::matmul` came out all scalar and ran at a quarter of the speed
+/// (11.8 instead of 48 GFLOP/s at 1024³). One call per tile costs nothing measurable.
+#[inline(never)]
 pub(super) fn microkernel_scalar<const MR: usize, const NR: usize>(
     a_panel: &[f32],
     b_panel: &[f32],
@@ -245,14 +266,14 @@ pub(super) mod tests {
         // Neither MC nor NC is a multiple of this tile. Each block needs padding,
         // and all five loops must still cover every output exactly once per pc.
         let d = Dims {
-            m: MC + 1,
-            k: KC + 1,
-            n: NC + 1,
+            m: BLOCKS.mc + 1,
+            k: BLOCKS.kc + 1,
+            n: BLOCKS.nc + 1,
         };
         let a = vec![1.0; d.m * d.k];
         let b = vec![1.0; d.k * d.n];
         let mut c = vec![f32::NAN; d.m * d.n];
-        blocked::<6, 10>(&a, &b, &mut c, d, microkernel_scalar::<6, 10>);
+        blocked::<6, 10>(&a, &b, &mut c, d, BLOCKS, microkernel_scalar::<6, 10>);
         assert!(c.iter().all(|&value| value == d.k as f32));
     }
 

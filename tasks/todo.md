@@ -907,9 +907,32 @@ The goal is ≥ 50% of single-thread SIMD peak at 1024³, compared with
 `matrixmultiply`.
 
 **Acceptance criteria:**
-- [ ] Every attempt is in the perf log, with its result.
-- [ ] Final `neon` 1024³ result against the 50% target and `matrixmultiply` is recorded
+- [x] Every attempt is in the perf log, with its result.
+- [x] Final `neon` 1024³ result against the 50% target and `matrixmultiply` is recorded
       (meeting the target is not a gate).
+
+Implemented; left uncommitted for review as requested. `blocked` now takes a `Blocks {
+mc, kc, nc }` argument, so `packed` keeps 128 × 128 × 1024 and `neon` gets its own
+128 × 1024 × 2040, derived in `neon.rs`'s module doc. Five attempts, one change each:
+KC (kept, 1024), MC (no effect, stays 128), NC (kept, 2040 = 170 × NR, so n = 1024 is one
+block), k-unroll by 2 and 4 (no gain, reverted) and pack-buffer alignment (no effect,
+reverted). A temporary interleaved A/B example screened candidates, because plain runs
+drifted up to 10% under load average 5–8. Kept changes were confirmed with criterion
+in the same run, against the old blocks: 1024³ 105.4 → 110.9, 512³ 103.6 → 107.7,
+mid +4%, deep +3%. Full report `20261214T142520Z-2d811ce-dirty`: `neon` 110.3 GFLOP/s at
+1024³ = 85.1% of the 129.7 peak; `matrixmultiply` is at 113.2, and at 2048³ `neon` is
+ahead, 111.1 vs 105.6. The model shapes still trail `matrixmultiply` by 15–30%; notes
+in the perf log.
+
+The full report caught a regression that the `neon`-only criterion runs missed. After
+the `Blocks` refactor, the release binary inlined `microkernel_scalar` into
+`packed::matmul` without vectorising it, and `packed` fell from 48 to 11.8 GFLOP/s.
+It is now `#[inline(never)]`, and `packed` is back at 48.4. The boundary test gained
+three shapes that cross `neon`'s KC and NC (129×1025×13, 9×2049×13, 9×3×2041).
+Checked by hand, then reverted: breaking accumulation only for KC ≥ 1000, and stopping
+the jc loop at 2040, each fail it for `neon` only. Standard checks, release tests,
+workspace tests with all features and workspace clippy pass. `report --quick` takes
+~7 s.
 
 **Verification:** standard checks; criterion compare per attempt; full `report`
 
