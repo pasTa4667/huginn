@@ -18,7 +18,7 @@
 //!
 //! Cache blocks target the M3 Pro P-core's 128 KiB L1d and 16 MiB L2:
 //! MC × KC × 4 = 64 KiB of packed A plus KC × NR × 4 = 4 KiB of B per
-//! micro-panel fits comfortably in L1, with room for C. KC × NC × 4 = 512 KiB
+//! micro-panel (6 KiB for `neon`'s NR = 12) fits comfortably in L1, with room for C. KC × NC × 4 = 512 KiB
 //! of packed B, reused across all MC-row blocks, fits in L2 alongside the A block
 //! and MC × NC × 4 = 512 KiB C block.
 
@@ -129,7 +129,20 @@ pub(super) fn microkernel_scalar<const MR: usize, const NR: usize>(
         }
     }
 
-    // Write back only the valid corner; padded rows and columns are dropped here.
+    write_tile(&acc, c, ldc, rows, cols, accumulate);
+}
+
+/// Writes the top-left `rows × cols` of a finished accumulator tile to C (row stride
+/// `ldc`): overwrite, or add if `accumulate`. The padded rows and columns are dropped here.
+/// Shared by every microkernel for its edge tiles.
+pub(super) fn write_tile<const MR: usize, const NR: usize>(
+    acc: &[[f32; NR]; MR],
+    c: &mut [f32],
+    ldc: usize,
+    rows: usize,
+    cols: usize,
+    accumulate: bool,
+) {
     for (i, acc_row) in acc[..rows].iter().enumerate() {
         let c_row = &mut c[i * ldc..i * ldc + cols];
         if accumulate {
@@ -141,7 +154,7 @@ pub(super) fn microkernel_scalar<const MR: usize, const NR: usize>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::pack::{pack_a, pack_b};
     use super::*;
     use crate::measure::random_matrix;
@@ -156,7 +169,7 @@ mod tests {
     /// and must stay NaN. With `accumulate`, the tile starts with random values c0 and the
     /// expected result is c0 + A·B. The bound is the suite's `2·k·ε·Σ|a||b|`, with c0
     /// counted as one more term (c0 · 1).
-    fn check_tile<const MR: usize, const NR: usize>(
+    pub(in crate::matmul) fn check_tile<const MR: usize, const NR: usize>(
         kernel: Microkernel,
         rows: usize,
         kc: usize,
@@ -215,7 +228,7 @@ mod tests {
     /// Every tile shape of interest for one MR × NR: full, short in rows, short in
     /// columns, both, and a single element.
     fn check_all_tiles<const MR: usize, const NR: usize>(kc: usize, accumulate: bool) {
-        let kernel = microkernel_scalar::<MR, NR>;
+        let kernel: Microkernel = microkernel_scalar::<MR, NR>;
         for (rows, cols) in [
             (MR, NR),
             (MR - 1, NR),

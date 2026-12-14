@@ -12,10 +12,28 @@ fn matmul_matches_hand_computed_product() {
     assert_eq!(c, [58.0, 64.0, 139.0, 154.0]);
 }
 
+/// Registry invariants, not its membership: adding a variant must not require editing
+/// this test (spec success criterion 2).
 #[test]
-fn variants_are_registered_slowest_first() {
-    let names: Vec<_> = VARIANTS.iter().map(|v| v.name).collect();
-    assert_eq!(names, ["naive", "reordered", "tiled", "packed"]);
+fn registry_is_well_formed() {
+    // `naive` is the trusted baseline: the reference checks compare against `VARIANTS[0]`.
+    assert_eq!(VARIANTS[0].name, "naive");
+    for (i, v) in VARIANTS.iter().enumerate() {
+        // Names select variants in `--variant a,b` and form criterion ids `<shape>/<name>/…`.
+        assert!(
+            !v.name.is_empty()
+                && !v.name.contains([',', '/'])
+                && !v.name.contains(char::is_whitespace),
+            "variant name {:?} must be non-empty without ',', '/' or whitespace",
+            v.name
+        );
+        assert!(
+            VARIANTS[..i].iter().all(|w| w.name != v.name),
+            "variant {:?} is registered twice",
+            v.name
+        );
+        assert!(v.max_size > 0, "variant {:?} has max_size 0", v.name);
+    }
 }
 
 #[test]
@@ -175,10 +193,15 @@ fn every_variant_matches_reference_on_random_shapes() {
 }
 
 #[test]
-fn packed_matches_reference_across_block_boundaries() {
-    let packed = VARIANTS.iter().find(|v| v.name == "packed").unwrap();
-    // MC = KC = 128, NC = 1024: full blocks, a short last block in every
-    // dimension, and three k-blocks to exercise repeated accumulation.
+fn packed_loops_match_reference_across_block_boundaries() {
+    // Every variant built on the packed loops (MC = KC = 128, NC = 1024): full blocks,
+    // a short last block in every dimension, and three k-blocks to exercise repeated
+    // accumulation.
+    let blocked: Vec<_> = VARIANTS
+        .iter()
+        .filter(|v| ["packed", "neon"].contains(&v.name))
+        .collect();
+    assert!(!blocked.is_empty(), "no variant uses the packed loops");
     for d in [
         Dims {
             m: 128,
@@ -192,8 +215,16 @@ fn packed_matches_reference_across_block_boundaries() {
         },
         Dims { m: 5, k: 257, n: 9 },
     ] {
-        check(packed, d, seed_for(d));
+        for v in &blocked {
+            check(v, d, seed_for(d));
+        }
     }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn neon_is_the_default_on_aarch64() {
+    assert_eq!(VARIANTS.last().unwrap().name, "neon");
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! f32 matrix multiplication: one file per variant, all behind the same signature.
 
 mod naive;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod pack;
 mod packed;
 mod reordered;
@@ -62,6 +64,13 @@ pub const VARIANTS: &[Variant] = &[
     Variant {
         name: "packed",
         run: packed::matmul,
+        max_size: 2048,
+        threaded: false,
+    },
+    #[cfg(target_arch = "aarch64")]
+    Variant {
+        name: "neon",
+        run: neon::matmul,
         max_size: 2048,
         threaded: false,
     },

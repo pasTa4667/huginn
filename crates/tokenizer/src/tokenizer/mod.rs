@@ -10,7 +10,8 @@ pub type SymbolId = usize;
 pub type Pair = (SymbolId, SymbolId);
 pub type PairOccuranceId = usize;
 
-#[derive(Clone, Eq, Hash)]
+/// Equality and hashing use only `value`, so equal occurrences hash alike.
+#[derive(Clone, Eq)]
 pub struct PairOccurance {
     pub value: Pair,
     pub count: usize,
@@ -23,6 +24,12 @@ pub struct PairOccurance {
 impl PartialEq for PairOccurance {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
+    }
+}
+
+impl std::hash::Hash for PairOccurance {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
     }
 }
 

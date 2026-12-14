@@ -38,6 +38,7 @@ compute-bound against 1-thread DRAM bandwidth.
 | 2026-12-11 | e3f889f-dirty | reordered | i-k-j loop order: contiguous inner loop, auto-vectorised (`fmul.4s` + `fadd.4s`, no `fmla`) | 29.6 (25.6%) | 28.6 (24.7%) | 27.7 | 29.5 | 36.2 | 18.6 | 20261211T150255Z-e3f889f-dirty |
 | 2026-12-12 | 070c0e0-dirty | tiled | cache blocking, MB × KB × NB = 64 × 64 × 256 (64 KiB B tile in L1); faster except at power-of-two n | 33.8 (26.2%) | 25.8 (20.0%) | 34.5 | 36.8 | 36.8 | 21.1 | 20261212T100320Z-070c0e0-dirty |
 | 2026-12-12 | 85d41f7-dirty | packed | BLIS loops, MC × KC × NC = 128 × 128 × 1024, scalar 4×8 register tile; packing included | 49.0 (42.4%) | 48.3 (41.8%) | 24.5 | 35.5 | 39.9 | 36.6 | 20261212T114625Z-85d41f7-dirty |
+| 2026-12-12 | 85d41f7-dirty | neon | `packed` loops (same MC × KC × NC) with an 8×12 NEON microkernel: 24 `fmla.4s` accumulators, untuned | 101.6 (78.4%) | 107.9 (83.3%) | 48.5 | 68.6 | 82.3 | 65.5 | 20261212T122301Z-85d41f7-dirty |
 
 `naive` stops at 512³ (`max_size`), so it has no 1024³ entry.
 
@@ -121,3 +122,26 @@ rather than attributing baseline drift to this change.
 `stem` falls from 35.1 to 24.5 GFLOP/s, consistent with packing overhead on its short
 k = 27 and little reuse across m = 16 rows; `mid` is essentially tied. These
 regressions are retained and recorded, not hidden behind shape-specific dispatch.
+
+**`neon`** (`-dirty` = the uncommitted Task 19 tree). Same blocking loops and
+MC × KC × NC = 128 × 128 × 1024 as `packed`; only the microkernel changes, to 8 × 12
+with 24 `float32x4_t` accumulators (29 of 32 vector registers). `cargo asm` shows the
+inner loop as 2 × `ldp q` + 1 × `ldr q` and 24 `fmla.4s vN, vB, vA[lane]` per k step,
+with no spills. Edge tiles go through a stack tile. No tuning yet (Task 20).
+
+Same-run criterion (`cargo bench -p kernels --bench matmul -- '/(packed|neon)/'`,
+saved as baseline `task19`, load average 11–13), `packed` → `neon` GFLOP/s:
+64³ 36.3 → 61.9, 128³ 41.1 → 80.2, 256³ 45.8 → 95.7, 512³ 49.2 → 103.9,
+1024³ 49.9 → 105.6; stem 24.7 → 47.2, mid 36.0 → 67.0, pointwise 40.7 → 83.2,
+deep 37.6 → 64.1. About 2× everywhere: four lanes per FMA, minus packing and
+write-back that didn't get faster.
+
+The full `--variant packed,neon` report above (129.6 GFLOP/s peak, load average ~7):
+`neon` gives 107.9 GFLOP/s at 1024³ (83.3% of peak, 2.1× `packed`) and 106.5 at
+2048³. That is already above the spec's ≥ 50% target and its 75% stretch, and 96% of
+`matrixmultiply` in the same run (112.5 GFLOP/s, 86.8%). The model-like shapes trail
+`matrixmultiply` by more: stem 48.5 vs 74.6, mid 68.6 vs 97.2, deep 65.5 vs 79.4.
+Likely causes, not yet tested: stem has k = 27, so each tile does only 27 FMA steps
+per load and store of C, and each packed B block is reused by only 16 rows of A. deep
+has n = 49, so one of its five 12-column tile columns is an edge tile through the
+stack path. Task 20 tunes from here.
