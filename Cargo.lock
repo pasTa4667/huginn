@@ -286,6 +286,7 @@ dependencies = [
  "anyhow",
  "criterion",
  "matrixmultiply",
+ "rayon",
  "serde_json",
  "tracing",
  "tracing-chrome",

@@ -37,6 +37,7 @@ cargo bench -p kernels --bench matmul -- naive/256    # one case: <variant>/<sha
 # Scoreboard
 cargo run -p kernels --release --example report
 cargo run -p kernels --release --example report -- --quick --variant naive
+cargo run -p kernels --release --example report -- --quick --variant neon,parallel --threads 1,6,12
 cargo run -p kernels --release --example report -- --peak-only
 
 # Runtime timeline: writes data/kernels/trace.json; open it at https://ui.perfetto.dev
@@ -51,12 +52,13 @@ cargo asm -p kernels --lib "kernels::matmul::naive::matmul"
 # Lint
 cargo fmt --check
 cargo clippy -p kernels --all-targets --all-features -- -D warnings
-cargo tree -p kernels -e normal              # empty: no tracing without `trace`
+cargo tree -p kernels -e normal              # only rayon: no tracing without `trace`
 ```
 
 `report` flags: `--quick` (fewer, shorter samples; no 2048³), `--peak-only` (machine
 header, peaks and bandwidth only), `--variant a,b` (only these variants; the reference
-rows always run), `--output-root <dir>` (default `data/kernels/reports`).
+rows always run), `--threads 1,6,12` (thread counts for threaded variants; default
+1, 2, 4, 6, 12), `--output-root <dir>` (default `data/kernels/reports`).
 
 ## Reading the report
 
@@ -70,19 +72,24 @@ directories stay local; only the perf log is committed.
   limited by FMA *latency* (each FMA waits for the previous one); enough chains reach
   *throughput*, where the numbers plateau. The best SIMD result is the "% of peak"
   denominator. Scalar should be about a quarter of SIMD (4 lanes per NEON register).
-- **Thread scaling.** SIMD peak at 1, 6 and 12 threads. macOS can't pin threads, so
-  12 threads mix performance and efficiency cores.
+- **Thread scaling.** SIMD peak at 1, 6, 12 threads and every `--threads` count. macOS
+  can't pin threads, so 12 threads mix performance and efficiency cores.
 - **Read bandwidth.** GB/s by working-set size. The steps show L1 (64 KiB), L2
   (1–8 MiB) and DRAM (64–512 MiB).
-- **Results**, one row per variant × shape:
+- **Results**, one row per variant × thread count × shape. Threaded variants
+  (`parallel`) run once per `--threads` count, each in its own rayon pool; everything
+  else runs once, at 1 thread:
   - `median ms` is the time per call; `p10`/`p90` show the spread. If p90 is more
     than ~5% above p10, the machine was busy: rerun before trusting the row.
-  - `GFLOP/s` = 2·m·k·n / median seconds. `% of peak` compares it with the
-    single-thread SIMD peak.
+  - `GFLOP/s` = 2·m·k·n / median seconds. `% of peak` compares it with the SIMD
+    peak at the row's thread count.
   - `FLOP/B` is arithmetic intensity: FLOPs per compulsory byte, 4·(mk + kn + mn).
-  - `roofline GFLOP/s` = min(peak, FLOP/B × 1-thread DRAM bandwidth). Below the peak,
-    the shape is memory-bound: past that point, better caching can't help. When
-    GFLOP/s is far below the roofline, the kernel itself is the bottleneck.
+  - `roofline GFLOP/s` = min(peak at the row's thread count, FLOP/B × 1-thread DRAM
+    bandwidth). Below the peak, the shape is memory-bound: past that point, better
+    caching can't help. When GFLOP/s is far below the roofline, the kernel itself is
+    the bottleneck.
+  - `speedup` is the 1-thread median over this one, for threaded variants. The spec's
+    target is ≥ 4.5× at 6 threads.
   - `(reference)` rows are `matrixmultiply` (tuned pure-Rust sgemm) and, on macOS,
     Accelerate. Accelerate runs on the AMX coprocessor and can exceed 100% of the NEON
     peak; it shows what the hardware can do, not a target.

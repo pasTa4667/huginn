@@ -10,8 +10,9 @@ cargo run -p kernels --release --example report
 ```
 
 Numbers are single-threaded release builds (median of 15 samples) unless a row says
-otherwise. GFLOP/s = 2·m·k·n / median seconds. % of peak is against the single-thread
-SIMD FMA peak below. A `-dirty` commit had uncommitted changes when the report ran.
+otherwise; `parallel ×N` rows ran on N threads. GFLOP/s = 2·m·k·n / median seconds.
+% of peak is against the SIMD FMA peak at the row's thread count (single-thread peak
+below). A `-dirty` commit had uncommitted changes when the report ran.
 
 ## Machine and peaks
 
@@ -40,6 +41,9 @@ compute-bound against 1-thread DRAM bandwidth.
 | 2026-12-12 | 85d41f7-dirty | packed | BLIS loops, MC × KC × NC = 128 × 128 × 1024, scalar 4×8 register tile; packing included | 49.0 (42.4%) | 48.3 (41.8%) | 24.5 | 35.5 | 39.9 | 36.6 | 20261212T114625Z-85d41f7-dirty |
 | 2026-12-12 | 85d41f7-dirty | neon | `packed` loops (same MC × KC × NC) with an 8×12 NEON microkernel: 24 `fmla.4s` accumulators, untuned | 101.6 (78.4%) | 107.9 (83.3%) | 48.5 | 68.6 | 82.3 | 65.5 | 20261212T122301Z-85d41f7-dirty |
 | 2026-12-14 | 2d811ce-dirty | neon | tuned blocks MC × KC × NC = 128 × 1024 × 2040 (was 128 × 128 × 1024); k-unroll and buffer alignment tried, no effect | 103.5 (79.8%) | 110.3 (85.1%) | 49.7 | 69.9 | 81.7 | 66.3 | 20261214T142520Z-2d811ce-dirty |
+| 2026-12-14 | 50f9245-dirty | parallel ×1 | `neon` kernel and blocks, ic blocks over a rayon pool; 1 thread | 105.0 (92.2%) | 111.3 (97.7%) | 48.4 | 70.7 | 81.9 | 64.2 | 20261214T163844Z-50f9245-dirty |
+| 2026-12-14 | 50f9245-dirty | parallel ×6 | same, 6 threads: 3.60× at 1024³, 4.80× at 2048³; m ≤ 128 shapes don't scale | 354.5 (54.0%) | 400.6 (61.0%) | 47.9 | 68.2 | 84.5 | 66.3 | 20261214T163844Z-50f9245-dirty |
+| 2026-12-14 | 50f9245-dirty | parallel ×12 | same, 12 threads (mixed P/E): 4.34× at 1024³, 5.55× at 2048³ | 345.5 (41.4%) | 482.9 (57.9%) | 49.6 | 70.9 | 81.8 | 65.0 | 20261214T163844Z-50f9245-dirty |
 
 `naive` stops at 512³ (`max_size`), so it has no 1024³ entry.
 
@@ -222,3 +226,26 @@ further). `microkernel_scalar` is now `#[inline(never)]`. Compiled on its own, i
 vectorised in both builds. `packed` is back at
 48.4 at 1024³ in the report above. The NEON microkernel uses intrinsics, so it doesn't
 depend on the auto-vectoriser; it was already compiled as a separate function.
+
+**`parallel`** (Task 21; `-dirty` = the uncommitted variant and report changes). The
+`neon` microkernel and blocks (128 × 1024 × 2040). For each k-block, B is packed once,
+serially, and the MC-row blocks of A go to the rayon pool. Each block packs its own A
+and writes its own rows of C. The result is bitwise identical to `neon` at any thread
+count. Full `--variant neon,parallel` report above, load average ~6–7. Peaks in that
+run: 113.9 / 233.2 / 447.2 / 656.2 / 834.1 GFLOP/s at 1 / 2 / 4 / 6 / 12 threads.
+
+| threads | 1024³ GFLOP/s | speedup | 2048³ GFLOP/s | speedup |
+|--:|--:|--:|--:|--:|
+| 1 | 111.3 | 1.00× | 110.1 | 1.00× |
+| 2 | 212.0 | 1.90× | 211.7 | 1.92× |
+| 4 | 364.3 | 3.27× | 411.2 | 3.74× |
+| 6 | 400.6 | 3.60× | 528.8 | 4.80× |
+| 12 | 482.9 | 4.34× | 611.2 | 5.55× |
+
+At 1 thread, `parallel` ties `neon` (111.3 vs 112.2 at 1024³), so the rayon overhead is
+negligible. The split is coarse: 1024 rows are 8 ic blocks, so 6 threads need two
+rounds (at most 4×) and 12 threads can't all be busy. 2048 rows are 16 blocks: three
+rounds on 6 threads, at most 5.33×, and 4.80× is measured. That meets the ≥ 4.5×
+target at 2048³ but not at 1024³. Every model shape has m ≤ 128, so it is a single ic
+block and runs on one thread (speedup 0.99–1.07×). The serial B packing and the finer
+splits (2D ic × jc, smaller MC) are Task 22's study.

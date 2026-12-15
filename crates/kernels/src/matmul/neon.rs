@@ -46,8 +46,8 @@ use std::arch::aarch64::{
 use super::Dims;
 use super::packed::{Blocks, blocked, write_tile};
 
-const MR: usize = 8;
-const NR: usize = 12;
+pub(super) const MR: usize = 8;
+pub(super) const NR: usize = 12;
 /// f32 lanes per vector.
 const LANES: usize = 4;
 
@@ -60,7 +60,7 @@ const _: () = assert!(cfg!(target_feature = "neon"));
 type Tile = [[float32x4_t; NR / LANES]; MR];
 
 /// Cache block sizes; derived in the module doc.
-const BLOCKS: Blocks = Blocks {
+pub(super) const BLOCKS: Blocks = Blocks {
     mc: 128,
     kc: 1024,
     nc: 2040,
@@ -71,7 +71,7 @@ pub fn matmul(a: &[f32], b: &[f32], c: &mut [f32], d: Dims) {
 }
 
 /// `packed::Microkernel` for an 8 × 12 tile; same contract as `microkernel_scalar`.
-fn microkernel(
+pub(super) fn microkernel(
     a_panel: &[f32],
     b_panel: &[f32],
     c: &mut [f32],

@@ -960,10 +960,46 @@ workspace tests with all features and workspace clippy pass. `report --quick` ta
   threaded variants in it. A `speedup` column compares each count with 1 thread.
 
 **Acceptance criteria:**
-- [ ] Passes the correctness suite under the default pool.
-- [ ] The report shows speedups for 1–12 threads; non-threaded variants run only at
+- [x] Passes the correctness suite under the default pool.
+- [x] The report shows speedups for 1–12 threads; non-threaded variants run only at
       1 thread.
-- [ ] Perf-log row recorded.
+- [x] Perf-log row recorded.
+
+Implemented; left uncommitted for review as requested. Started before Felix signed off
+Checkpoint 6. `parallel.rs` has its own `blocked_parallel` loops with the `neon` kernel
+and blocks (`packed`'s scalar ones off aarch64). `neon`'s `MR`/`NR`/`BLOCKS`/`microkernel`
+and `packed`'s constants are now `pub(super)`. For each jc/pc step, B is packed once,
+serially. Then `par_chunks_mut` pairs each MC-row slice of C with its own packed-A
+buffer, so the code needs no `unsafe` and no locks. The buffers are allocated once per
+call, m × KC floats in total. That is one buffer per ic block, not per worker, because
+rayon doesn't say which worker runs which block. `blocked` is left untouched instead of
+shared, so `neon`'s codegen can't regress (see Task 20's inlining surprise); the
+jr/ir loops are duplicated (~15 lines). Registered last with `threaded: true`, so it is
+now `matmul()`'s default. `kernels` gains `rayon` as a normal dependency (the spec lists
+it), so `cargo tree -e normal` now shows rayon only.
+
+RED first: a unit test runs `parallel` in pools of 1, 2 and 5 threads and checks it
+against `neon` bit for bit (same FMAs in the same order). Its shapes cross MC, KC and
+NC. It failed against a `todo!()` stub. The registry tests now check that `parallel` is
+the default and `neon` the last single-threaded variant. The block-boundary test also
+runs `parallel`. Checked by hand, then reverted: breaking accumulation for the second
+k-block fails the bitwise test. Debug and release suites (incl. 1024³), workspace tests
+with all features, workspace fmt, workspace clippy and build pass. Criterion lists 9
+`/parallel/` cases (on the global pool).
+
+Report: `--threads 1,6,12` (default 1, 2, 4, 6, 12; sorted, deduped; 0 or junk is
+rejected). It builds one `ThreadPool` per count and runs threaded variants in it. The
+new `threads` and `speedup` columns are in stdout, the summary and JSON, and perf-log
+rows are labelled `parallel ×N`. % of peak and the roofline use the SIMD peak at the
+row's own thread count, as the spec says, so the peak table now covers every
+`--threads` count as well as 6 and 12. `measure` takes a `Row` (variant, reference,
+threads). Full `--variant neon,parallel` report `20261214T163844Z-50f9245-dirty`
+(35 s, load average ~6–7): 1024³ 111.3 → 400.6 / 482.9 GFLOP/s at 6 / 12 threads
+(3.60× / 4.34×); 2048³ 4.80× / 5.55×. 1024 rows are only 8 ic blocks, which caps 6
+threads at 4×. The model shapes (m ≤ 128) are one block and don't scale. Both are left
+for Task 22. `report --quick --variant neon,parallel --threads 1,6,12` takes ~7 s.
+README: the `--threads` command and flag, how threaded rows and `speedup` read, and
+the `cargo tree` comment.
 
 **Verification:** standard checks; `report -- --quick --variant neon,parallel --threads 1,6,12`
 

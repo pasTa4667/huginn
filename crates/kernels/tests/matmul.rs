@@ -196,11 +196,11 @@ fn every_variant_matches_reference_on_random_shapes() {
 fn packed_loops_match_reference_across_block_boundaries() {
     // Every variant built on the packed loops: full blocks, a short last block in every
     // dimension, and three k-blocks to exercise repeated accumulation. `packed` uses
-    // MC × KC × NC = 128 × 128 × 1024, `neon` 128 × 1024 × 2040; each shape is
+    // MC × KC × NC = 128 × 128 × 1024, `neon` and `parallel` 128 × 1024 × 2040; each shape is
     // small in the dimensions it doesn't test, so debug runs stay fast.
     let blocked: Vec<_> = VARIANTS
         .iter()
-        .filter(|v| ["packed", "neon"].contains(&v.name))
+        .filter(|v| ["packed", "neon", "parallel"].contains(&v.name))
         .collect();
     assert!(!blocked.is_empty(), "no variant uses the packed loops");
     for d in [
@@ -240,8 +240,15 @@ fn packed_loops_match_reference_across_block_boundaries() {
 
 #[test]
 #[cfg(target_arch = "aarch64")]
-fn neon_is_the_default_on_aarch64() {
-    assert_eq!(VARIANTS.last().unwrap().name, "neon");
+fn neon_is_the_fastest_single_threaded_variant_on_aarch64() {
+    let serial: Vec<_> = VARIANTS.iter().filter(|v| !v.threaded).collect();
+    assert_eq!(serial.last().unwrap().name, "neon");
+}
+
+#[test]
+fn parallel_is_the_default() {
+    assert_eq!(VARIANTS.last().unwrap().name, "parallel");
+    assert!(VARIANTS.last().unwrap().threaded);
 }
 
 #[test]

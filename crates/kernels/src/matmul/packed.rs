@@ -27,8 +27,8 @@ use super::Dims;
 use super::pack::{pack_a, pack_b, packed_len};
 
 // Register tile for the scalar kernel; NEON can supply a different tile and kernel.
-const MR: usize = 4;
-const NR: usize = 8;
+pub(super) const MR: usize = 4;
+pub(super) const NR: usize = 8;
 
 /// Cache block sizes for the blocking loops: an MC × KC block of A and a KC × NC block of
 /// B are packed at a time. Each variant built on the loops supplies its own. Any positive
@@ -40,7 +40,7 @@ pub(super) struct Blocks {
     pub nc: usize,
 }
 
-const BLOCKS: Blocks = Blocks {
+pub(super) const BLOCKS: Blocks = Blocks {
     mc: 128,
     kc: 128,
     nc: 1024,

@@ -5,6 +5,7 @@ mod naive;
 mod neon;
 mod pack;
 mod packed;
+mod parallel;
 mod reordered;
 mod tiled;
 
@@ -73,6 +74,12 @@ pub const VARIANTS: &[Variant] = &[
         run: neon::matmul,
         max_size: 2048,
         threaded: false,
+    },
+    Variant {
+        name: "parallel",
+        run: parallel::matmul,
+        max_size: 2048,
+        threaded: true,
     },
 ];
 
