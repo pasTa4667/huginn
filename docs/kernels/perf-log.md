@@ -44,6 +44,9 @@ compute-bound against 1-thread DRAM bandwidth.
 | 2026-12-14 | 50f9245-dirty | parallel ×1 | `neon` kernel and blocks, ic blocks over a rayon pool; 1 thread | 105.0 (92.2%) | 111.3 (97.7%) | 48.4 | 70.7 | 81.9 | 64.2 | 20261214T163844Z-50f9245-dirty |
 | 2026-12-14 | 50f9245-dirty | parallel ×6 | same, 6 threads: 3.60× at 1024³, 4.80× at 2048³; m ≤ 128 shapes don't scale | 354.5 (54.0%) | 400.6 (61.0%) | 47.9 | 68.2 | 84.5 | 66.3 | 20261214T163844Z-50f9245-dirty |
 | 2026-12-14 | 50f9245-dirty | parallel ×12 | same, 12 threads (mixed P/E): 4.34× at 1024³, 5.55× at 2048³ | 345.5 (41.4%) | 482.9 (57.9%) | 49.6 | 70.9 | 81.8 | 65.0 | 20261214T163844Z-50f9245-dirty |
+| 2026-12-15 | 771a0f3-dirty | parallel ×1 | Task 22: thread-aware ic blocks (≥ 2 per thread, ≥ 4 MFLOP each) and parallel B packing; 1 thread unchanged; load average ~9–10 | 104.9 (82.1%) | 107.1 (83.8%) | 48.4 | 69.9 | 84.8 | 64.6 | 20261215T125741Z-771a0f3-dirty |
+| 2026-12-15 | 771a0f3-dirty | parallel ×6 | same, 6 threads: 4.59× at 1024³ (was 3.60×), 5.22× at 2048³ (was 4.80×); mid and deep now scale | 486.5 (73.5%) | 492.2 (74.4%) | 48.0 | 179.9 | 84.1 | 104.3 | 20261215T125741Z-771a0f3-dirty |
+| 2026-12-15 | 771a0f3-dirty | parallel ×12 | same, 12 threads (mixed P/E): 5.15× at 1024³, 6.18× at 2048³; slower than 6 threads below 1024³ | 422.9 (49.7%) | 551.7 (64.8%) | 49.4 | 92.0 | 81.8 | 84.6 | 20261215T125741Z-771a0f3-dirty |
 
 `naive` stops at 512³ (`max_size`), so it has no 1024³ entry.
 
@@ -249,3 +252,116 @@ rounds on 6 threads, at most 5.33×, and 4.80× is measured. That meets the ≥ 
 target at 2048³ but not at 1024³. Every model shape has m ≤ 128, so it is a single ic
 block and runs on one thread (speedup 0.99–1.07×). The serial B packing and the finer
 splits (2D ic × jc, smaller MC) are Task 22's study.
+
+**Scaling study** (Task 22; `-dirty` = the uncommitted change). Starting point: Task 21's
+`parallel`, with fixed MC = 128 ic blocks and B packed serially. Screening used the same
+kind of scratch interleaved harness as Task 20 (not committed). It runs candidates
+round-robin in 40 ms bursts at each thread count, 8 rounds, with the median over rounds.
+At first it took the fastest call per burst. The last screen took the median call,
+for a reason explained under step 5. Load average was 4.5–7 throughout (OrbStack and
+others in the background), so differences under ~4% are noise. Every candidate was
+checked bitwise against `neon` before timing.
+
+1. **How finely the work is split** (speedup over 1 thread, best call per burst, two
+   runs):
+
+   | split | 1024³ ×6 | 1024³ ×12 | 2048³ ×6 | 2048³ ×12 |
+   |---|--:|--:|--:|--:|
+   | MC = 128 (Task 21) | 3.66× / 3.67× | 4.53× / 4.52× | 4.75× / 4.88× | 5.91× / 5.93× |
+   | MC = 64 | 4.63× | 5.93× | 4.83× | 6.13× |
+   | MC = 32 | 4.68× / 4.74× | 5.83× / 5.79× | 5.08× / 5.02× | 6.13× / 6.39× |
+   | T blocks or a multiple, MC ≤ 128 | 5.10× / 4.96× | 5.63× / 5.52× | 5.12× / 4.67× | 6.02× / 5.94× |
+   | **≥ 2T blocks, MC ≤ 128** (kept) | 5.09× / 5.10× | 5.95× / 5.88× | 5.05× / 5.07× | 5.97× / 6.12× |
+
+   **Kept** the last row: the smallest j ≥ 2 for which m splits into T·j blocks of at
+   most 128 rows (`block_rows`). At 1024 rows and 6 threads that is 12 blocks of 88.
+   Exactly one block per thread is as good at 6 threads but worse at 12, where E-cores
+   join and a slow core holds up the whole round. Fixed small MC is worse at 6 threads
+   because the rounds don't come out even (16 blocks of 64 on 6 threads take 3
+   rounds). The model shapes with m ≥ 32 now get more than one block. At 6 threads,
+   mid went 1.00× → 1.47×, pointwise 1.00× → 2.33× and deep 1.02× → 2.30×.
+2. **Parallel B packing.** The NR-column panels of B are independent, so the pool packs
+   them, at least 4 panels per task. 6 / 12 threads, before → after: 1024³ 4.95× → 5.38×
+   / 5.84× → 6.46×, 2048³ 5.09× → 4.99× / 6.12× → 6.32×. Bigger gains on the model
+   shapes, where packing B is a large share of the work: stem 0.89× → 1.55×, mid
+   1.49× → 3.27×, pointwise 2.36× → 2.84× (6 threads). **Kept.**
+3. **2D ic × jc split** (prototype, **not kept**). Phases: B packed in parallel, all A
+   blocks packed in parallel, then one task per (ic block, column chunk), with enough
+   column chunks for ≥ 2T tasks. Workers write disjoint column ranges of row-major C,
+   which safe Rust can't express with the current microkernel: its C argument is a
+   `&mut [f32]` running to the end of the tile's rows. So the prototype built
+   overlapping `&mut` slices from a raw pointer. That is fine for timing, but not
+   sound to commit. Results at 6 threads (12 in brackets), against step 2:
+
+   | split | 1024³ | 2048³ | stem | mid | pointwise | deep |
+   |---|--:|--:|--:|--:|--:|--:|
+   | rows only (step 2) | 5.01× | 4.77× | 1.59× | 3.36× | 2.85× (2.13×) | 2.26× (2.63×) |
+   | 2D, MC = 128 | 5.01× | 4.78× | 3.49× | 4.13× | 2.65× (1.75×) | 1.76× (1.61×) |
+   | 2D, MC from step 1¹ | 4.96× | 5.07× | 3.04× | 4.14× | 2.45× (1.56×) | 2.22× (2.07×) |
+
+   ¹ A separate run. Its rows-only numbers: 1024³ 4.89×, 2048³ 4.82×, stem 1.65×,
+   mid 3.30×, pointwise 2.85× (2.15×), deep 2.21× (2.68×).
+
+   Square shapes tie (2048³ has ≥ 2T row blocks, so the prototype doesn't split
+   columns at all; its spread is noise). It pays only when m is small: stem (m = 16)
+   doubles and mid gains 25%. pointwise and deep lose, mostly at 12 threads, to the
+   extra fork-join for packing A. Keeping it would mean a raw-pointer C in
+   `packed::Microkernel` (shared with `packed` and `neon`) plus a smarter rows/columns
+   policy, which is a design change for review. Worth revisiting once the `vision`
+   model's real shapes are known.
+4. **False sharing on C.** With the row split, workers meet only at a block boundary
+   between two rows, and C rows of 1024 or 2048 floats are whole cache lines. The 2D
+   prototype was run with column chunks rounded to NR (a boundary every 12 floats, so
+   one shared 128-byte line per row per boundary) and to 96 floats (line-aligned). No
+   difference beyond noise anywhere, stem and mid included: 1024³ 5.01× vs 4.87×, stem
+   3.49× vs 3.46×, mid 4.13× vs 4.03×. A tile of C is written once per k-block (every
+   1024 FMA steps at most), so a shared line is touched too rarely to matter. Nothing to
+   fix.
+5. **Minimum work per block.** Criterion after steps 1–2 runs on the global pool (12
+   threads) and showed regressions the burst harness had hidden: 64³ −73%, 128³ −42%,
+   stem −54%, pointwise −51%. A 64³ call is 8 µs of work; splitting it 12 ways costs
+   more in wake-ups and in waiting for the slowest (E-)core. The harness was switched to
+   the median call per burst so that latency counts. Blocks of one jc/pc step must then
+   be worth at least 1 / 2 / 4 MFLOP; a step with one block packs B serially and stays
+   on the calling thread:
+
+   | min block | 64³ ×12 | 128³ ×6 / ×12 | 256³ ×6 / ×12 | stem ×12 | mid ×6 | pointwise ×12 | deep ×6 |
+   |---|--:|--:|--:|--:|--:|--:|--:|
+   | none (steps 1–2) | 0.59× | 1.33× / 0.99× | 3.01× / 2.52× | 0.67× | 2.72× | 0.66× | 1.86× |
+   | 1 MFLOP | 0.98× | 1.39× / 0.86× | 3.17× / 2.60× | 1.00× | 2.84× | 0.64× | 1.80× |
+   | 2 MFLOP | 0.99× | 1.13× / 0.88× | 2.89× / 2.49× | 1.04× | 2.75× | 0.59× | 1.92× |
+   | **4 MFLOP** (kept) | 0.99× | 1.00× / 1.00× | 2.75× / 1.75× | 0.99× | 2.64× | 1.00× | 1.58× |
+
+   **Kept 4 MFLOP** (`MIN_BLOCK_FLOPS`, about 40 µs of one P-core). It is the only
+   setting that is never slower than one thread on any shape and thread count, at the
+   cost of some 6-thread gains on small shapes (128³, deep). 512³ and up don't change.
+
+Criterion, Task 21 → final, same machine, global pool (12 threads), baseline
+`task22-before`, load average 6–7, GFLOP/s: 64³ 61.4 → 63.0, 128³ 79.8 → 81.9, 256³
+145.3 → 197.4 (+44%), 512³ 325.7 → 486.1 (+49%), 1024³ 390.2 → 627.9 (+52%); stem 47.2 →
+48.4, mid 67.5 → 86.5 (+32%), pointwise 81.6 → 80.5, deep 64.6 → 72.8 (+12%).
+
+Final scaling, full `--variant parallel` report `20261215T125741Z-771a0f3-dirty` (load
+average 9–10, so 6 threads competed with background work for P-cores; the harness
+measured 5.0–5.4× at 1024³ ×6 at load average ~5). SIMD peaks in that run: 127.9 / 225.8
+/ 422.0 / 661.8 / 851.4 GFLOP/s.
+
+| threads | 1024³ GFLOP/s | speedup | 2048³ GFLOP/s | speedup | Task 21 (1024³ / 2048³) |
+|--:|--:|--:|--:|--:|--:|
+| 1 | 107.1 | 1.00× | 108.6 | 1.00× | 1.00× / 1.00× |
+| 2 | 211.8 | 1.98× | 219.2 | 2.02× | 1.90× / 1.92× |
+| 4 | 384.1 | 3.58× | 420.8 | 3.87× | 3.27× / 3.74× |
+| 6 | 492.2 | 4.59× | 567.1 | 5.22× | 3.60× / 4.80× |
+| 12 | 551.7 | 5.15× | 671.5 | 6.18× | 4.34× / 5.55× |
+
+**Against the ≥ 4.5× target at 6 threads:** met at both sizes, 4.59× at 1024³ in the
+loaded report (5.0–5.4× in the quieter harness runs) and 5.22× at 2048³. For scale,
+the FMA probe itself only scales 5.2–5.3× from 1 to 6 threads, because P-cores clock
+lower when all are busy. 2048³ on 6 threads is at 85.7% of the 6-thread peak.
+
+**12 threads vs 6** (mixed P/E): 12 wins only on long, evenly split calls: 1024³
++12%, 2048³ +18%. Below that, it loses: 512³ 422.9 vs 486.5, mid 92.0 vs 179.9, deep
+84.6 vs 104.3 GFLOP/s. That is the E-cores and the extra wake-ups. The rayon global pool
+has 12 threads here, so `matmul()` on small and medium shapes would do better on a
+6-thread pool. Choosing the thread count per call is left for the `vision` spec, where
+the real layer shapes are known.

@@ -1021,8 +1021,45 @@ one change at a time:
 Record the findings and the final scaling table in the perf log's notes.
 
 **Acceptance criteria:**
-- [ ] Scaling table recorded; 6-thread speedup compared with the ≥ 4.5× target.
-- [ ] Every change that was tried is recorded, kept or reverted.
+- [x] Scaling table recorded; 6-thread speedup compared with the ≥ 4.5× target.
+- [x] Every change that was tried is recorded, kept or reverted.
+
+Implemented; left uncommitted for review, like Tasks 20–21. Only `parallel.rs` changed.
+There are two kept changes, screened one at a time with a scratch interleaved harness
+(not committed):
+- **Thread-aware ic blocks.** `block_rows` gives each thread at least 2 equal blocks
+  (MC ≤ 128), never under `MIN_BLOCK_FLOPS` = 4 MFLOP per jc/pc step.
+- **Parallel B packing.** B is packed in parallel whenever a step has more than one
+  block.
+
+Tried and recorded but not kept:
+- fixed MC 64/32, and one block per thread;
+- a 2D ic × jc split. It doubles `stem` but loses on pointwise and deep. It ties on
+  square shapes. Doing it soundly would need a raw-pointer C in `packed::Microkernel`,
+  so it is flagged for review;
+- 1/2 MFLOP thresholds.
+
+No false sharing was measurable, with NR-rounded or line-aligned column boundaries
+alike. The threshold came from criterion. After the first two changes, the 12-thread
+global pool showed 64³ −73%, stem −54% and pointwise −51%, which the best-of-burst
+harness had hidden. 4 MFLOP is the only threshold never slower than one thread.
+
+Results:
+- Criterion against Task 21 (12 threads): 512³ +49%, 1024³ +52%, mid +32%, deep
+  +12%, small shapes unchanged.
+- Report `20261215T125741Z-771a0f3-dirty` (load average 9–10): 6 threads 4.59× at
+  1024³ (was 3.60×) and 5.22× at 2048³ (was 4.80×), so the ≥ 4.5× target is met.
+  12 threads: 5.15× and 6.18×.
+- 12 threads beat 6 only at 1024³ and above. They lose on 512³ and the model shapes.
+
+Tests:
+- `block_rows` and `min_block_rows` unit tests, failing first against `todo!()` / a
+  missing function.
+- The bitwise test gained 300³, whose split depends on the thread count.
+- Checked by hand, then reverted: dropping `jc` from the parallel B-pack offset, and
+  ignoring the minimum. Each fails a test.
+- Debug and release suites, workspace tests with all features, fmt, clippy and build
+  pass.
 
 **Verification:** standard checks; full `report`
 
