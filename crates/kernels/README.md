@@ -123,16 +123,23 @@ vectorise?" without guessing. It builds in release mode by default.
 
 ```sh
 cargo asm -p kernels --lib "kernels::matmul::naive::matmul"
+cargo asm -p kernels --lib "kernels::matmul::neon::microkernel"
 cargo asm -p kernels --lib                    # lists the function names it knows
 ```
 
 Look at the inner loop (the instructions between a label and the backward branch to it).
-On aarch64:
+On macOS, `cargo asm` prints Apple's syntax, with the lane shape on the mnemonic:
+`fmla.4s v0, v1, v2`. On Linux, the standard ARM syntax puts it on each register:
+`fmla v0.4s, v1.4s, v2.4s`. It is the same instruction. `v0`–`v31` are the 128-bit
+NEON registers, and `.4s` means "4 single-precision (f32) lanes". `fmla` is "fused
+multiply-add to accumulator": `acc += a · b` with one rounding. The table uses the
+macOS syntax, slowest row last:
 
 | You see | Meaning |
 |---|---|
-| `fmla v0.4s, v1.4s, v2.4s` | vectorised FMA: 4 f32 lanes in one instruction (the goal) |
-| `ldr q1, …` / `ld1 {v1.4s}, …` | 128-bit vector loads |
+| `fmla.4s v0, v1, v2[1]` | vectorised FMA by element: lane 1 of `v2` times all 4 lanes of `v1`, added into `v0` (`v0[i] += v1[i] · v2[1]`). One instruction, 4 FMAs, no separate broadcast. `neon`'s microkernel (the goal) |
+| `fmla.4s v0, v1, v2` | vectorised FMA lane by lane: `v0[i] += v1[i] · v2[i]`, 4 FMAs |
+| `ldr q1, …` / `ldp q1, q2, …` / `ld1.4s { v1 }, …` | 128-bit vector loads (`ldp`: two registers at once) |
 | `fmul.4s v1, v1, v0[0]` then `fadd.4s v1, v5, v1` | vectorised but not fused: two instructions per 4 FMAs |
 | `fmadd s0, s1, s2, s0` | scalar FMA: one lane |
 | `fmul s1, s1, s2` then `fadd s0, s0, s1` | scalar multiply and add, not even fused |
@@ -141,7 +148,30 @@ On aarch64:
 `fadd s0, s0, s1`. Rust doesn't reorder float additions or fuse them into FMAs on its
 own, because both change the rounding. So a dot-product reduction stays scalar. Loop
 orders that need no reduction in the inner loop (`reordered`, i-k-j) let LLVM vectorise:
-`reordered` is the second-to-last row, `fmul.4s` by a broadcast lane plus `fadd.4s`.
+`reordered` is the `fmul.4s` by a broadcast lane plus `fadd.4s` row.
+
+`neon` uses intrinsics (`vfmaq_laneq_f32`), so it doesn't depend on the auto-vectoriser.
+It is the first row. Each k step of `neon::microkernel` adds an outer product, an
+8-value column of A times a 12-value row of B, into the 8 × 12 tile of C. The inner loop is:
+
+```
+ldp q8, q9, [x10, #-16]        ; A column: 8 floats in v8, v9
+ldp q10, q11, [x9, #-32]       ; B row: 12 floats in v10, v11, v12
+ldr q12, [x9], #48
+fmla.4s v29, v10, v8[0]        ; 24 of these: 3 B registers × 8 A lanes
+…
+fmla.4s v0, v12, v9[3]
+add x10, x10, #32              ; advance the A pointer (B advanced in ldr above)
+subs x8, x8, #1                ; loop counter
+b.ne LBB…
+```
+
+The by-element form lets every A value multiply the B registers straight from its lane.
+With only the lane-by-lane form, each of the 8 A values would first need a `dup`
+into its own register. That costs 8 more instructions per step and registers the tile
+needs. The 24 accumulators use 24 of the 32 registers. Extra instructions besides the
+loads, `fmla`s, pointer updates and the loop counter, or `str q`/`ldr q` to `[sp, …]` (spills), would
+mean the kernel lost its shape.
 
 ## Noise checklist
 

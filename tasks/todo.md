@@ -136,7 +136,7 @@ Implemented; left uncommitted for review. `--quick` takes ~1.2 s; naive runs at
 ### Checkpoint 1: First slice
 - [x] Standard checks pass; `cargo test --workspace` passes.
 - [x] `naive` is correct and its numbers are in the report.
-- [ ] Review with Felix.
+- [x] Review with Felix. (Signed off 2026-12-17.)
 
 Agent review (done late, after Tasks 5–6 were committed): debug and release test
 suites pass, including 1024³; clippy and `cargo fmt -p kernels --check` are clean.
@@ -254,7 +254,7 @@ compute-bound: the lowest intensity, `stem` at 5.0 FLOP/B × ~66 GB/s, is above 
 - [x] Standard checks pass.
 - [x] Report shows peak, bandwidth, % of peak and roofline; the probes pass their
       sanity checks.
-- [ ] Review with Felix.
+- [x] Review with Felix. (Signed off 2026-12-17.)
 
 Agent review: the debug test suite, clippy and `cargo fmt -p kernels --check` pass.
 `report --quick` takes 4.8 s and prints the sweep, the thread table, bandwidth, and
@@ -943,8 +943,45 @@ workspace tests with all features and workspace clippy pass. `report --quick` ta
 **Scope:** Small
 
 ### Checkpoint 6: SIMD
-- [ ] `neon` is correct; the perf log shows the tuning history and the % of peak.
-- [ ] Review with Felix.
+- [x] `neon` is correct; the perf log shows the tuning history and the % of peak.
+- [x] Review with Felix. (Signed off 2026-12-17.)
+
+Checkpoint audit (2026-12-17, clean tree at `a268f58`; done after Tasks 21–22, which
+started before this sign-off). No code changes.
+
+- **Correct.** Debug suite: 87 unit + 13 integration tests pass (1024³ ignored).
+  Release with all features: 87 + 14 + the trace test pass, 1024³ included. The `neon`
+  coverage is 8 microkernel unit tests: every tile from 1 × 1 to 8 × 12, overwrite and
+  accumulate, kc = 37 / 1 / 0, and three panic cases. On top of those come the
+  f64-oracle suite over every variant and `packed_loops_match_reference_across_block_boundaries`,
+  which crosses `neon`'s KC = 1024 and NC = 2040. `neon_is_the_fastest_single_threaded_variant_on_aarch64`
+  checks the registry. Each of the 5 `unsafe` blocks in `neon.rs` has a `// SAFETY:`
+  comment, backed by the compile-time NEON assert. `cargo fmt --check` and
+  clippy (`--all-targets --all-features -D warnings`) are clean.
+- **Perf log.** It has the `neon` rows for Task 19 (untuned, 107.9 GFLOP/s = 83.3% at
+  1024³) and Task 20 (tuned, 110.3 = 85.1%), plus the five tuning attempts (KC, MC,
+  NC, k-unroll, alignment) with tables and kept/reverted status. It also covers the
+  `packed` inlining regression and its fix, and the comparison with `matrixmultiply`
+  (97% at 1024³, ahead at 2048³; model shapes 15–30% behind).
+- **Fresh check.** `report --quick --variant packed,neon`, report
+  `20261217T185602Z-a268f58`, load average ~3.3–4.2, 5.2 s. `neon` at 1024³: 114.0
+  GFLOP/s. That reads as 98.3% of this run's peak, but the peak probe came in low
+  (115.9 GFLOP/s), so against the logged 129.7 it is 87.9%. It is 1.05× `matrixmultiply`
+  (108.4) and 2.4× `packed` (46.7). Model shapes match the log: stem 53.2 vs 77.3,
+  mid 74.6 vs 95.6, pointwise 87.7 vs 103.0, deep 65.0 vs 78.9 (`neon` vs
+  `matrixmultiply`). Milestone: ≥ 50% target and 75% stretch both met at 1024³.
+- **README asm section fixed (after Felix's OK).** The table mixed standard ARM syntax
+  (`fmla v0.4s, …`, `ld1 {v1.4s}`) with the Apple syntax `cargo asm` prints on
+  macOS. It also lacked the by-element `fmla.4s vN, vB, vA[lane]` that `neon` emits.
+  Now the table is all in macOS syntax, checked against `cargo asm` and against
+  `objdump` of hand-assembled instructions, with a note on the Linux syntax. The
+  by-element row comes first. There is a new `cargo asm` command for
+  `kernels::matmul::neon::microkernel`, which is now its own symbol and no longer
+  inlined into `neon::matmul` as Task 19 recorded. The section also shows the real
+  inner loop and explains why the by-element form saves 8 `dup`s per k step.
+- Not a regression, but known: the model shapes trail `matrixmultiply`. The perf log
+  points to per-call packing/allocation and the edge-tile stack path; both are out of
+  scope for this milestone.
 
 ---
 
@@ -1070,8 +1107,45 @@ Tests:
 **Scope:** Small
 
 ### Checkpoint 7: Done
-- [ ] The spec's milestone table is filled in from the perf log (actual against
+- [x] The spec's milestone table is filled in from the perf log (actual against
       expected).
-- [ ] All spec success criteria are met; `cargo test --workspace` passes.
-- [ ] `SPEC.md` status set to done, with a short outcome section.
-- [ ] Review with Felix.
+- [x] All spec success criteria are met; `cargo test --workspace` passes.
+- [x] `SPEC.md` status set to done, with a short outcome section.
+- [x] Review with Felix. (Signed off 2026-12-17.)
+
+Checkpoint audit (2026-12-17, `a268f58` plus the uncommitted README asm fix; no code
+changes). `cargo test --workspace` passes. Walk-through of the success criteria:
+
+1. **Pass.** I re-ran the off-by-one check by hand: `0..d.k.saturating_sub(1)` in
+   `naive` fails the edge-shape and random-shape suites with a readable message, e.g.
+   ``variant `naive` at m×k×n = 1×1×1: … worst C[0, 0] = 0, expected 0.329…``.
+   Then I restored the file with `git checkout`.
+2. **Pass.** No change since Checkpoint 3, which proved it with a one-line `extra`
+   variant. Tasks 18–21 added `packed`, `neon` and `parallel` with no test or bench
+   edits beyond new invariants. `parallel` also needed the `--threads` plumbing for
+   `threaded`, which the spec asks for.
+3. **Pass.** The full `report --quick` takes 9 s including Cargo. It has the header
+   (M3 Pro, 6 + 6, 128 KiB / 16 MiB, rustc, release, commit + dirty), the peak and
+   thread tables, bandwidth L1 → L2 → DRAM (162 → 104 → 73 GB/s), all 6 variants
+   (`parallel` at 1, 2, 4, 6 and 12 threads) and both references. It wrote
+   `results.json`, which parses, and `summary.md`.
+4. **Pass.** `--list` shows 65 benches; `task22-before` baselines and `change/` dirs
+   exist under `target/criterion`.
+5. **Pass.** The trace example writes 24 `matmul` events (12 B/E pairs) inside 6
+   `forward` events, with `variant, m, k, n` args. `cargo tree -e normal` shows only
+   `rayon`. `span_overhead/{direct,no_subscriber,registry}` exist.
+6. **Pass, load-sensitive.** SIMD peak 115–119 GFLOP/s, inside the 30–300 range.
+   1 → 6 thread FMA scaling over 4 runs: 4.88×, 5.24×, 4.91×, 5.18×. These ran on
+   battery, with an unrelated `dns_query_parse` at 100% of one core and load average
+   3–5. Earlier quiet runs gave 5.12–5.31× (Checkpoints 2 and 3).
+7. **Pass.** `cargo fmt --check`, kernels clippy and workspace clippy
+   (`--all-targets --all-features -D warnings`) are clean. The README covers every tool.
+
+The milestone table in `SPEC.md` uses the logged full reports. The same conditions
+lowered `parallel`'s fresh 6-thread speedups: two full `--variant parallel --threads 1,6`
+reports gave 4.01× / 3.99× at 1024³ and 4.47× / 4.61× at 2048³ (logged: 4.59× /
+5.22×). HEAD's `parallel.rs` is identical to the Task 22 tree that was measured. The
+spec's Outcome section records the caveat and the command to confirm on mains power.
+
+Felix signed off on Checkpoints 1, 2 and 7 on 2026-12-17. All tasks and checkpoints are
+complete.

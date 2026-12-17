@@ -1,6 +1,40 @@
 # Spec: `kernels` crate — matmul and performance measurement
 
-Status: **Approved.** Plan: [tasks/plan.md](tasks/plan.md), tasks: [tasks/todo.md](tasks/todo.md).
+Status: **Done** (2026-12-17, commit `a268f58`). Plan: [tasks/plan.md](tasks/plan.md),
+tasks: [tasks/todo.md](tasks/todo.md), results: [docs/kernels/perf-log.md](docs/kernels/perf-log.md).
+
+## Outcome
+
+All 22 tasks are delivered, and success criteria 1–7 pass. Criterion 6 is
+load-sensitive; see below.
+
+- **Single thread.** The ladder runs from `naive` at 2.8 GFLOP/s (512³) to `neon` at
+  110.3 GFLOP/s at 1024³. That is 85.1% of the measured FMA peak and 97% of
+  `matrixmultiply`, and `neon` is ahead of it at 2048³. Accelerate (AMX, reference
+  only) reaches 430–1590 GFLOP/s, above the NEON peak.
+- **Threads.** `parallel` scales 4.59× at 1024³ and 5.22× at 2048³ on 6 threads, and
+  5.15× / 6.18× on 12 (mixed P/E). 12 threads beat 6 only at 1024³ and above.
+- **Infrastructure.** Every variant is checked against the f64 oracle under the rigorous
+  bound. criterion handles A/B runs. The report covers peaks, bandwidth, roofline,
+  threads and JSON. There are the perf log, `trace` spans for Perfetto, and a
+  profiling and assembly guide in `crates/kernels/README.md`.
+- **Deviations.** `tests/trace.rs` tests the `trace` feature. With `parallel`, `kernels`
+  gained `rayon` as its only normal dependency. Reference variants live in
+  `support/reference.rs`, shared by the bench and the report.
+- **Measurement caveat.** Checkpoint 7's re-check (2026-12-17) ran on battery, with an
+  unrelated process at 100% of one core. It measured a SIMD peak of 115–119 GFLOP/s
+  (logged: 126–130) and FMA scaling of 4.88–5.24× from 1 to 6 threads. `parallel`
+  reached 4.0× at 1024³ and 4.5–4.6× at 2048³ on 6 threads. Those conditions break
+  the README's noise checklist, so the numbers here come from the logged full reports.
+  To confirm on mains power with other apps closed:
+  `cargo run -p kernels --release --example report -- --variant parallel --threads 1,6`.
+- **Left for the `vision` spec:**
+  - the model-like shapes trail `matrixmultiply` by 15–30% on one thread (per-call
+    allocation and packing, edge tiles through the stack path);
+  - a 2D ic × jc split doubles `stem` on 6 threads, but needs a raw-pointer C in
+    `packed::Microkernel`;
+  - the thread count per call: on the 12-thread global pool, shapes below 1024³ run
+    faster on 6 threads.
 
 ## Context
 
@@ -337,13 +371,16 @@ at the same thread count. They tell us when a step delivered, when to stop, and 
 a measurement is suspect (for example, `naive` at 50% means the compiler deleted the
 work). They are targets, not gates; model-like shapes will reach lower percentages:
 
-| Variant | Expectation |
-|---|---|
-| `naive` | ~1–3% |
-| `reordered` | ~10–20% (if auto-vectorised) |
-| `tiled` | ~20–35% |
-| `packed` + `neon` | ≥ 50%, stretch 75%; match `matrixmultiply` |
-| `parallel` (6 threads) | ≥ 4.5× its single-thread result |
+| Variant | Expectation | Actual (perf log, 1024³ unless noted) |
+|---|---|---|
+| `naive` | ~1–3% | 2.2% at 512³ (2.8 GFLOP/s). Capped at 512, so no 1024³ run. **Met.** |
+| `reordered` | ~10–20% (if auto-vectorised) | 24.7% (28.6 GFLOP/s); 22.6% of the 126.4 GFLOP/s reference peak. Vectorised as `fmul.4s` + `fadd.4s`, without `fmla`. **Slightly above.** |
+| `tiled` | ~20–35% | 20.0% (25.8 GFLOP/s), slower than `reordered`: power-of-two cache-set conflicts. 26.2% at 512³, and +15–30% over `reordered` at 520³, 1000³ and 1040³. **Bottom of the band.** |
+| `packed` (scalar step) | — | 41.8% (48.3 GFLOP/s), 1.9× `tiled`. |
+| `packed` + `neon` | ≥ 50%, stretch 75%; match `matrixmultiply` | 85.1% (110.3 GFLOP/s), 97% of `matrixmultiply` (113.2). Ahead at 2048³ (111.1 vs 105.6). Model shapes trail it by 15–30%. **Met, including the stretch.** |
+| `parallel` (6 threads) | ≥ 4.5× its single-thread result | 4.59× (492.2 GFLOP/s); 5.22× at 2048³. **Met**, load-sensitive (see Outcome). |
+
+Percentages are of the SIMD peak measured in the same report run, as logged.
 
 ## Out of Scope
 
