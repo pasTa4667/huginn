@@ -83,11 +83,52 @@ It returns:
 - per-stage times: decode, preprocess, forward, mask, encode.
 
 **Acceptance criteria:**
-- [ ] The classifier input equals `image_tensor(raw)` bit for bit for JPEG, PNG, RGBA
+- [x] The classifier input equals `image_tensor(raw)` bit for bit for JPEG, PNG, RGBA
       and EXIF-rotated inputs.
-- [ ] The padding box matches `ImageOps.pad` for landscape, portrait and square
+- [x] The padding box matches `ImageOps.pad` for landscape, portrait and square
       sources, and a known synthetic mask comes back at the source size unchanged.
-- [ ] Stage times sum to the total.
+- [x] Stage times sum to the total.
+
+Implemented. `predict(raw, forward, *, usability_threshold)` returns a `Prediction`:
+`orientation` (as `vehicles predict`), `usability` (as `usability predict`), `png`,
+`alpha`, `times_ms` per `STAGES` and `total_ms`. The usability threshold is a keyword
+argument because it lives in the usability run's config; the orientation threshold is
+`training.decide`'s. Choices to review:
+- **Forward contract:** numpy in and out: (1, 3, 224, 224) float32 and (1, 2) int64 source
+  size in; orientation, usability and mask logits out. ONNX Runtime and CoreML take
+  numpy natively; `torch_forward(model)` wraps PyTorch, zero-copy.
+- **Stages:** `forward` is the runtime call only. Decisions (softmax/sigmoid, a few µs)
+  are counted in `mask`. Times come from consecutive clock marks, so stages sum to the
+  total up to float rounding.
+- **Mask:** sigmoid, crop to `padding_box(size)`, bilinear resize of the float
+  probabilities to the source size, then rounding to 8 bits, then `combine_alpha`.
+  `padding_box` reproduces `ImageOps.contain`/`pad`'s rounding instead of padding a
+  dummy image, which would cost a source-size resize per call.
+- **Empty mask:** `png` is None (`Prediction.empty`), and the alpha and times are kept
+  for scoring, like `EmptyMaskError` in the background benchmark.
+
+Tests: 21 new, failing first against missing functions. The known-mask test uses
+sources of 224×112, 112×224 and 224×224, where the crop is not rescaled, so random
+8-bit masks must come back byte for byte. Scaled sources (including 1000×3) must come
+back fully opaque with no padding bleed. Checked by hand, then reverted; each fails a
+test: floor instead of round when centring, no padding crop, no `min` with the original
+alpha, bicubic preprocessing, `>` instead of `>=` at the threshold.
+
+Manual check (usability run `…9147bb`, untrained `w32e`, seed 0, PyTorch CPU, 4
+threads, second call per image). For all 5 sources, decisions match `usability predict`
+and the orientation and unusable scores are equal as floats. Every image gives an RGBA PNG
+(the untrained mask is ~0.5 everywhere, so the cutouts are half transparent). One-off
+timings on a dev machine, not budget numbers:
+
+| source | size | orientation | usability | decode | preprocess | forward | mask | encode | total ms |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| `…5bdf….png` | 306×164 | right | usable | 0.2 | 0.9 | 12.4 | 0.4 | 3.1 | 17.0 |
+| `…5b8e….png` | 384×249 | left | usable | 0.8 | 1.2 | 12.1 | 0.4 | 3.9 | 18.4 |
+| `019c959f….jpg` | 170×93 | right | usable | 0.1 | 0.6 | 12.1 | 0.3 | 1.1 | 14.3 |
+| `119aee6e….jpg` | 220×128 | right | usable | 0.2 | 0.7 | 12.3 | 0.3 | 1.9 | 15.4 |
+| `392ccd22….jpg` | 220×128 | right | usable | 0.2 | 0.7 | 12.5 | 0.3 | 1.7 | 15.3 |
+
+`…5b8e….png` has its own alpha: the cutout is cropped to it (350×184).
 
 **Verification:** standard checks. Manual check: run 5 real sources through the path
 with the untrained decoder. The decisions match `huginn vehicles usability predict`, a
