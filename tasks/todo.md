@@ -162,10 +162,40 @@ reference) pairs.
 Synthetic fixtures only; no CLI yet.
 
 **Acceptance criteria:**
-- [ ] A perfect stub mask scores IoU 1.0 and leakage 0 and passes. A mask that keeps a
+- [x] A perfect stub mask scores IoU 1.0 and leakage 0 and passes. A mask that keeps a
       ground shadow fails on edge leakage.
-- [ ] Per-stage percentiles and the decision match hand-computed values.
-- [ ] The report is published atomically, and its JSON contains no NaN.
+- [x] Per-stage percentiles and the decision match hand-computed values.
+- [x] The report is published atomically, and its JSON contains no NaN.
+
+Implemented. `evaluate_items(items, forward, *, usability_threshold, clock, warmup=3)`
+takes `Item(name, raw, reference)` and returns an `Evaluation`: per-image rows (metrics
+plain and with the 3 px band, `categorize` category, `tags_for` tags, size, empty flag,
+orientation label, usability decision and score, stage times) and the 20 worst images
+with their source and alpha. `stage_latency`, `decide_mask(quality, latency)`,
+`report(evaluation)` and `publish_report(evaluation, *, output_root, context)` build on
+it. Choices to review:
+- **Warm-up:** 3 untimed calls first, as in the background benchmark, so p95 is not a
+  cold start. They are neither timed nor scored.
+- **Groups are computed, not read:** `categorize(decode)` and `tags_for(decode,
+  reference)` are what `sample`/`reference` stored for the frozen set, and they also
+  work for validation images that have no stored group.
+- **Bars:** `MIN_IOU`, `MIN_GROUP_IOU`, `MAX_LEAKAGE` and `EDGE_BAND` are imported from
+  `background_eval`; only `MAX_P95_MS = 30` is new. The p95 is end to end (`total`).
+  Empty groups are skipped, as in the background decision.
+- **Sheets:** only the 20 worst (row, source, alpha) are kept while iterating, so
+  memory stays bounded on validation. `report.json` lists the 10 worst (`worst()`).
+- **Report:** `report.json` (kind `mask-report`, caller `context`, count, quality,
+  `latency_ms` per stage and total, decision, worst, sheets, images, environment with
+  torch, code revision), `summary.md`, `sheets/`. It is staged in a temporary directory
+  and published with `_publish`; `_json` refuses NaN, and empty groups are `null`.
+
+Tests: 13 new, failing first against missing functions. The stub runtime segments the
+224 input by colour, on lossless 224×112 sources whose crop is not rescaled: the red
+body only (perfect), body plus a grey ground shadow, or the body grown by a halo.
+Checked by hand, then reverted; each fails a test: `>=` at the leakage bar, p50 instead
+of p95, no 3 px band (caught only after adding the halo test), no warm-up, no group
+bar, keeping one sheet image. A stub report published by hand: the summary reads
+correctly, and the sheet shows the kept shadow on dark and light.
 
 **Verification:** standard checks.
 

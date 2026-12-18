@@ -1,11 +1,12 @@
 """Offline contracts for the vehicle mask head: designs, combined model, timed path."""
 
 import io
+import json
 
 import numpy as np
 import pytest
 import torch
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from torchvision.models import resnet18
 
 from huginn.vehicles import mask_model as model
@@ -247,3 +248,207 @@ def test_torch_forward_runs_the_combined_model(heads):
     assert list(result.orientation["scores"].values()) == scores
     assert result.alpha.size == usability_model.source_size(raw)
     assert not combined.mask.training
+
+
+# --- scored report ---------------------------------------------------------------------
+
+BODY = (12, 10, 211, 89)  # inclusive box of the red body in a 224×112 source
+SHADOW = (70, 90, 129, 94)  # grey ground shadow under the body, touching it
+
+
+def _shadow_scene(shift: int) -> tuple[bytes, Image.Image]:
+    """A lossless 224×112 PNG whose crop in the 224 input is not rescaled, and its body."""
+    left, top, right, bottom = BODY
+    body = (left + shift, top, right + shift - 8, bottom)
+    image = Image.new("RGB", (224, 112), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle(body, fill=(180, 20, 20))
+    draw.rectangle(SHADOW, fill=(120, 120, 120))
+    reference = Image.new("L", image.size, 0)
+    ImageDraw.Draw(reference).rectangle(body, fill=255)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue(), reference
+
+
+def _items(count=5):
+    return [
+        model.Item(f"scene-{shift}.png", *_shadow_scene(shift)) for shift in range(0, 2 * count, 2)
+    ]
+
+
+def _segmenting(keep_shadow: bool, halo: int = 0):
+    """A stub runtime that segments the input by colour: the body only, or body and shadow;
+    ``halo`` grows the found region by that many pixels."""
+    mean = np.array(training.CONFIG["preprocessing"]["mean"], dtype=np.float32)[:, None, None]
+    std = np.array(training.CONFIG["preprocessing"]["std"], dtype=np.float32)[:, None, None]
+
+    def forward(x, size):
+        rgb = x[0] * std + mean
+        found = rgb.min(axis=0) < 0.9 if keep_shadow else rgb[0] - rgb[1] > 0.3
+        if halo:
+            grown = Image.fromarray(found.astype(np.uint8) * 255).filter(
+                ImageFilter.MaxFilter(2 * halo + 1)
+            )
+            found = np.asarray(grown) > 0
+        orientation, usability, _ = _outputs()
+        return orientation, usability, np.where(found, 30.0, -30.0)[None, None].astype(np.float32)
+
+    return forward
+
+
+def _ticks(step_s=0.001):
+    now = [0.0]
+
+    def clock():
+        now[0] += step_s
+        return now[0]
+
+    return clock
+
+
+def _evaluate(keep_shadow=False, halo=0, **kwargs):
+    return model.evaluate_items(
+        _items(), _segmenting(keep_shadow, halo), usability_threshold=0.5, clock=_ticks(), **kwargs
+    )
+
+
+def test_perfect_mask_scores_one_and_passes():
+    evaluation = _evaluate()
+    assert len(evaluation.images) == 5
+    for row in evaluation.images:
+        assert row["category"] == "white" and row["tags"] == []
+        assert (row["iou"], row["mae"], row["leakage"], row["edge_leakage"]) == (1.0, 0, 0, 0)
+        assert not row["empty"] and (row["width"], row["height"]) == (224, 112)
+        assert row["orientation"] == training.CLASS_ORDER[0] and row["usability"] == "unusable"
+        assert tuple(row["times_ms"]) == model.STAGES
+    report = model.report(evaluation)
+    assert report["quality"]["overall"]["iou"] == 1.0
+    assert report["quality"]["category"]["other"] == {
+        "count": 0,
+        "iou": None,
+        "mae": None,
+        "leakage": None,
+        "edge_leakage": None,
+    }
+    assert report["decision"]["passed"] and report["decision"]["failures"] == []
+
+
+def test_mask_keeping_a_ground_shadow_fails_on_edge_leakage_only():
+    evaluation = _evaluate(keep_shadow=True)
+    quality = model.report(evaluation)["quality"]
+    assert quality["overall"]["iou"] >= 0.97
+    assert quality["overall"]["edge_leakage"] > 0.005
+    decision = model.report(evaluation)["decision"]
+    assert not decision["passed"]
+    assert len(decision["failures"]) == 1 and "leakage beyond 3 px" in decision["failures"][0]
+
+
+def test_a_halo_within_the_band_leaks_but_not_beyond_it():
+    for row in _evaluate(halo=2).images:
+        assert row["leakage"] > 0.005 and row["edge_leakage"] == 0
+    for row in _evaluate(halo=4).images:
+        assert row["edge_leakage"] > 0
+
+
+def test_warm_up_calls_are_not_timed_or_scored():
+    calls = []
+    forward = _segmenting(False)
+
+    def counting(x, size):
+        calls.append(size)
+        return forward(x, size)
+
+    evaluation = model.evaluate_items(
+        _items(4), counting, usability_threshold=0.5, clock=_ticks(), warmup=3
+    )
+    assert len(calls) == 7 and len(evaluation.images) == 4
+    with pytest.raises(ValueError, match="no items"):
+        model.evaluate_items([], counting, usability_threshold=0.5)
+
+
+def test_stage_percentiles_match_hand_computed_values():
+    rows = [
+        {
+            "times_ms": {stage: float(i * (k + 1)) for k, stage in enumerate(model.STAGES)},
+            "total_ms": float(i * 15),
+        }
+        for i in range(1, 21)
+    ]
+    latency = model.stage_latency(rows)
+    assert tuple(latency) == (*model.STAGES, "total")
+    # numpy's linear percentile over 1..20: p50 = 10.5, p95 = 19 + 0.05 = 19.05
+    assert latency["decode"] == pytest.approx({"mean": 10.5, "p50": 10.5, "p95": 19.05, "max": 20})
+    assert latency["encode"]["p95"] == pytest.approx(5 * 19.05)
+    assert latency["total"] == pytest.approx(
+        {"mean": 157.5, "p50": 157.5, "p95": 285.75, "max": 300}
+    )
+
+
+def _quality(iou=0.97, group=0.95, edge=0.005):
+    summary = {"count": 3, "iou": iou, "mae": 0.01, "leakage": 0.01, "edge_leakage": edge}
+    empty = dict.fromkeys(summary, None) | {"count": 0}
+    return {
+        "overall": summary,
+        "category": {"white": {**summary, "iou": group}, "other": empty},
+        "tag": {"light_vehicle": {**summary, "iou": group}, "large": empty},
+    }
+
+
+@pytest.mark.parametrize(
+    ("quality", "p95", "failures"),
+    [
+        (_quality(), 30.0, []),  # every bar met exactly
+        (_quality(iou=0.9699), 30.0, ["overall IoU 0.9699 < 0.97"]),
+        (
+            _quality(group=0.9499),
+            30.0,
+            ["category white IoU 0.9499 < 0.95", "tag light_vehicle IoU 0.9499 < 0.95"],
+        ),
+        (_quality(edge=0.0051), 30.0, ["leakage beyond 3 px 0.51% > 0.5%"]),
+        (_quality(), 30.01, ["p95 30.0 ms > 30 ms end to end"]),
+    ],
+)
+def test_decision_applies_the_bars(quality, p95, failures):
+    latency = {"total": {"mean": 1.0, "p50": 1.0, "p95": p95, "max": p95}}
+    decision = model.decide_mask(quality, latency)
+    assert decision["failures"] == failures
+    assert decision["passed"] == (not failures)
+
+
+def _strict_json(path):
+    def refuse(constant):
+        raise AssertionError(f"non-standard JSON constant {constant}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=refuse)
+
+
+def test_report_is_published_atomically_without_nan(tmp_path):
+    evaluation = _evaluate(keep_shadow=True)
+    root = tmp_path / "reports"
+    destination = model.publish_report(evaluation, output_root=root, context={"design": "w16"})
+    assert [p.name for p in root.iterdir()] == [destination.name]
+    report = _strict_json(destination / "report.json")
+    assert report["kind"] == "mask-report" and report["report_id"] == destination.name
+    assert report["context"] == {"design": "w16"}
+    assert [row["name"] for row in report["images"]] == [item.name for item in _items()]
+    assert report["latency_ms"]["forward"]["p95"] == pytest.approx(1.0)
+    assert report["latency_ms"]["total"]["p50"] == pytest.approx(5.0)
+    assert report["decision"]["passed"] is False
+    assert report["worst"][0]["name"] == "scene-0.png"
+    assert "cpu" in report["environment"] and "code_revision" in report
+    assert report["sheets"] == {"path": "sheets", "images": 5}
+    assert sorted(p.name for p in (destination / "sheets").iterdir()) == ["001.jpg"]
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert "fails" in summary and "leakage beyond 3 px" in summary
+
+
+def test_a_failed_report_publishes_nothing(tmp_path, monkeypatch):
+    def broken(items, directory):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(model, "write_sheets", broken)
+    root = tmp_path / "reports"
+    with pytest.raises(OSError, match="disk full"):
+        model.publish_report(_evaluate(), output_root=root)
+    assert list(root.iterdir()) == []

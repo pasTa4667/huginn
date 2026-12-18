@@ -9,12 +9,19 @@ both existing heads stay in eval mode without gradients, even in ``train()``.
 ``predict`` is the one timed path from encoded bytes to the answers and the cutout PNG,
 shared by the latency budget, validation and the test. Its forward step is a pluggable
 callable on numpy arrays, so PyTorch, ONNX Runtime and CoreML time the same work.
+
+``evaluate_items`` scores that path against reference alphas with the background
+benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
+``summary.md`` and worst-image sheets under a new id, atomically.
 """
 
 import math
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -31,6 +38,26 @@ from .background import (
     encode_png,
     flatten_on_white,
 )
+from .background_eval import (
+    EDGE_BAND,
+    MAX_LEAKAGE,
+    MIN_GROUP_IOU,
+    MIN_IOU,
+    WARMUP,
+    _json,
+    _new_id,
+    aggregate,
+    alpha_mae,
+    background_leakage,
+    categorize,
+    environment,
+    iou,
+    latency_stats,
+    tags_for,
+    worst,
+    write_sheets,
+)
+from .source import _code_provenance, _publish, _safe_absolute
 from .training import CLASS_ORDER, CONFIG, decide
 from .usability_data import OUTPUTS, REASONS
 from .usability_model import UsabilityHead, freeze
@@ -239,3 +266,230 @@ def torch_forward(model: VehicleModel) -> Forward:
         return tuple(output.numpy() for output in outputs)
 
     return forward
+
+
+# --- scored report ---------------------------------------------------------------------
+
+MAX_P95_MS = 30.0  # end to end, PNG encoding included
+SHEET_IMAGES = 20  # worst images on dark/light sheets
+LATENCY_KEYS = (*STAGES, "total")
+
+
+class Item(NamedTuple):
+    """One scored image: encoded source bytes and its L reference alpha at the source size."""
+
+    name: str
+    raw: bytes
+    reference: Image.Image
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """Per-image rows in item order, and the worst images' (row, RGBA source, alpha)."""
+
+    images: list[dict]
+    worst: list[tuple[dict, Image.Image, Image.Image]]
+
+
+def _rank(row: dict) -> tuple:
+    return row["iou"], -row["leakage"], row["name"]  # as background_eval.worst
+
+
+def evaluate_items(
+    items: Iterable[Item],
+    forward: Forward,
+    *,
+    usability_threshold: float,
+    clock=perf_counter,
+    warmup: int = WARMUP,
+) -> Evaluation:
+    """Timed path over every item after ``warmup`` untimed calls; scored like a candidate.
+
+    Each row has the background metrics (IoU, MAE, leakage, leakage beyond the 3 px band),
+    the group (``categorize``, ``tags_for``), the decisions and the per-stage times.
+    """
+    items = list(items)
+    if not items:
+        raise ValueError("no items to evaluate")
+    for item in items[:warmup]:
+        predict(item.raw, forward, usability_threshold=usability_threshold, clock=clock)
+    images, kept = [], []
+    for item in items:
+        result = predict(item.raw, forward, usability_threshold=usability_threshold, clock=clock)
+        image = decode_full(item.raw)  # outside the timed path
+        alpha, reference = np.asarray(result.alpha), np.asarray(item.reference.convert("L"))
+        row = {
+            "name": item.name,
+            "category": categorize(image),
+            "tags": tags_for(image, item.reference.convert("L")),
+            "width": image.width,
+            "height": image.height,
+            "iou": iou(alpha, reference),
+            "mae": alpha_mae(alpha, reference),
+            "leakage": background_leakage(alpha, reference),
+            "edge_leakage": background_leakage(alpha, reference, band=EDGE_BAND),
+            "empty": result.empty,
+            "orientation": result.orientation["label"],
+            "usability": result.usability["decision"],
+            "unusable_score": result.usability["unusable_score"],
+            "times_ms": result.times_ms,
+            "total_ms": result.total_ms,
+        }
+        images.append(row)
+        kept = sorted([*kept, (row, image, result.alpha)], key=lambda entry: _rank(entry[0]))
+        del kept[SHEET_IMAGES:]
+    return Evaluation(images, kept)
+
+
+def stage_latency(rows: list[dict]) -> dict:
+    """Mean, p50, p95 and max per stage and end to end."""
+    stats = {stage: latency_stats([row["times_ms"][stage] for row in rows]) for stage in STAGES}
+    return {**stats, "total": latency_stats([row["total_ms"] for row in rows])}
+
+
+def decide_mask(quality: dict, latency: dict) -> dict:
+    """The background bars for the mask head: quality as u2net-aspect, p95 ≤ 30 ms."""
+    failures = []
+    overall = quality["overall"]
+    if overall["iou"] is None or overall["iou"] < MIN_IOU:
+        failures.append(f"overall IoU {_number(overall['iou'], '.4f')} < {MIN_IOU}")
+    for kind in ("category", "tag"):
+        for name, group in quality[kind].items():
+            if group["count"] and group["iou"] < MIN_GROUP_IOU:
+                failures.append(f"{kind} {name} IoU {group['iou']:.4f} < {MIN_GROUP_IOU}")
+    edge = overall["edge_leakage"]
+    if edge is None or edge > MAX_LEAKAGE:
+        failures.append(f"leakage beyond {EDGE_BAND} px {_number(edge, '.2%')} > {MAX_LEAKAGE:.1%}")
+    p95 = latency["total"]["p95"]
+    if p95 > MAX_P95_MS:
+        failures.append(f"p95 {p95:.1f} ms > {MAX_P95_MS:.0f} ms end to end")
+    return {
+        "rule": (
+            f"IoU >= {MIN_IOU} overall and >= {MIN_GROUP_IOU} per category/tag, leakage "
+            f"beyond {EDGE_BAND} px of the vehicle <= {MAX_LEAKAGE:.1%}, end-to-end p95 <= "
+            f"{MAX_P95_MS:.0f} ms"
+        ),
+        "passed": not failures,
+        "failures": failures,
+    }
+
+
+def _number(value, pattern: str) -> str:
+    return "–" if value is None else format(value, pattern)
+
+
+def report(evaluation: Evaluation) -> dict:
+    """Aggregates, per-stage latency, the decision and the 10 worst images."""
+    quality = aggregate(evaluation.images)
+    latency = stage_latency(evaluation.images)
+    return {
+        "count": len(evaluation.images),
+        "quality": quality,
+        "latency_ms": latency,
+        "decision": decide_mask(quality, latency),
+        "worst": worst(evaluation.images),
+    }
+
+
+def _summary(results: dict) -> str:
+    decision = results["decision"]
+    lines = [
+        f"# Mask report {results['report_id']}",
+        "",
+        f"{results['count']} images, created {results['created_at']}. Context: "
+        + (", ".join(f"{k} `{v}`" for k, v in results["context"].items()) or "none")
+        + ".",
+        "",
+        "## Decision",
+        "",
+        f"Rule: {decision['rule']}.",
+        "",
+        "**passes**" if decision["passed"] else "**fails:** " + "; ".join(decision["failures"]),
+        "",
+        f"## Quality (IoU / leakage / leakage beyond {EDGE_BAND} px / MAE)",
+        "",
+        "| group | count | IoU | leakage | edge leakage | MAE |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    quality = results["quality"]
+    groups = [("overall", quality["overall"])] + [
+        (f"{kind} {name}", value)
+        for kind in ("category", "tag")
+        for name, value in quality[kind].items()
+    ]
+    for name, value in groups:
+        lines.append(
+            f"| {name} | {value['count']} | {_number(value['iou'], '.4f')} "
+            f"| {_number(value['leakage'], '.2%')} | {_number(value['edge_leakage'], '.2%')} "
+            f"| {_number(value['mae'], '.4f')} |"
+        )
+    lines += [
+        "",
+        "## Latency (ms)",
+        "",
+        "| stage | mean | p50 | p95 | max |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for stage, value in results["latency_ms"].items():
+        lines.append(
+            f"| {stage} | {value['mean']:.1f} | {value['p50']:.1f} | {value['p95']:.1f} "
+            f"| {value['max']:.1f} |"
+        )
+    lines += ["", f"## Worst images (sheets in `{results['sheets']['path']}/`)", ""]
+    for rank, row in enumerate(results["worst"], start=1):
+        lines.append(
+            f"{rank}. `{row['name']}` {' '.join([row['category'], *row['tags']])}: IoU "
+            f"{row['iou']:.3f}, leakage {row['leakage']:.2%}, edge {row['edge_leakage']:.2%}"
+        )
+    env = results["environment"]
+    lines += [
+        "",
+        "## Environment",
+        "",
+        f"{env['cpu']} ({env['cpu_count']} logical CPUs), {env['os']}; Python {env['python']}, "
+        f"torch {env['torch']}, onnxruntime {env['onnxruntime']}, numpy {env['numpy']}, "
+        f"Pillow {env['pillow']}.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def publish_report(
+    evaluation: Evaluation,
+    *,
+    output_root: str | Path = "data/vehicles/mask/reports",
+    context: dict | None = None,
+) -> Path:
+    """Publish ``report.json``, ``summary.md`` and worst-image sheets under a new id."""
+    root = _safe_absolute(output_root)
+    created, report_id = _new_id()
+    results = {
+        "format_version": 1,
+        "kind": "mask-report",
+        "report_id": report_id,
+        "created_at": created.isoformat(),
+        "context": dict(context or {}),
+        **report(evaluation),
+        "sheets": {"path": "sheets", "images": len(evaluation.worst)},
+        "images": evaluation.images,
+        "environment": {**environment(), "torch": torch.__version__},
+        **_code_provenance(),
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".mask-report-", dir=root) as temporary:
+        staged = Path(temporary) / "report"
+        staged.mkdir()
+        sheet_items = [
+            (
+                f"{rank}  {row['name']}  {row['category']}  IoU {row['iou']:.3f}  "
+                f"leak {row['leakage']:.2%}  edge-band leak {row['edge_leakage']:.2%}",
+                image,
+                alpha,
+            )
+            for rank, (row, image, alpha) in enumerate(evaluation.worst, start=1)
+        ]
+        write_sheets(sheet_items, staged / "sheets")
+        _json(staged / "report.json", results)
+        (staged / "summary.md").write_text(_summary(results), encoding="utf-8")
+        destination = root / report_id
+        _publish(staged, destination)
+    return destination
