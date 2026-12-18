@@ -55,6 +55,8 @@ The bit-identity test runs in eval and in train mode. Checked by hand, then reve
 dropping the `train()` override fails it. Pre-existing, not touched:
 `scripts/agent_label_vehicle_batch.py` fails ruff E501 and `ruff format --check`.
 
+Reviewed by Felix (2026-12-18), no changes.
+
 **Verification:** standard checks.
 
 **Dependencies:** None
