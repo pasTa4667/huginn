@@ -1,7 +1,8 @@
 # kernels
 
-CPU compute kernels (f32 matmul first) and the tooling to measure them. Design and goals:
-[SPEC.md](../../SPEC.md). History of results: [perf log](../../docs/kernels/perf-log.md).
+CPU compute kernels (f32 matmul first) and the tooling to measure them. How the variants
+work: [matmul variants](../../docs/kernels/matmul-variants.md). Targets and history of
+results: [perf log](../../docs/kernels/perf-log.md).
 
 Every matmul implementation is a `Variant` in `VARIANTS` (`src/matmul/mod.rs`). The tests,
 the criterion bench and the report all iterate that list, so a new variant is checked and
@@ -88,15 +89,15 @@ directories stay local; only the perf log is committed.
     bandwidth). Below the peak, the shape is memory-bound: past that point, better
     caching can't help. When GFLOP/s is far below the roofline, the kernel itself is
     the bottleneck.
-  - `speedup` is the 1-thread median over this one, for threaded variants. The spec's
-    target is ≥ 4.5× at 6 threads.
+  - `speedup` is the 1-thread median over this one, for threaded variants. The target
+    is ≥ 4.5× at 6 threads.
   - `(reference)` rows are `matrixmultiply` (tuned pure-Rust sgemm) and, on macOS,
     Accelerate. Accelerate runs on the AMX coprocessor and can exceed 100% of the NEON
     peak; it shows what the hardware can do, not a target.
 - **Perf-log rows.** Paste the notable ones into `docs/kernels/perf-log.md` and fill in
   the `change` column.
 
-The spec's [milestones](../../SPEC.md#success-criteria) say what % of peak each variant
+The [milestones](../../docs/kernels/perf-log.md#milestones) say what % of peak each variant
 should reach. A suspiciously fast result (`naive` at 50%) means the compiler removed work.
 
 ## Profiling with samply

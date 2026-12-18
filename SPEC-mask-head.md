@@ -1,0 +1,262 @@
+# Spec: `mask-head` — vehicle mask from the orientation encoder
+
+Status: **Approved (2026-12-18), revised the same day:** latency is now measured on the
+x86 target CPU. First module of the
+[vehicle vision map](SPEC.md). Plan: [tasks/plan.md](tasks/plan.md); tasks:
+[tasks/todo.md](tasks/todo.md). Idea and prototype timings:
+[docs/vehicle-mask-head.md](docs/vehicle-mask-head.md).
+
+## Objective
+
+Add a third head to the frozen ResNet18 orientation encoder: a small decoder that
+outputs the vehicle's alpha mask. One forward pass then returns orientation, usability
+and the mask. It replaces the separate background remover (`u2net-aspect`, 295 ms p95)
+at the same quality.
+
+People only ever see the cutout, in light and dark mode, so the mask covers the vehicle
+body only: no ground shadows, banners, badges, white mattes or halos.
+
+Done when:
+
+- the mask passes the `u2net-aspect` quality bars on the frozen background set (the
+  test, used once);
+- the combined model reaches p95 ≤ 30 ms end to end, PNG encoding included. This is
+  measured with the fastest off-the-shelf runtime on the x86 target CPU: Zen 4, CPU only,
+  4 threads (SPEC.md Decision 3). Pushing towards 15 ms is `vision`'s job;
+- orientation and usability outputs stay bit-identical in PyTorch.
+
+## Approach
+
+1. **Latency budget first.** Before any training, the frozen encoder is exported with
+   untrained candidate decoders: a few widths, with and without a light
+   full-resolution edge path. Each is timed end to end on the frozen set's images, with
+   p50 and p95 per stage.
+   - **The number that counts:** PyTorch CPU and ONNX Runtime CPU in a linux/amd64
+     container on our hosted Zen 4 VM, at 1, 4 and 8 threads.
+   - **For comparison, on the M3 Pro:** PyTorch CPU and MPS; ONNX Runtime on the CPU and
+     with the CoreML EP; CoreML directly, on all compute units, CPU + GPU, and CPU only.
+
+   Only designs that fit the budget on the x86 target get trained.
+2. **Distillation from a teacher.** `birefnet-general` (MIT; ~1 GB; it drafted the
+   frozen set's references) labels every eligible image once, offline. The decoder
+   learns the teacher's soft alpha.
+   - Sources with a clean real alpha (`Source.clean_alpha`) use that alpha as the label
+     instead.
+   - They are also composited onto synthetic backgrounds: off-white gradients, yellow
+     banners, baked-in checkerboards. Only the body is composited, so the harder
+     backgrounds get exact labels.
+3. **Train the decoder only.** It reads the encoder's maps at every scale (56×56 down to
+   7×7) through skip connections, top-down as in FPN or U-Net. The model is selected on
+   validation loss, earliest best.
+4. **Evaluate like a background candidate.** Quality is scored with the background
+   benchmark's own functions, groups, bars and worst-image sheets, so the results
+   compare directly with `u2net-aspect`. One timed path serves the budget, validation
+   and the test:
+   1. decode, flatten on white, and pad to 224 (the classifier's v1 preprocessing, from
+      the same decode);
+   2. one forward pass;
+   3. crop the padding off the mask and resize it to the source size;
+   4. take the minimum with the original alpha;
+   5. crop and encode as PNG.
+5. **Export** the selected model three ways, each checked against PyTorch:
+   - safetensors, for `vision`;
+   - ONNX, for ONNX Runtime;
+   - an `.mlpackage`, for CoreML.
+
+## Decisions
+
+1. **Input:** the classifier's existing 224×224 white-padded input, so one shared pass.
+   Changing it would change the classifier.
+2. **Output:** one channel, the vehicle body's alpha (0–1) at 224×224.
+   - **Shadows:** none in this spec. A follow-up can add either a synthetic contact
+     shadow or the real shadow as a second learned output.
+3. **Encoder frozen.** Unfreezing upper layers is a separate, later decision. It changes
+   orientation and usability, which would then need re-evaluation.
+4. **Eligible images:** the unique, decodable sources of snapshot
+   `20261201T092816.068320Z-…`, about 9,000. Excluded:
+   - the frozen set's 140 images and their near-duplicates (dHash-v1, normal or
+     mirrored, Hamming ≤ 4, as in `dataset.py`);
+   - for training only, images in the orientation and usability test splits. They may go
+     to validation. This keeps unfreezing possible later without contaminating those
+     tests.
+5. **Splits:** train/validation 85/15, seeded, grouped by near-duplicate. The frozen set
+   is the test: used once, after explicit approval, reserved in a ledger before
+   inference, as for the orientation and usability tests. Retesting after a failure
+   needs a newly frozen set.
+6. **Teacher masks are never edited.**
+   - Automatic checks drop obviously broken masks, for example empty or nearly
+     full-frame ones.
+   - A seeded sample of 200, plus everything the checks flag, is reviewed on sheets: the
+     agent first, then you. Rejected masks are excluded, and the sample's error rate is
+     recorded.
+7. **Quality is measured on the deployed runtime and precision,** for example ONNX
+   Runtime on the x86 CPU, not only in PyTorch f32.
+8. **Techniques.**
+   - Distillation, as above.
+   - Batch norm folded into the convolutions at export.
+   - Re-parameterised decoder blocks (train with extra branches, merge them into one conv
+     for inference) only if the budget is tight.
+   - int8 and other speed work belong to `vision`.
+9. **Dependencies:** `coremltools` (BSD-3-Clause) joins the optional `background` group,
+   next to `onnx` and `onnxruntime`. Nothing new in the main install. Safetensors files
+   are written by a small writer of our own; the `safetensors` package, already
+   installed with `transformers`, checks them in tests.
+
+## Commands
+
+```sh
+uv sync --group background                    # onnx, onnxruntime, rembg, coremltools
+
+# Labels: eligibility and the teacher, once; resumable
+uv run --group background huginn vehicles mask teacher data/vehicles/sources/<snapshot-id> \
+  --exclude data/vehicles/background/eval-sets/<frozen-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> --threads 8
+# A. latency budget: untrained designs × runtimes, per stage (images only, no scoring)
+uv run --group background huginn vehicles mask budget \
+  data/vehicles/background/eval-sets/<frozen-id> --threads 4
+# B. checks, splits and review pool → review → freeze → composites
+uv run huginn vehicles mask prepare data/vehicles/mask/teacher/<teacher-id>
+uv run huginn vehicles mask freeze data/vehicles/mask/labeling/<batch-id> --approve-review
+uv run huginn vehicles mask synthesize data/vehicles/mask/datasets/<dataset-id>
+# C. train, export, validate on the deployed runtime
+uv run huginn vehicles mask train data/vehicles/mask/datasets/<dataset-id> \
+  --synthetic data/vehicles/mask/synthetic/<synthetic-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> --design <name> --approve-checkpoint-b
+uv run --group background huginn vehicles mask export data/vehicles/mask/runs/<run-id>
+uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
+  --runtime <runtime> --threads 4
+# Final test, once, after separate approval
+uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
+  --split test --runtime <runtime> --approve-checkpoint-c --approve-final-test
+
+uv run pytest tests/test_vehicle_mask.py
+uv run ruff check . && uv run ruff format --check .
+```
+
+## Project structure
+
+```
+src/huginn/vehicles/
+├── mask_model.py      designs, combined model, timed path, scoring and reports,
+│                      training, evaluation
+├── mask_runtime.py    exports (safetensors, ONNX, CoreML), runtime sessions, budget
+├── mask_data.py       eligibility, teacher run, checks, splits, review pool, freeze
+└── mask_synthetic.py  composites of real-alpha cutouts on hard backgrounds
+tests/test_vehicle_mask.py
+docs/vehicle-mask-review-guide.md    copied into each review batch
+data/vehicles/mask/{teacher,labeling,datasets,synthetic,budget,runs,reports}/<id>/
+                                     (ignored, local)
+```
+
+## Code style
+
+Same as the other vehicles modules:
+
+- each module's docstring states its contract, and functions have one-line docstrings;
+- runs get unique ids and are published atomically, with manifests and checksums;
+- approvals are explicit flags that attest a decision; they don't grant one;
+- ruff with line length 100.
+
+The combined model keeps the usability pattern of one forward pass with several answers:
+
+```python
+class VehicleModel(nn.Module):
+    """Frozen encoder and three heads: one forward pass, three answers."""
+
+    def forward(self, x: torch.Tensor, size: torch.Tensor):
+        maps = encode_maps(self.encoder, x)  # layer1..layer4, op for op as ResNet.forward
+        orientation = self.encoder.fc(torch.flatten(self.encoder.avgpool(maps[-1]), 1))
+        return orientation, self.usability(maps[-1], size), self.mask(maps)
+```
+
+## Testing strategy
+
+- pytest with synthetic images and small random weights. No downloads and no real data;
+  the teacher is a stub.
+- Unit tests:
+  - mask geometry: cropping the padding and resizing to the source size, then the
+    minimum with the original alpha;
+  - data: near-duplicate exclusion (exact and mirrored); grouped splits never crossing;
+    composites keeping image and label aligned; the automatic mask checks;
+  - model: preprocessing equal to `image_tensor(raw)` bit for bit; orientation logits
+    bit-identical with and without the decoder; decoder output shape;
+  - exports matching PyTorch within tolerance, tight for f32 and looser for f16;
+  - workflow: manifests, checksums, approval flags, and reserving the test once.
+- Real-data runs happen at the checkpoints, not in tests.
+
+## Boundaries
+
+- **Always:**
+  - keep the frozen set and its near-duplicates out of training and validation;
+  - record provenance: teacher SHA-256, code revision, data hashes;
+  - publish under new ids and never overwrite;
+  - measure quality on the deployed runtime and precision;
+  - stop at each checkpoint.
+- **Ask first:** unfreezing the encoder; changing the 224 input; adding a shadow
+  channel; dependencies beyond `coremltools`; changing the bars.
+- **Never:**
+  - train, select or tune on the frozen set;
+  - edit teacher masks;
+  - send images off the machine. The one exception is the frozen set's 140 images, which
+    go to our hosted Zen 4 test VM;
+  - change `ac-mono` or `ac-mono-environment`;
+  - use non-commercial weights (for example `bria-rmbg`) for labels.
+
+## Checkpoints
+
+- **A:** budget report reviewed; the candidate designs and runtime to pursue chosen.
+- **B:** teacher labels checked (check counts, reviewed sample) and the dataset frozen;
+  training inputs approved.
+- **C:** validation results reviewed; one run selected and exported.
+- **Final test:** separate explicit approval; runs once.
+
+## Success criteria
+
+1. **Budget report.** It gives p50 and p95 per stage for every candidate × runtime, and
+   names the designs that fit 30 ms and 15 ms end to end.
+2. **Teacher labels.** Every eligible image is labelled, with check counts and the
+   reviewed sample's error rate recorded.
+   - The run is resumable.
+   - Expect up to ~20 h on CPU at 8 threads, extrapolated from the 140 references.
+3. **Training run.** Validation metrics against the teacher are reported per category
+   and tag, using the same metrics and groups as the frozen set. The orientation
+   bit-identity check passes.
+4. **Final test,** once, on the frozen set:
+   - IoU ≥ 0.97 overall, and ≥ 0.95 in every category and tag;
+   - mean leakage ≤ 0.5% beyond 3 px;
+   - worst-image sheets reviewed by eye.
+5. **Latency.** End-to-end p95 ≤ 30 ms on the frozen set, PNG encoding included. It is
+   measured with the fastest off-the-shelf runtime on the x86 target CPU, at 4 threads.
+   Each stage is reported separately, and the M3 Pro numbers sit alongside.
+6. **Exports.** The safetensors, ONNX and CoreML exports match PyTorch within tolerance,
+   and orientation and usability decisions agree on validation.
+
+## Risks
+
+- **White or silver cars on white** backgrounds are the hardest case, and common.
+- **Frozen features may lack fine edges.** The edge path is the first fallback; unfreezing
+  (ask first) is the second.
+- **Teacher errors get copied.** Review limits that but doesn't remove it. The frozen
+  set's references come from the same teacher, so the test measures agreement with it.
+- **Large sources.** A 224-px mask is upsampled up to ~7×, which softens edges. If the
+  `large` tag or the leakage bar fails, add edge refinement at source resolution, for
+  example a guided filter.
+- **PNG encoding** takes 11.8 ms at p95 with PIL defaults, a third of the 30 ms budget,
+  and it counts. A lower compression level or a faster encoder are the options. The
+  output format (PNG or WebP) is a product choice.
+
+## Resolved questions
+
+1. **Latency:** PNG encoding counts. The target is a p95 between 15 and 30 ms.
+2. **The frozen set** is a once-only test.
+3. **Shadows:** body only. Shadows are a follow-up.
+4. **Teacher review:** 200 sampled masks plus everything the checks flag.
+5. **`coremltools`** joins the optional `background` group.
+6. **Target CPU:** x86 Zen 4 (EPYC 9554), CPU only, 4 threads. The M3 Pro is for
+   comparison only.
+7. **Independent of `ac-mono`:** nothing is added to `ac-mono` or
+   `ac-mono-environment`.
+
+8. **The x86 test host** is a hosted Zen 4 VM of our own, a cloud instance from the same
+   EPYC generation as the EPYC 9554, not the nonprod VM. The frozen set's 140 images go
+   there; nothing else does.

@@ -93,9 +93,8 @@ for the structural-typing model.
 
 ## Preserving the tariff experiment's source
 
-For the complete gated workflow, artifact map, observed class counts, and lessons,
-see [the tariff experiment guide](docs/tariff-experiment.md). Checkpoint C is
-approved and validation reviewed; final-test evaluation still needs separate approval.
+Checkpoint C is approved and validation reviewed; final-test evaluation still needs
+separate approval.
 
 ```sh
 uv run huginn tariffs fetch
@@ -471,13 +470,14 @@ The test split is used **once per dataset**, after explicit user approval:
 A new test evaluation needs a newly frozen dataset.
 
 Current result (orientation run `…d3e9b73`, usability run `…9147bb`): on test, false rejection
-0.32% (1/313) and recall 87.7% on real + held-out synthetic unusable images; see
-the SPEC "Outcome" for details and caveats.
+0.32% (1/313) and recall 87.7% on real + held-out synthetic unusable images. Details
+and caveats are in the usability spec's "Outcome", kept in git:
+`git show 50aa5ed:SPEC.md`.
 
 ## Vehicle background-removal evaluation
 
 Chooses a local CPU background remover for supplier vehicle images from evidence
-([spec](docs/specs/vehicle-background-removal.md)). The result must contain only the vehicle: no ground shadows,
+(spec, kept in git: `git show 50aa5ed:docs/specs/vehicle-background-removal.md`). The result must contain only the vehicle: no ground shadows,
 banners, badges, white mattes or halos. Every model sees the image flattened onto
 white; inputs that already have alpha keep `min(model, original)` alpha. The
 optional `background` group (rembg 2.0.88, onnxruntime, onnx) stays out of the
@@ -524,7 +524,7 @@ Otherwise it says "none qualifies → mask-head spec next"
 
 `huginn vehicles background rescore <report>` recomputes metrics, decision, summary
 and sheets from a report's saved masks without rerunning models, under a new id.
-Current result: `u2net-aspect` (see the [spec](docs/specs/vehicle-background-removal.md) "Outcome").
+Current result: `u2net-aspect` (see the spec's "Outcome").
 
 Caveats: thread-limited local latencies only estimate the future VM; confirm there
 before production. References are accepted or excluded teacher drafts, so the set

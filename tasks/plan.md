@@ -1,104 +1,128 @@
-# Implementation Plan: `kernels` crate — matmul and performance measurement
+# Implementation Plan: `mask-head` — vehicle mask from the orientation encoder
 
-Spec: [SPEC.md](../SPEC.md). Task list: [todo.md](todo.md).
+Spec: [SPEC-mask-head.md](../SPEC-mask-head.md) (map: [SPEC.md](../SPEC.md)). Task
+list: [todo.md](todo.md).
 
 ## Overview
 
-Build `crates/kernels`. A first thin slice is correct and measured end to end
-(`naive` matmul, correctness suite, a minimal report). Measurement then grows in
-depth: peak, bandwidth and roofline; machine info and saved results; criterion;
-tracing; and a profiling guide. On top of that comes the variant ladder `reordered` →
-`tiled` → `packed` → `neon` → `parallel`, each step measured against the previous one.
-Every task is one concept and one commit, and work stops for review after each.
+The third head is built in thin steps, each reviewable on its own:
+
+1. **A first slice on synthetic data** runs end to end: one pass with three answers,
+   the timed path to the cutout PNG, and a scored report.
+2. **Labels.** Eligibility, then the teacher run (~20 h). The run starts early so it
+   overlaps with the next phase.
+3. **The latency budget** across runtimes, measured while the teacher runs.
+4. **The dataset:** checks, review, freeze and composites.
+5. **Training, export and validation** on the runtime that will be deployed.
+6. **The once-only test.**
 
 ## Dependency graph
 
 ```
-Dims + registry + naive ──► correctness suite (seeded inputs, f64 oracle)
-        │
-        ├──► timing stats ──► report v0 (GFLOP/s table)
-        │                        │
-        │        FMA peak probe ─┤──► % of peak
-        │   bandwidth probe ─────┤──► roofline column
-        │   machine info ────────┴──► report outputs (JSON, summary, perf-log rows)
-        │
-        ├──► criterion bench ──► reference rows (matrixmultiply, Accelerate)
-        ├──► tracing feature + trace example
-        └──► profiling profile + README
-                 │
-                 ▼
-reordered ──► tiled ──► packing ──► scalar microkernel ──► packed (blocking loops)
-                                                    │
-                                     neon microkernel ──► neon tuning
-                                                    │
-                                     parallel ──► scaling study
+VehicleModel (frozen encoder + three heads)
+  └─► timed path: bytes → decode → 224 input → forward → mask → cutout PNG, per stage
+        ├─► scored report: background metrics, groups, bars, sheets
+        └─► exports + runtime sessions ─► budget report ─────────────────── Checkpoint A
+
+eligibility (exclusions, near-duplicates) ─► teacher run (~20 h, resumable)
+  └─► prepare (checks, splits, review pool) ─► review + freeze ─► composites ─ Checkpoint B
+
+train (each chosen design) ─► export ─► evaluate on validation ───────────── Checkpoint C
+final test, once ─────────────────────────────────────────────────────────── Checkpoint D
 ```
 
-## Architecture Decisions
+## Architecture decisions
 
-- **The registry is the single seam.** Tests, criterion and the report iterate
-  `VARIANTS`. Adding a variant is a new file plus one line, and the variant is then
-  tested, benchmarked and reported with nothing else to change.
-- **The f64 oracle lives in the tests, not in `naive`.** `naive` is the slow baseline and
-  is checked by the same suite as every other variant.
-- **Testable logic lives in the library (`kernels::measure`).** That covers stats,
-  FLOPs, intensity, roofline, report id, perf-log row formatting, peak and bandwidth
-  probes, and machine info. Examples stay thin: argument parsing, printing, file
-  output. The library has no I/O apart from machine info's `sysctl`, `rustc` and
-  `git` calls.
-- **Two timing systems, two jobs:**
-  - **criterion** answers "did this change help?", with statistics and saved baselines.
-  - **report** is the scoreboard: all variants and shapes, % of peak, roofline,
-    threads, saved results.
-- **`Variant` gains `threaded: bool`** (the spec was updated). The report runs thread
-  counts above 1 only for threaded variants and reports their speedup.
-- **`packed` is built for reuse.** Packing is generic over the register-tile size
-  (`const MR: usize, const NR: usize`). The scalar and NEON microkernels share the
-  packing code and the blocking loops; `neon` swaps only the microkernel and its
-  tile size.
-- **No new dependencies until the task that needs them.** `criterion` and
-  `matrixmultiply` arrive in Task 10, the `tracing` crates in Task 12. Each is added to
-  `[workspace.dependencies]` and inherited by the crate, as in `tokenizer`.
-- **Accelerate is a reference row only.** It is linked through an `extern "C"` block in
-  `examples/report.rs` under `cfg(target_os = "macos")` and never from the library.
+- **One timed path.** The budget, validation and the test all call the same function,
+  so a latency number means the same thing everywhere. It returns per-stage times:
+  decode, preprocess, forward, mask, encode. The forward step is a pluggable callable;
+  PyTorch, ONNX Runtime and CoreML each provide one.
+- **Reuse, don't rewrite:**
+  - `background`: `decode_full`, `flatten_on_white`, `combine_alpha`, `cutout`,
+    `encode_png`, and the teacher via `create_remover`;
+  - `background_eval`: the metrics, `categorize`, `tags_for`, `aggregate`, `worst`,
+    `write_sheets`, and the bar constants;
+  - `dataset._dhash`; `usability_model.load_usability_run` and `freeze`;
+  - `usability_synthetic.Source` and its clean-alpha rule;
+  - `evaluation._reserve` for the test ledger;
+  - `source._publish`, `_sha256` and `_code_provenance`.
+- **Four modules,** mirroring `usability_*`:
+  - `mask_model.py`: designs, combined model, timed path, scoring and reports, training,
+    evaluation;
+  - `mask_runtime.py`: exports, runtime sessions, budget;
+  - `mask_data.py`: eligibility, teacher run, checks, splits, review, freeze;
+  - `mask_synthetic.py`: composites.
+- **Decoder designs for the budget** (a starting point; Checkpoint A can change it):
+  - FPN-lite: 1×1 laterals from layer1–4 to width W, then top-down upsample-and-add;
+  - a 3×3 conv at 56×56, then upsampling to 224 through one light conv;
+  - optional edge path: a small conv stem on the 224 input, joined before the last
+    conv;
+  - W ∈ {16, 32, 64}, with and without the edge path: six designs, named `w16`,
+    `w16e`, `w32`, … At most three get trained.
+- **Targets and loss.** The label alpha is mapped into the 224 padded frame with the
+  same geometry as the input; the padding's target is 0. The loss is BCE on the soft
+  alpha plus a soft-IoU term.
+- **Training** runs on CPU with seed 42 for reproducibility, like the orientation run.
+  Switching to MPS, if CPU is too slow, needs asking first.
+- **Measurement** follows the `u2net-aspect` benchmark:
+  - each (design, runtime) pair runs in a fresh spawned process with explicit thread
+    limits: torch threads, ONNX Runtime intra- and inter-op threads, CoreML compute
+    units;
+  - 3 warm-up images, then one timed call per image.
+- **Two machines.**
+  - The x86 target (Zen 4, CPU only, 4 threads) decides latency. It is measured in a
+    linux/amd64 container of this repository, started by hand on our hosted Zen 4 VM,
+    a cloud instance from the same EPYC generation (for example AWS c7a or m7a). The VM
+    runs only while we measure. Only the frozen set's 140 images and the exports go there.
+  - The M3 Pro is the development machine. It scores quality, and its numbers, CoreML
+    included, are for comparison.
+  - Nothing goes into `ac-mono` or `ac-mono-environment`.
+- **Exports:**
+  - ONNX via `torch.onnx.export`;
+  - CoreML via `coremltools`, as an ML program in f32 and f16;
+  - safetensors via a small writer of our own (an 8-byte header length, a JSON header,
+    raw little-endian data). Batch norm is folded in, so `vision` needs no batch-norm
+    op. The `safetensors` package reads the file back in tests.
+- **Test ledger:** `data/vehicles/background/eval-sets/.final-test-evaluations/`, one
+  entry per frozen set, reserved before inference.
+- **Data:** `data/vehicles/mask/{teacher,labeling,datasets,synthetic,budget,runs,reports}/<id>/`.
+  Unique ids, atomic publishing, never overwritten.
 
 ## Phases and checkpoints
 
 | Phase | Tasks | Checkpoint |
 |---|---|---|
-| 1. First slice: correct and measured | 1–4 | `naive` passes the suite; report prints GFLOP/s |
-| 2. How fast could it be? | 5–7 | % of peak and roofline in the report; probes pass sanity checks |
-| 3. Recording and tooling | 8–13 | Spec success criteria 1–7 met |
-| 4. Memory hierarchy | 14–15 | `reordered` and `tiled` measured, perf log updated |
-| 5. Packed BLIS-style kernel | 16–18 | `packed` registered and measured |
-| 6. SIMD | 19–20 | `neon` ≥ 50% of single-thread peak at 1024³, compared with `matrixmultiply` |
-| 7. Threads | 21–22 | `parallel` scaling measured; milestones table complete |
+| 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
+| 2. Labels | 4–5 | the teacher run has started (overnight) |
+| 3. Latency budget | 6–8 | A: up to three designs and the runtime chosen |
+| 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
+| 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
+| 6. Final test | 15 | D: the test has run once; outcome recorded |
 
 ## Working agreement per task
 
 1. Implement only the task's concept.
-2. Run the standard checks (top of `todo.md`) plus the task's own verification.
-3. Performance tasks: run criterion against the previous variant's saved baseline and
-   the report (`--quick` at least). Add a perf-log row.
-4. Commit using the existing message style, e.g. `feat(kernels): ...` or
-   `docs(kernels): ...`. Before/after numbers go in the commit body.
-5. **Stop.** Summarise what changed and why, and wait for Felix's review. Review
-   feedback goes into follow-up commits before the next task starts.
+2. Run the standard checks (top of `todo.md`) and the task's own verification.
+3. Commit in the existing style, e.g. `feat(vehicles): mask …` or `docs(vehicles): …`.
+4. **Stop.** Summarise what changed and why, and wait for Felix's review. Feedback goes
+   into follow-up commits before the next task starts.
+5. Long real-data runs (teacher, budget, training) start at the end of their task.
+   Their results are reviewed at the next checkpoint.
 
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Laptop timing noise (thermals, background apps, E-core scheduling) | High | Median with p10/p90; criterion for A/B; run on mains power with other apps closed; repeat runs whose spread is > 5% |
-| macOS moves "single-threaded" runs onto E-cores | Med | Watch for bimodal samples. If they appear, raise the thread's QoS class (`pthread_set_qos_class_self_np` through a small FFI call; ask first) |
-| Compiler optimises a probe or benchmark away | High | `black_box` on inputs and outputs; sanity ranges in the report; `naive` milestone check |
-| Error bound rejects a correct variant | Low | The bound holds for any summation order and for FMA. A failure is a bug; never loosen the bound |
-| Variants that block over k forget to zero C | Med | C is pre-filled with NaN in every test |
-| Debug test runs too slow | Low | 1024³ only in release; random shapes ≤ 300 |
-| `packed`/`neon` too big for one reviewable step | Med | Already split into 3 + 2 tasks; split further if a step exceeds ~150 lines of Rust |
-| Accelerate linking problems | Low | macOS-only, reference only; drop the row if linking fails |
+| Near-duplicates of frozen images leak into training | High: the test would be worth nothing | dHash exclusion, normal and mirrored, before the teacher run; a sheet of the exclusions is checked in Task 4 |
+| Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
+| The teacher run takes ~20 h | Med | Resumable; started right after Task 5, so it overlaps Phase 3. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
+| CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
+| No design fits 30 ms | Med | Narrower decoder, no edge path, faster PNG settings; `vision` later |
+| More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |
+| The cloud VM's CPU differs from production's EPYC 9554 (model, clock, neighbours) | Med | The report records the CPU model and flags and warns off Zen 4. Use a non-burstable instance type. Two runs, a third if they differ by more than 10%. Confirm once on production hardware before integrating |
+| Laptop timing noise | Med | Isolated processes, warm-up, mains power with other apps closed. Two budget runs; a third if they differ by more than 10% |
+| f16 changes decisions near a threshold | Low | Agreement with PyTorch is measured on validation; disagreements are listed with their scores |
 
 ## Open Questions
 
-None blocking. The commit flow above (commit, then stop for review) is the default.
-Say if you'd rather review uncommitted changes and commit afterwards.
+None blocking. Checkpoint A decides which designs get trained.

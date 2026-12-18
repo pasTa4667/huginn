@@ -31,6 +31,26 @@ Peaks are load-sensitive: this run had a load average of ~7, which mostly costs 
 12-thread figure (914.9 GFLOP/s on a quiet machine in Task 6). Every current shape is
 compute-bound against 1-thread DRAM bandwidth.
 
+## Milestones
+
+Targets of milestone 1 (f32 matmul, done 2026-12-17), as % of the SIMD peak measured in
+the same report run at the same thread count, at 1024³ unless noted. They say when a
+step delivered and when a measurement is suspect: `naive` at 50% means the compiler
+removed the work.
+
+| Variant | Expectation | Actual |
+|---|---|---|
+| `naive` | ~1–3% | 2.2% at 512³ (capped at 512). **Met.** |
+| `reordered` | ~10–20% if auto-vectorised | 24.7%, as `fmul.4s` + `fadd.4s` without `fmla`. **Slightly above.** |
+| `tiled` | ~20–35% | 20.0%, slower than `reordered` (power-of-two set conflicts); +15–30% over it at 520³, 1000³, 1040³. **Bottom of the band.** |
+| `packed` (scalar) | — | 41.8%, 1.9× `tiled`. |
+| `neon` | ≥ 50%, stretch 75%; match `matrixmultiply` | 85.1%, 97% of `matrixmultiply`, ahead at 2048³. Model shapes trail it by 15–30%. **Met.** |
+| `parallel` ×6 | ≥ 4.5× its 1-thread result | 4.59×, 5.22× at 2048³. **Met**, load-sensitive. |
+
+The final re-check ran on battery with background load and measured 4.0× (1024³) and
+4.5–4.6× (2048³) for `parallel` ×6. To confirm on mains power with other apps closed:
+`cargo run -p kernels --release --example report -- --variant parallel --threads 1,6`.
+
 ## Results
 
 | date | commit | variant | change | 512³ GFLOP/s | 1024³ GFLOP/s | stem | mid | pointwise | deep | report |
