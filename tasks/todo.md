@@ -130,6 +130,8 @@ timings on a dev machine, not budget numbers:
 
 `…5b8e….png` has its own alpha: the cutout is cropped to it (350×184).
 
+Reviewed by Felix (2026-12-18), no changes.
+
 **Verification:** standard checks. Manual check: run 5 real sources through the path
 with the untrained decoder. The decisions match `huginn vehicles usability predict`, a
 PNG comes out, and the stage times are printed.
