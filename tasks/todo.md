@@ -33,10 +33,27 @@ short summary of what changed and why, and a **stop for review**.
   heads are frozen with `usability_model.freeze`.
 
 **Acceptance criteria:**
-- [ ] On random weights and inputs, the orientation logits are bit-identical to
+- [x] On random weights and inputs, the orientation logits are bit-identical to
       `encoder(x)` and the usability logits to `UsabilityModel`'s.
-- [ ] Every design outputs (N, 1, 224, 224); parameter counts are listed per design.
-- [ ] No parameter of the encoder or the existing heads requires grad.
+- [x] Every design outputs (N, 1, 224, 224); parameter counts are listed per design.
+- [x] No parameter of the encoder or the existing heads requires grad.
+
+Implemented. `MaskDecoder(width, edge_path)` is the plan's FPN-lite: 1×1 laterals to W,
+top-down nearest ×2 and add, a 3×3 conv + BN + ReLU at 56, bilinear ×4 to 224, then one
+3×3 conv to 1 logit. The edge path (two 3×3 conv + BN + ReLU, 8 channels, on the 224
+input) is concatenated before that last conv. Decoder parameters (`parameter_counts()`):
+
+| design | w16 | w16e | w32 | w32e | w64 | w64e |
+|---|---:|---:|---:|---:|---:|---:|
+| params | 17,905 | 18,801 | 40,417 | 41,313 | 99,265 | 100,161 |
+
+`VehicleModel.train()` only switches the decoder: the encoder and usability head stay in
+eval mode, so batch-norm statistics and dropout can't change their outputs during
+Task 12's training. `encode_maps` is separate from `usability_model.encode`, which is
+unchanged. Tests: 12 in `tests/test_vehicle_mask.py`, all failing first against a stub.
+The bit-identity test runs in eval and in train mode. Checked by hand, then reverted:
+dropping the `train()` override fails it. Pre-existing, not touched:
+`scripts/agent_label_vehicle_batch.py` fails ruff E501 and `ruff format --check`.
 
 **Verification:** standard checks.
 
