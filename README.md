@@ -531,6 +531,51 @@ before production. References are accepted or excluded teacher drafts, so the se
 leans towards cases the teacher handles; excluded counts are reported per category
 and tag. Keep the frozen manifest's `eval_hashes` out of any future mask training.
 
+## Vehicle mask head: teacher labels
+
+The mask head ([spec](SPEC-mask-head.md), [plan](tasks/plan.md)) learns from
+`birefnet-general` masks of every eligible snapshot image, made exactly as the frozen
+references were. Eligible means unique, decodable, not in the frozen set and not a
+dHash near-duplicate of it; test-split images are kept but marked `train_excluded`.
+Everything runs on this machine.
+
+```sh
+# Before the first session: CPU vs ONNX Runtime's CoreML EP on 20 seeded images.
+# Use --runtime coreml only if every IoU >= 0.99 and it is 2x faster.
+uv run --group background huginn vehicles mask teacher-check \
+  data/vehicles/sources/<snapshot-id> \
+  --exclude data/vehicles/background/eval-sets/<frozen-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> --threads 8
+# First session: a new run, stopped after 6 hours.
+uv run --group background huginn vehicles mask teacher data/vehicles/sources/<snapshot-id> \
+  --exclude data/vehicles/background/eval-sets/<frozen-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> --threads 8 --hours 6
+# Every later session; the settings come from the first one.
+uv run --group background huginn vehicles mask teacher --resume <teacher-id> --hours 6
+```
+
+Sessions:
+
+- **Run from a pinned worktree,** so every session runs the same code:
+  `git worktree add ../huginn-teacher <commit>`, then run there with
+  `--output-root $PWD/../huginn/data/vehicles/mask/teacher` and absolute input paths.
+- **Stopping.** A session ends after `--hours` or `--limit`, or on Ctrl-C/SIGTERM once
+  the current image is done; a second Ctrl-C aborts that image too. A kill loses at
+  most one image. It prints the `--resume` command.
+- **No sleep.** On macOS the command holds `caffeinate -i -s` while it runs. Stay on
+  mains power; closing the lid on battery still sleeps.
+- **Nothing heavy alongside:** no measurements, training or other real-data runs.
+- **Same settings.** A resume refuses if the teacher, runtime, threads, inputs or the
+  eligible list differ, checks every finished mask, and redoes a torn last line. A
+  second session on the same run is refused while one is running.
+
+An unfinished run lives in `data/vehicles/mask/teacher/.unfinished/<id>/`
+(`config.json`, `eligibility.json`, `masks/<sha256>.png`, `progress.jsonl`,
+`sessions.jsonl`). Once every image is done it gets `labels.json` and a checksummed
+`manifest.json` (teacher SHA-256, eligibility counts, timing, sessions with their code
+revisions) and is published as `data/vehicles/mask/teacher/<id>/`. Only published runs
+are read by the next steps.
+
 ## Generic classification reports
 
 `build_classification_report()` works with ordinary integer or string labels,

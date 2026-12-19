@@ -672,3 +672,314 @@ def test_tampered_test_splits_are_refused(eligibility_inputs):
     examples.write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="checksum"):
         _eligibility(eligibility_inputs)
+
+
+# --- Task 5: teacher run ------------------------------------------------------
+
+STUB_TEACHER = {"teacher_file": "stub.onnx", "teacher_sha256": "stub-sha"}
+
+
+def _stub_mask(image: Image.Image) -> Image.Image:
+    """Deterministic stand-in for the teacher: dark pixels are foreground, soft at mid-grey."""
+    return image.convert("L").point(lambda value: max(0, min(255, 3 * (170 - value))))
+
+
+class _Teacher:
+    """A stub remover that records the flattened images it sees."""
+
+    def __init__(self, fail_at: int | None = None):
+        self.seen: list[str] = []
+        self.fail_at = fail_at
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        if self.fail_at is not None and len(self.seen) == self.fail_at:
+            raise KeyboardInterrupt  # a hard kill in the middle of an image
+        self.seen.append(hashlib.sha256(image.tobytes()).hexdigest())
+        return _stub_mask(image)
+
+
+@pytest.fixture
+def teacher_inputs(eligibility_inputs, tmp_path):
+    snapshot, frozen, run, sha = eligibility_inputs
+    manifest = json.loads((frozen / "manifest.json").read_text())
+    _write_json(frozen / "manifest.json", {**manifest, "teacher_sha256": "stub-sha"})
+    return snapshot, frozen, run, sha, tmp_path / "teacher"
+
+
+def _teach(inputs, remover=None, **kwargs):
+    from huginn.vehicles import mask_data
+
+    snapshot, frozen, run, _, root = inputs
+    if "resume" not in kwargs:
+        kwargs = {"threads": 2, "runtime": "cpu", **kwargs}
+        args = (snapshot, frozen, run)
+    else:
+        args = ()
+    return mask_data.run_teacher(
+        *args,
+        output_root=root,
+        remover=remover or _Teacher(),
+        teacher=STUB_TEACHER,
+        **kwargs,
+    )
+
+
+ELIGIBLE = (
+    "unrelated.png",
+    "usability-test.png",
+    "orientation-test.png",
+    "pair-a.png",
+    "pair-b.jpg",
+)
+
+
+def _flattened(raw: bytes) -> str:
+    from huginn.vehicles.background import flatten_on_white
+
+    return hashlib.sha256(flatten_on_white(decode_full(raw)).tobytes()).hexdigest()
+
+
+def test_interrupted_run_resumes_without_recomputing_finished_images(teacher_inputs):
+    first = _teach(teacher_inputs, limit=2)
+    assert (first.finished, first.done, first.total, first.stop) == (False, 2, 5, "limit")
+    killed = _Teacher(fail_at=1)
+    with pytest.raises(KeyboardInterrupt):
+        _teach(teacher_inputs, killed, resume=first.teacher_id)
+    last = _Teacher()
+    result = _teach(teacher_inputs, last, resume=first.teacher_id)
+    assert result.finished and result.done == 5 and result.stop == "finished"
+    assert len(last.seen) == 2  # 2 + 1 finished before, none of them recomputed
+    root = teacher_inputs[-1]
+    assert result.path == root / first.teacher_id
+    assert not (root / ".unfinished" / first.teacher_id).exists()
+
+
+def test_excluded_images_never_reach_the_teacher(teacher_inputs):
+    snapshot = teacher_inputs[0]
+    files = {p.name: p.read_bytes() for p in (snapshot / "images").iterdir() if p.is_file()}
+    teacher = _Teacher()
+    _teach(teacher_inputs, teacher)
+    assert sorted(teacher.seen) == sorted(_flattened(files[name]) for name in ELIGIBLE)
+
+
+def test_masks_equal_what_draft_references_produces(teacher_inputs, tmp_path):
+    from huginn.vehicles import background_eval, mask_data
+
+    snapshot, sha = teacher_inputs[0], teacher_inputs[3]
+    result = _teach(teacher_inputs)
+    _, labels, _ = mask_data.load_teacher_run(result.path)
+    sample = tmp_path / "sample"
+    (sample / "images").mkdir(parents=True)
+    rows = []
+    for name in ELIGIBLE:
+        (sample / "images" / name).write_bytes((snapshot / "images" / name).read_bytes())
+        rows.append({"name": name, "sha256": sha[name], "category": "white"})
+    _write_json(sample / "samples.json", rows)
+    _write_json(
+        sample / "manifest.json",
+        {"kind": "background-eval-sample", "samples_sha256": _sha(sample / "samples.json")},
+    )
+    references = background_eval.draft_references(sample, remover=_stub_mask)
+    by_sha = {row["sha256"]: row for row in labels}
+    for name in ELIGIBLE:
+        ours = result.path / "masks" / by_sha[sha[name]]["mask"]
+        theirs = references / f"{Path(name).stem}.png"
+        assert ours.read_bytes() == theirs.read_bytes(), name
+
+
+def test_an_unfinished_run_is_never_taken_for_a_finished_one(teacher_inputs):
+    from huginn.vehicles import mask_data
+
+    root = teacher_inputs[-1]
+    first = _teach(teacher_inputs, limit=4)
+    assert first.path == root / ".unfinished" / first.teacher_id
+    assert [p.name for p in root.iterdir()] == [".unfinished"]
+    with pytest.raises(ValueError, match="not a finished teacher run"):
+        mask_data.load_teacher_run(first.path)
+    result = _teach(teacher_inputs, resume=first.teacher_id)
+    manifest, labels, eligibility = mask_data.load_teacher_run(result.path)
+    assert manifest["kind"] == "mask-teacher" and len(labels) == 5
+    assert manifest["counts"] == eligibility["counts"]
+    assert manifest["teacher_sha256"] == "stub-sha" and manifest["runtime"] == "cpu"
+    with pytest.raises(ValueError, match="already finished"):
+        _teach(teacher_inputs, resume=first.teacher_id)
+    (result.path / "masks" / labels[0]["mask"]).write_bytes(b"edited")
+    with pytest.raises(ValueError, match="checksum"):
+        mask_data.load_teacher_run(result.path)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [({"threads": 4}, "threads"), ({"runtime": "coreml"}, "runtime")],
+)
+def test_a_resume_with_different_settings_is_refused(teacher_inputs, change, message):
+    first = _teach(teacher_inputs, limit=1)
+    with pytest.raises(ValueError, match=message):
+        _teach(teacher_inputs, resume=first.teacher_id, **change)
+    assert _teach(teacher_inputs, resume=first.teacher_id, threads=2).finished
+
+
+def test_a_teacher_other_than_the_frozen_sets_is_refused(teacher_inputs):
+    from huginn.vehicles import mask_data
+
+    snapshot, frozen, run, _, root = teacher_inputs
+    with pytest.raises(ValueError, match="teacher"):
+        mask_data.run_teacher(
+            snapshot,
+            frozen,
+            run,
+            threads=2,
+            output_root=root,
+            remover=_Teacher(),
+            teacher={**STUB_TEACHER, "teacher_sha256": "other"},
+        )
+    assert not root.exists() or not any((root / ".unfinished").iterdir())
+
+
+def test_changed_inputs_between_sessions_are_refused(teacher_inputs):
+    first = _teach(teacher_inputs, limit=1)
+    frozen = teacher_inputs[1]
+    manifest = json.loads((frozen / "manifest.json").read_text())
+    _write_json(frozen / "manifest.json", {**manifest, "note": "changed"})
+    with pytest.raises(ValueError, match="frozen"):
+        _teach(teacher_inputs, resume=first.teacher_id)
+
+
+def test_a_torn_progress_line_is_redone_and_a_changed_mask_refused(teacher_inputs):
+    first = _teach(teacher_inputs, limit=2)
+    progress = first.path / "progress.jsonl"
+    lines = progress.read_text().splitlines()
+    torn = json.loads(lines[1])
+    progress.write_text(lines[0] + "\n" + lines[1][:20], encoding="utf-8")
+    teacher = _Teacher()
+    second = _teach(teacher_inputs, teacher, resume=first.teacher_id, limit=1)
+    assert second.done == 2 and len(teacher.seen) == 1
+    rows = [json.loads(line) for line in progress.read_text().splitlines()]
+    assert rows[1]["sha256"] == torn["sha256"] and rows[1]["session"] == 2
+    (first.path / "masks" / f"{rows[0]['sha256']}.png").write_bytes(b"edited")
+    with pytest.raises(ValueError, match="mask checksum"):
+        _teach(teacher_inputs, resume=first.teacher_id)
+
+
+def test_planned_stops_and_sessions_are_recorded(teacher_inputs):
+    from huginn.vehicles import mask_data
+
+    calls = iter([None, "signal"])
+    first = _teach(teacher_inputs, should_stop=lambda: next(calls))
+    assert (first.done, first.stop) == (1, "signal")
+    result = _teach(teacher_inputs, resume=first.teacher_id, limit=10)
+    manifest, labels, _ = mask_data.load_teacher_run(result.path)
+    sessions = manifest["sessions"]
+    assert [(s["session"], s["images"], s["stop"]) for s in sessions] == [
+        (1, 1, "signal"),
+        (2, 4, "finished"),
+    ]
+    assert all(s["code_revision"] is not None or s["code_dirty"] is None for s in sessions)
+    timing = manifest["timing"]
+    assert timing["seconds"] == pytest.approx(sum(row["seconds"] for row in labels))
+
+
+def test_a_run_in_use_by_another_session_is_refused(teacher_inputs):
+    from huginn.vehicles import mask_data
+
+    first = _teach(teacher_inputs, limit=1)
+    with mask_data._locked(first.path):
+        with pytest.raises(ValueError, match="in use"):
+            _teach(teacher_inputs, resume=first.teacher_id)
+
+
+def test_unknown_runtime_is_refused():
+    from huginn.vehicles import background
+
+    with pytest.raises(ValueError, match="runtime"):
+        background.providers("gpu")
+    assert background.providers("coreml")[-1] == "CPUExecutionProvider"
+
+
+@pytest.mark.parametrize(
+    ("ious", "cpu", "coreml", "use"),
+    [
+        ([1.0, 0.99], 4.0, 2.0, True),
+        ([1.0, 0.989], 4.0, 1.0, False),  # one mask too far from the CPU's
+        ([1.0, 1.0], 4.0, 2.01, False),  # not 2x faster
+    ],
+)
+def test_coreml_is_used_only_if_every_mask_matches_and_it_is_twice_as_fast(ious, cpu, coreml, use):
+    from huginn.vehicles import mask_data
+
+    assert mask_data.runtime_decision(ious, cpu, coreml)["use_coreml"] is use
+
+
+def test_runtime_check_compares_the_same_images_on_both_runtimes(teacher_inputs):
+    from huginn.vehicles import mask_data
+
+    snapshot, frozen, run, _, _ = teacher_inputs
+    seen = {"cpu": [], "coreml": []}
+
+    def factory(*, threads, runtime):
+        def remover(image):
+            seen[runtime].append(hashlib.sha256(image.tobytes()).hexdigest())
+            mask = _stub_mask(image)
+            return mask if runtime == "cpu" else mask.point(lambda v: 255 - v)
+
+        return remover
+
+    check = mask_data.compare_runtimes(snapshot, frozen, run, threads=2, count=3, factory=factory)
+    assert seen["cpu"] == seen["coreml"] and len(seen["cpu"]) == 4  # one warm-up, three timed
+    assert len(check["images"]) == 3 and check["eligible"] == 5
+    assert check["decision"]["use_coreml"] is False
+    assert check["decision"]["min_iou"] < 0.99
+    assert set(check["projection_hours"]) == {"cpu", "coreml"}
+
+
+def test_keep_awake_holds_caffeinate_for_this_process_only(monkeypatch):
+    from huginn import cli
+
+    started = []
+
+    class Process:
+        def __init__(self, args, **kwargs):
+            started.append((args, kwargs))
+            self.stopped = False
+
+        def terminate(self):
+            self.stopped = True
+
+        def wait(self):
+            pass
+
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(cli.subprocess, "Popen", Process)
+    with cli._keep_awake():
+        ((args, kwargs),) = started
+    assert args[0] == "/usr/bin/caffeinate" and {"-i", "-s"} <= set(args)
+    assert args[-2:] == ["-w", str(cli.os.getpid())]  # ends with us, even on a crash
+    assert kwargs["start_new_session"]  # Ctrl-C reaches the run, not caffeinate
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    with cli._keep_awake():
+        pass
+    assert len(started) == 1
+
+
+def test_session_stops_after_a_signal_or_the_hours(capsys):
+    from huginn import cli
+
+    now = [0.0]
+    stop = cli._SessionStop(hours=6, clock=lambda: now[0])
+    assert stop() is None
+    now[0] = 6 * 3600
+    assert stop() == "hours"
+    stop = cli._SessionStop(hours=None, clock=lambda: now[0])
+    stop.request(2, None)
+    assert stop() == "signal"
+    with pytest.raises(KeyboardInterrupt):
+        stop.request(2, None)
+
+
+def test_a_new_run_needs_all_its_inputs(teacher_inputs):
+    from huginn.vehicles import mask_data
+
+    snapshot, frozen, _, _, root = teacher_inputs
+    with pytest.raises(ValueError, match="new teacher run needs"):
+        mask_data.run_teacher(snapshot, frozen, output_root=root, remover=_Teacher())

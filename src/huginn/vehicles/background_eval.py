@@ -272,7 +272,7 @@ def draft_references(eval_set: str | Path, *, threads: int = 4, remover=None, lo
         rows, review, items = [], [], []
         for number, sample in enumerate(samples, start=1):
             image = background.decode_full(eval_set / "images" / sample["name"])
-            mask = background.combine_alpha(remover(background.flatten_on_white(image)), image)
+            mask = background.model_mask(image, remover)
             reference = f"{PurePosixPath(sample['name']).stem}.png"
             mask.save(staged / reference, format="PNG")
             tags = tags_for(image, mask)

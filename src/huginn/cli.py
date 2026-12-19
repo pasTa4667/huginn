@@ -1,7 +1,12 @@
 """`huginn` command line entry point."""
 
 import argparse
+import os
+import shutil
+import subprocess
 import sys
+import time
+from contextlib import contextmanager
 
 from sqlalchemy import text
 
@@ -530,6 +535,151 @@ def _usability_predict(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def _keep_awake():
+    """On macOS, hold a caffeinate assertion against idle and system sleep while we run.
+
+    ``-w`` ends it with this process, even on a crash; its own session keeps Ctrl-C from
+    reaching it. Closing the lid on battery still sleeps.
+    """
+    path = shutil.which("caffeinate") if sys.platform == "darwin" else None
+    if path is None:
+        yield
+        return
+    process = subprocess.Popen([path, "-i", "-s", "-w", str(os.getpid())], start_new_session=True)
+    try:
+        yield
+    finally:
+        process.terminate()
+        process.wait()
+
+
+class _SessionStop:
+    """Ends a session before the next image: after Ctrl-C/SIGTERM, or once ``hours`` pass."""
+
+    def __init__(self, hours: float | None, clock=time.time):
+        self.clock, self.reason = clock, None
+        self.deadline = None if hours is None else clock() + hours * 3600
+
+    def request(self, signum, frame) -> None:
+        if self.reason == "signal":
+            raise KeyboardInterrupt
+        self.reason = "signal"
+        print("stopping after the current image; again to abort it", file=sys.stderr, flush=True)
+
+    def __call__(self) -> str | None:
+        if self.reason is None and self.deadline is not None and self.clock() >= self.deadline:
+            return "hours"
+        return self.reason
+
+
+def _mask_teacher(args: argparse.Namespace) -> int:
+    import signal
+
+    from huginn.vehicles.mask_data import run_teacher
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    stop = _SessionStop(args.hours)
+    signal.signal(signal.SIGINT, stop.request)
+    signal.signal(signal.SIGTERM, stop.request)
+    try:
+        with _keep_awake():
+            session = run_teacher(
+                args.snapshot,
+                args.exclude,
+                args.usability_run,
+                threads=args.threads,
+                runtime=args.runtime,
+                resume=args.resume,
+                output_root=args.output_root,
+                limit=args.limit,
+                should_stop=stop,
+                log=log,
+            )
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"vehicles mask teacher: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("aborted; the unfinished image is redone on --resume", file=sys.stderr)
+        return 130
+    if session.finished:
+        print(f"finished teacher run: {session.path}")
+    else:
+        print(f"session stopped ({session.stop}): {session.done}/{session.total} images done")
+        print(f"continue with: huginn vehicles mask teacher --resume {session.teacher_id}")
+    return 0
+
+
+def _mask_teacher_check(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from huginn.vehicles.background_eval import _new_id
+    from huginn.vehicles.mask_data import compare_runtimes
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    try:
+        with _keep_awake():
+            check = compare_runtimes(
+                args.snapshot,
+                args.exclude,
+                args.usability_run,
+                threads=args.threads,
+                count=args.count,
+                log=log,
+            )
+        path = Path(args.output_root) / f"{_new_id()[1]}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(check, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"vehicles mask teacher-check: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({key: check[key] for key in ("mean_seconds", "projection_hours", "decision")}))
+    print(f"report: {path}")
+    return 0
+
+
+def _add_mask_commands(vehicles) -> None:
+    mask = vehicles.add_parser(
+        "mask", help="vehicle mask head: teacher labels (local only)"
+    ).add_subparsers(dest="mask_command", required=True)
+    teacher = mask.add_parser(
+        "teacher",
+        help="label every eligible snapshot image with the teacher, in resumable sessions",
+        description=(
+            "Masks are made exactly as the frozen references were. A session ends after "
+            "--hours/--limit or Ctrl-C (finishing the current image); --resume continues "
+            "it with identical settings. Published only once every image is done."
+        ),
+    )
+    teacher.add_argument("snapshot", nargs="?", help="source snapshot (new run)")
+    teacher.add_argument("--exclude", help="frozen background evaluation set (new run)")
+    teacher.add_argument("--usability-run", help="usability run for the test splits (new run)")
+    teacher.add_argument("--threads", type=int, help="ORT threads (default 8)")
+    teacher.add_argument("--runtime", choices=("cpu", "coreml"), help="default cpu")
+    teacher.add_argument("--resume", metavar="TEACHER_ID", help="continue an unfinished run")
+    teacher.add_argument("--hours", type=float, help="end the session after this long")
+    teacher.add_argument("--limit", type=int, help="end the session after this many images")
+    teacher.add_argument("--output-root", default="data/vehicles/mask/teacher")
+    teacher.set_defaults(func=_mask_teacher)
+    check = mask.add_parser(
+        "teacher-check",
+        help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",
+        description="Use the CoreML EP only if every IoU >= 0.99 and it is 2x faster.",
+    )
+    check.add_argument("snapshot", help="source snapshot")
+    check.add_argument("--exclude", required=True, help="frozen background evaluation set")
+    check.add_argument("--usability-run", required=True, help="usability run")
+    check.add_argument("--threads", type=int, default=8)
+    check.add_argument("--count", type=int, default=20)
+    check.add_argument("--output-root", default="data/vehicles/mask/checks/teacher-runtime")
+    check.set_defaults(func=_mask_teacher_check)
+
+
 def _add_usability_commands(vehicles) -> None:
     from huginn.vehicles.usability_data import ORIENTATION_DATASET
 
@@ -894,6 +1044,7 @@ def build_parser() -> argparse.ArgumentParser:
     vehicle_eval.set_defaults(func=_vehicles_evaluate)
     _add_background_commands(vehicles)
     _add_usability_commands(vehicles)
+    _add_mask_commands(vehicles)
 
     return parser
 
