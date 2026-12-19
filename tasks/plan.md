@@ -9,9 +9,10 @@ The third head is built in thin steps, each reviewable on its own:
 
 1. **A first slice on synthetic data** runs end to end: one pass with three answers,
    the timed path to the cutout PNG, and a scored report.
-2. **Labels.** Eligibility, then the teacher run (~20 h). The run starts early so it
-   overlaps with the next phase.
-3. **The latency budget** across runtimes, measured while the teacher runs.
+2. **Labels.** Eligibility, then the teacher run (~20 h) on this Mac, in resumable
+   sessions.
+3. **The latency budget** across runtimes. Code is written while sessions run; the
+   measurements on this Mac only run between sessions.
 4. **The dataset:** checks, review, freeze and composites.
 5. **Training, export and validation** on the runtime that will be deployed.
 6. **The once-only test.**
@@ -93,7 +94,7 @@ final test, once ─────────────────────
 | Phase | Tasks | Checkpoint |
 |---|---|---|
 | 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
-| 2. Labels | 4–5 | the teacher run has started (overnight) |
+| 2. Labels | 4–5 | the first teacher session has run |
 | 3. Latency budget | 6–8 | A: up to three designs and the runtime chosen |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
 | 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
@@ -115,7 +116,7 @@ final test, once ─────────────────────
 |---|---|---|
 | Near-duplicates of frozen images leak into training | High: the test would be worth nothing | dHash exclusion, normal and mirrored, before the teacher run; a sheet of the exclusions is checked in Task 4 |
 | Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
-| The teacher run takes ~20 h | Med | Resumable; started right after Task 5, so it overlaps Phase 3. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
+| The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
 | CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
 | No design fits 30 ms | Med | Narrower decoder, no edge path, faster PNG settings; `vision` later |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |

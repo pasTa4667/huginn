@@ -317,14 +317,32 @@ about 9,000 eligible), and a sheet of the near-duplicate exclusions.
   hash.
 - **Resuming.** A progress line is appended per image (mask hash, seconds).
   `--resume <teacher-id>` skips finished images after an interruption.
+- **Sessions.** The run may be split over several sessions (decided 2026-12-19). Only
+  safe if every session labels the same way:
+  1. *Same settings.* A resume refuses if the teacher SHA-256, runtime, thread count,
+     inputs or eligible list differ from the first session's. The teacher SHA-256 must
+     also equal the frozen set's.
+  2. *Safe interruption.* A mask is written to a temporary file and renamed, then its
+     progress line is appended. On resume, every finished mask is checked against its
+     line; a torn last line is dropped and that image redone. A lock stops two
+     sessions on one run.
+  3. *Planned stops.* Ctrl-C (or SIGTERM) finishes the current image and exits
+     cleanly; `--hours H` and `--limit N` end a session after a fixed slice.
+  4. *Provenance per session:* start, end, image count, stop reason and code revision.
+  The real run goes from a git worktree pinned to this task's commit, so every
+  session runs the same code while work continues in the main checkout.
+- **No sleep.** On macOS the command holds a `caffeinate -i -s` assertion while it
+  runs (idle and system sleep; closing the lid on battery still sleeps).
+- **Nothing heavy alongside** (decided 2026-12-19). While a session runs, no
+  measurements, training or other real-data runs on this Mac. Coding and stub tests
+  are fine.
 - **Publishing.** When every image is done, the manifest is written (teacher SHA-256,
   eligibility counts, timing, code revision) and the directory is published.
 - **Faster teacher, if safe.** Before the full run, compare ONNX Runtime's CoreML EP
   with the CPU on 20 images. Use it only if every mask has IoU ≥ 0.99 with the CPU mask
   and it is at least 2× faster.
-- **Hosted GPU, only if needed.** If the measured projection is longer than one night,
-  stop and ask about a hosted GPU VM. That sends images off the machine, which the spec
-  forbids without your OK.
+- **On this Mac** (decided 2026-12-19), in sessions, not on a hosted GPU: no images
+  leave the machine.
 
 **Acceptance criteria:**
 - [ ] With a stub teacher, a run interrupted after k images resumes and recomputes none
@@ -332,8 +350,10 @@ about 9,000 eligible), and a sheet of the near-duplicate exclusions.
 - [ ] Excluded images never reach the teacher. With the same stub, masks equal what
       `draft_references` produces.
 - [ ] An unfinished directory is never taken for a finished run.
+- [ ] A resume with different settings is refused; a torn last progress line is redone.
 
-**Verification:** standard checks; then start the real run, overnight.
+**Verification:** standard checks; then the CoreML EP check, and a first 6-hour
+session.
 
 **Dependencies:** Task 4
 
@@ -344,7 +364,10 @@ about 9,000 eligible), and a sheet of the near-duplicate exclusions.
 
 ---
 
-## Phase 3: Latency budget (while the teacher runs)
+## Phase 3: Latency budget (between teacher sessions)
+
+Code and stub tests may proceed while a session runs. Task 7's and Task 8's real
+measurements on this Mac wait until no session is running.
 
 ## Task 6: Exports and runtime sessions
 
@@ -446,7 +469,7 @@ hosted Zen 4 VM: two runs, and a third if their p95 differs by more than 10%.
       are for comparison.
 - [ ] Up to three designs to train, and the runtime for the latency checks, chosen and
       recorded here.
-- [ ] The teacher run is progressing.
+- [ ] The teacher run is progressing (sessions, never during a measurement).
 
 ---
 
