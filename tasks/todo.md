@@ -230,9 +230,60 @@ manifest, stay in but are marked `train_excluded`. Near-duplicate groups (the un
 all pairs) are recorded for the split step.
 
 **Acceptance criteria:**
-- [ ] A mirrored, resized copy of a frozen image is excluded; an unrelated image is not.
-- [ ] Test-split images are marked `train_excluded`, and counts per reason are reported.
-- [ ] The same inputs give the same list and groups.
+- [x] A mirrored, resized copy of a frozen image is excluded; an unrelated image is not.
+- [x] Test-split images are marked `train_excluded`, and counts per reason are reported.
+- [x] The same inputs give the same list and groups.
+
+Implemented. `eligible_sources(snapshot, frozen_set, usability_run)` returns an
+`Eligibility`: `eligible` rows (name, SHA-256, path, size, `train_excluded`,
+`test_splits`, `group`), `excluded` rows with a `reason`, `groups` (near-duplicate
+groups of 2+ eligible images, by SHA-256) and `counts`. Rows are sorted by SHA-256.
+Choices to review:
+- **Frozen means `eval_hashes`:** every image sampled into the set, accepted or not, as
+  the README asks. Near-duplicates are matched against the accepted images on disk
+  (`load_frozen_set` verifies them); the closest match, its distance and `mirrored` are
+  recorded.
+- **Order of checks:** frozen by hash first (no decode), then undecodable
+  (`decode_full` or the v1 preview fails; the detail drops PIL's memory address so
+  results stay identical), then near-duplicate.
+- **Test splits:** through the usability run's manifest, checksum by checksum, to the
+  usability dataset's `split` and to the orientation dataset's `splits.json` (run →
+  orientation run → dataset). `test_splits` names both where both apply.
+- **Groups:** union-find over every pair, earlier normal vs later normal or mirrored,
+  as `dataset._duplicate_pairs`; numpy popcount keeps the O(n²) pass at a few seconds.
+  Each row's `group` is the smallest SHA-256 in its group.
+- **No publishing yet:** Task 5's teacher run writes the eligibility into its manifest.
+
+Tests: 8 new, failing first against the missing module. Checked by hand, then
+reverted; each fails a test: no mirrored match (frozen and groups), only accepted
+frozen images, union without `find`, `<` instead of `<=` at distance 4, keeping the
+farther frozen match, a wrong orientation split, a wrong `mirrored` flag.
+
+Manual check on the real snapshot (`…b9171b9`, frozen set `…ad`, usability run
+`…9147bb`), 28 s, identical on a second call:
+
+| unique | eligible | train_excluded | frozen | near-duplicate | undecodable |
+|---:|---:|---:|---:|---:|---:|
+| 9,196 | 8,435 | 298 (orientation 126, usability 298) | 140 | 619 | 2 |
+
+**Two findings, for review before Task 5:**
+1. **dHash-v1 is weak on this catalogue.** The 619 near-duplicate exclusions match 81
+   of the 140 frozen images (one matches 78). On the sheets
+   (`data/vehicles/mask/checks/task4-eligibility/`, 78 pages), most pairs are
+   different cars with the same framing on white; true copies are rare. Excluding
+   them is safe, it only costs 7% of the data, so I kept the spec's rule.
+2. **Grouping by the same rule chains into one giant group,** which would break
+   Task 9's 85/15 split. Union of pairs among eligible images, by Hamming limit:
+
+   | limit | groups | images in groups | largest |
+   |---:|---:|---:|---|
+   | ≤ 4 (spec) | 405 | 5,434 | 4,360, 86, 25 |
+   | ≤ 2 | 748 | 2,529 | 219, 96, 88 |
+   | ≤ 1 | 656 | 1,605 | 59, 11, 11 |
+   | 0 | 487 | 1,047 | 6, 5, 5 |
+
+   Needs a decision before Task 9 (the code takes the limit from `NEAR_DUPLICATE`):
+   a stricter limit for groups only, a stronger hash, or groups by exact pixel hash.
 
 **Verification:** standard checks. Manual check: counts on the real snapshot (expect
 about 9,000 eligible), and a sheet of the near-duplicate exclusions.

@@ -1,7 +1,9 @@
 """Offline contracts for the vehicle mask head: designs, combined model, timed path."""
 
+import hashlib
 import io
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -452,3 +454,221 @@ def test_a_failed_report_publishes_nothing(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="disk full"):
         model.publish_report(_evaluate(), output_root=root)
     assert list(root.iterdir()) == []
+
+
+# --- eligible images -------------------------------------------------------------------
+
+
+def _pattern(seed: int, size=(300, 160)) -> Image.Image:
+    """A smooth random image: distinct dHash per seed, stable under resizing."""
+    cells = np.random.default_rng(seed).integers(0, 256, size=(4, 6, 3), dtype=np.uint8)
+    return Image.fromarray(cells).resize(size, Image.Resampling.BICUBIC)
+
+
+def _bytes(image: Image.Image, format="PNG") -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=format, quality=92)
+    return buffer.getvalue()
+
+
+def _write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _sha(path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def eligibility_inputs(tmp_path):
+    """A snapshot, a frozen set holding ``frozen.png`` and a usability run with test splits."""
+    from huginn.vehicles import source
+
+    originals = tmp_path / "originals"
+    originals.mkdir()
+    files = {
+        "frozen.png": _bytes(_pattern(1)),
+        "near.jpg": _bytes(
+            _pattern(1).transpose(Image.Transpose.FLIP_LEFT_RIGHT).resize((240, 128)), "JPEG"
+        ),
+        "unrelated.png": _bytes(_pattern(2)),
+        "broken.png": b"not an image",
+        "usability-test.png": _bytes(_pattern(3)),
+        "orientation-test.png": _bytes(_pattern(4)),
+        "pair-a.png": _bytes(_pattern(5)),
+        "pair-b.jpg": _bytes(_pattern(5).resize((270, 144)), "JPEG"),
+        "sampled-not-accepted.png": _bytes(_pattern(6)),
+    }
+    for name, raw in files.items():
+        (originals / name).write_bytes(raw)
+    (originals / "copies").mkdir()
+    (originals / "copies/unrelated.png").write_bytes(files["unrelated.png"])
+    snapshot = source.import_snapshot(originals, output_root=tmp_path / "sources")
+    sha = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
+
+    frozen = tmp_path / "frozen"
+    (frozen / "images").mkdir(parents=True)
+    (frozen / "references").mkdir()
+    (frozen / "images/frozen.png").write_bytes(files["frozen.png"])
+    (frozen / "references/frozen.png").write_bytes(_bytes(Image.new("L", (300, 160), 255)))
+    item = {
+        "name": "frozen.png",
+        "sha256": sha["frozen.png"],
+        "reference": "frozen.png",
+        "reference_sha256": _sha(frozen / "references/frozen.png"),
+    }
+    _write_json(
+        frozen / "manifest.json",
+        {
+            "kind": "background-eval-frozen",
+            "items": [item],
+            "eval_hashes": sorted([sha["frozen.png"], sha["sampled-not-accepted.png"]]),
+        },
+    )
+
+    orientation = tmp_path / "orientation-dataset"
+    _write_json(
+        orientation / "examples.json",
+        [
+            {"image_id": "o1", "sha256": sha["orientation-test.png"]},
+            {"image_id": "o2", "sha256": sha["unrelated.png"]},
+        ],
+    )
+    _write_json(orientation / "splits.json", {"train": ["o2"], "validation": [], "test": ["o1"]})
+    _write_json(
+        orientation / "manifest.json",
+        {
+            "file_sha256": {
+                name: _sha(orientation / name) for name in ("examples.json", "splits.json")
+            }
+        },
+    )
+    orientation_run = tmp_path / "orientation-run"
+    _write_json(
+        orientation_run / "manifest.json",
+        {
+            "dataset_path": str(orientation),
+            "dataset_manifest_sha256": _sha(orientation / "manifest.json"),
+        },
+    )
+    dataset = tmp_path / "usability-dataset"
+    _write_json(
+        dataset / "examples.json",
+        [
+            {"sha256": sha["usability-test.png"], "split": "test"},
+            {"sha256": sha["pair-a.png"], "split": "train"},
+        ],
+    )
+    _write_json(
+        dataset / "manifest.json",
+        {"kind": "usability-dataset", "examples_sha256": _sha(dataset / "examples.json")},
+    )
+    run = tmp_path / "usability-run"
+    _write_json(
+        run / "manifest.json",
+        {
+            "kind": "usability-run",
+            "dataset_path": str(dataset),
+            "dataset_manifest_sha256": _sha(dataset / "manifest.json"),
+            "orientation_run_path": str(orientation_run),
+            "orientation_manifest_sha256": _sha(orientation_run / "manifest.json"),
+        },
+    )
+    return snapshot, frozen, run, sha
+
+
+def _eligibility(inputs):
+    from huginn.vehicles import mask_data
+
+    snapshot, frozen, run, _ = inputs
+    return mask_data.eligible_sources(snapshot, frozen, run)
+
+
+def test_mirrored_resized_copy_of_a_frozen_image_is_excluded(eligibility_inputs):
+    sha = eligibility_inputs[-1]
+    result = _eligibility(eligibility_inputs)
+    reasons = {row["sha256"]: row["reason"] for row in result.excluded}
+    assert reasons == {
+        sha["frozen.png"]: "frozen",
+        sha["sampled-not-accepted.png"]: "frozen",
+        sha["near.jpg"]: "frozen_near_duplicate",
+        sha["broken.png"]: "undecodable",
+    }
+    near = next(row for row in result.excluded if row["sha256"] == sha["near.jpg"])
+    assert near["match"] == "frozen.png" and near["mirrored"] and near["distance"] <= 4
+    eligible = {row["sha256"] for row in result.eligible}
+    assert sha["unrelated.png"] in eligible
+    assert eligible.isdisjoint(reasons)
+    assert len(eligible) + len(reasons) == len(sha)  # unique by SHA-256: the copy counts once
+
+
+def test_test_split_images_stay_in_but_never_train(eligibility_inputs):
+    sha = eligibility_inputs[-1]
+    result = _eligibility(eligibility_inputs)
+    rows = {row["sha256"]: row for row in result.eligible}
+    assert rows[sha["usability-test.png"]]["test_splits"] == ["usability"]
+    assert rows[sha["orientation-test.png"]]["test_splits"] == ["orientation"]
+    excluded = {s for s, row in rows.items() if row["train_excluded"]}
+    assert excluded == {sha["usability-test.png"], sha["orientation-test.png"]}
+    assert rows[sha["unrelated.png"]]["test_splits"] == []
+    assert rows[sha["unrelated.png"]]["width"] == 300
+    assert result.counts == {
+        "unique": 9,
+        "eligible": 5,
+        "train_excluded": 2,
+        "test_split": {"orientation": 1, "usability": 1},
+        "excluded": {"undecodable": 1, "frozen": 2, "frozen_near_duplicate": 1},
+        "near_duplicate_groups": 1,
+    }
+
+
+def test_near_duplicate_groups_are_recorded(eligibility_inputs):
+    sha = eligibility_inputs[-1]
+    result = _eligibility(eligibility_inputs)
+    pair = sorted([sha["pair-a.png"], sha["pair-b.jpg"]])
+    assert result.groups == [pair]
+    groups = {row["sha256"]: row["group"] for row in result.eligible}
+    assert groups[sha["pair-a.png"]] == groups[sha["pair-b.jpg"]] == pair[0]
+    assert groups[sha["unrelated.png"]] == sha["unrelated.png"]
+
+
+def test_groups_are_the_union_of_all_pairs():
+    from huginn.vehicles import mask_data
+
+    # (normal, mirrored) dHashes, earlier normal vs later normal or mirrored: a~b and c~b
+    # at distance 4, a and c 8 apart; d's mirror image is c; e is far from all
+    a, b, c = (0, 0xFF << 10), (0b1111, 0xFF << 20), (0xFF, 0xFF << 30)
+    d, e = (0x5555 << 40, 0xFF), (0xFFFF << 48, 0xFFFF << 48)
+    groups = mask_data.near_duplicate_groups(["e", "a", "c", "b", "d"], [e, a, c, b, d])
+    assert groups == [["a", "b", "c", "d"]]
+    assert mask_data.near_duplicate_groups(["a", "c"], [a, c]) == []
+
+
+def test_frozen_match_includes_distance_four_and_prefers_the_closest():
+    from huginn.vehicles import mask_data
+
+    frozen = [("edge.png", 0b1111), ("close.png", 0b1)]
+    assert mask_data._nearest(frozen[:1], 0, 1 << 63) == {
+        "match": "edge.png",
+        "distance": 4,
+        "mirrored": False,
+    }
+    assert mask_data._nearest(frozen, 0, 1 << 63)["match"] == "close.png"
+    assert mask_data._nearest(frozen, 1 << 63, 0b1)["mirrored"]
+    assert mask_data._nearest(frozen, 0b11111 << 8, 0b11111 << 16) is None
+
+
+def test_same_inputs_give_the_same_list_and_groups(eligibility_inputs):
+    first, second = _eligibility(eligibility_inputs), _eligibility(eligibility_inputs)
+    assert first == second
+    assert [row["sha256"] for row in first.eligible] == sorted(r["sha256"] for r in first.eligible)
+
+
+def test_tampered_test_splits_are_refused(eligibility_inputs):
+    run = eligibility_inputs[2]
+    manifest = json.loads((run / "manifest.json").read_text())
+    examples = Path(manifest["dataset_path"]) / "examples.json"
+    examples.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="checksum"):
+        _eligibility(eligibility_inputs)
