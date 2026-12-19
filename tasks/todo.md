@@ -345,12 +345,47 @@ about 9,000 eligible), and a sheet of the near-duplicate exclusions.
   leave the machine.
 
 **Acceptance criteria:**
-- [ ] With a stub teacher, a run interrupted after k images resumes and recomputes none
+- [x] With a stub teacher, a run interrupted after k images resumes and recomputes none
       of the finished ones.
-- [ ] Excluded images never reach the teacher. With the same stub, masks equal what
+- [x] Excluded images never reach the teacher. With the same stub, masks equal what
       `draft_references` produces.
-- [ ] An unfinished directory is never taken for a finished run.
-- [ ] A resume with different settings is refused; a torn last progress line is redone.
+- [x] An unfinished directory is never taken for a finished run.
+- [x] A resume with different settings is refused; a torn last progress line is redone.
+
+Implemented. `mask_data.run_teacher(...)` runs one session and returns a
+`TeacherSession` (id, path, finished, done, total, stop). `load_teacher_run` reads only
+published runs and verifies every checksum, masks included. `compare_runtimes` and
+`runtime_decision` do the CoreML EP check. CLI: `vehicles mask teacher` and
+`vehicles mask teacher-check`. Choices to review:
+- **One mask rule:** `background.model_mask(image, remover)`, which
+  `draft_references` now uses too, so the two can't drift apart.
+- **Unfinished vs finished:** a run works in `teacher/.unfinished/<id>/` and is
+  published to `teacher/<id>/` (atomic rename) with `labels.json` and a checksummed
+  manifest only when every image is done. A failed start leaves nothing behind: the
+  teacher is checked and loaded before the directory exists.
+- **Settings guard:** teacher name, file and SHA-256, runtime, threads, input paths and
+  their manifest SHA-256s, and the eligibility SHA-256, which is recomputed each
+  session (~30 s). The teacher SHA-256 must equal the frozen set's `teacher_sha256`.
+  Code revisions are recorded per session but not compared; the pinned worktree
+  covers that.
+- **Durability:** each mask is fsynced and renamed, then its progress line is appended
+  and fsynced. A `flock` on `.lock` refuses a second session on the same run.
+- **Stops:** Ctrl-C/SIGTERM finish the image, and a second Ctrl-C aborts it (exit 130,
+  redone on resume). `--hours` is wall-clock time; `caffeinate -i -s -w <pid>` runs in
+  its own session, so Ctrl-C doesn't end it early.
+- **Seconds per image** cover decode, teacher, save and hash.
+
+Tests: 20 new, failing first against the missing code. Checked by hand, then
+reverted; each fails a test: recomputing finished images, no mask check on resume,
+keeping the torn line, no settings guard, no frozen-teacher check, teacher without
+flatten/combine, no lock, loading an unfinished run, no mask check on load, `>`
+instead of `>=` for the speedup and the IoU, no CoreML warm-up, no new-run input check.
+
+**CoreML EP check** (2026-12-19, 20 seeded images, 8 threads): CPU mean 7.20 s, max
+7.52 s, so 8,435 images take **~16.9 h**, about three 6-hour sessions. The CoreML EP
+never finished its warm-up: `ANECompilerService` was still compiling BiRefNet after
+38 min, so there is no CoreML number. **The run uses the CPU.** The compiler kept a
+core busy after the check was stopped.
 
 **Verification:** standard checks; then the CoreML EP check, and a first 6-hour
 session.
