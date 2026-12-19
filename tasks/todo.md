@@ -285,6 +285,19 @@ Manual check on the real snapshot (`…b9171b9`, frozen set `…ad`, usability r
    Needs a decision before Task 9 (the code takes the limit from `NEAR_DUPLICATE`):
    a stricter limit for groups only, a stronger hash, or groups by exact pixel hash.
 
+**Why the check exists, and why it misfires.** The frozen set is the once-only test; a
+re-encoded, resized, recropped or mirrored copy of a test image in training would
+show the decoder the answer and inflate the score. Exact hashes only catch identical
+bytes, so dHash-v1 fingerprints the v1 preview: grey, shrunk to 9×8, one bit per
+left/right brightness step, 64 bits; ≤ 4 differing bits (normal or mirrored) counts
+as a near-duplicate. At 9×8 the fingerprint mostly records the layout. This
+catalogue is mostly three-quarter views of a centred car on white, so different cars
+match. For the frozen exclusion that only costs training data (the safe direction).
+For grouping, the loose pairs chain (A~B, B~C) into the 4,360-image group.
+
+Reviewed by Felix (2026-12-19): the frozen near-duplicate exclusion stays as
+specified. The grouping rule stays open and must be decided before Task 9.
+
 **Verification:** standard checks. Manual check: counts on the real snapshot (expect
 about 9,000 eligible), and a sheet of the near-duplicate exclusions.
 
