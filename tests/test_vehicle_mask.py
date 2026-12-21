@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tomllib
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -1074,7 +1075,8 @@ def test_exports_are_cached_by_content(exported, monkeypatch, tmp_path):
     assert len(calls) == 1 and first.name == "model.onnx"
     record = json.loads((first.parent / "export.json").read_text())
     assert record["kind"] == "onnx" and record["model_sha256"] == calls[0]
-    assert set(record["versions"]) == {"torch", "onnx"}
+    assert record["format_version"] == 2  # no export of the legacy exporter is reused
+    assert set(record["versions"]) == {"torch", "onnx", "onnxscript"}
 
     changed = model.VehicleModel(vehicle.encoder, vehicle.usability, model.decoder("w16e"))
     changed.mask.load_state_dict(vehicle.mask.state_dict())
@@ -1086,6 +1088,53 @@ def test_exports_are_cached_by_content(exported, monkeypatch, tmp_path):
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
         [first.parent.name, second.parent.name]
     )  # no staging directory left behind
+
+
+def test_onnx_goes_through_the_torch_export_based_exporter(exported, monkeypatch, tmp_path):
+    pytest.importorskip("onnxscript")
+    vehicle, _ = exported
+    seen = []
+    real = torch.onnx.export
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(torch.onnx, "export", spy)
+    path = mask_runtime.export(vehicle, "onnx", cache_root=tmp_path)
+    assert [(k["dynamo"], k["external_data"]) for k in seen] == [(True, False)]
+    assert sorted(p.name for p in path.parent.iterdir()) == ["export.json", "model.onnx"]
+
+
+@pytest.mark.parametrize("name", list(model.DESIGNS))
+def test_exporting_raises_no_deprecation_warnings(name, tmp_path):
+    pytest.importorskip("onnxscript")
+    torch.manual_seed(0)
+    vehicle = model.VehicleModel(
+        resnet18(weights=None, num_classes=2), usability_model.UsabilityHead(), model.decoder(name)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        warnings.simplefilter("error", FutureWarning)
+        mask_runtime.export(vehicle, "onnx", cache_root=tmp_path)
+        if name == "w16e" and not mask_runtime.unavailable("coreml-cpu-f32"):
+            mask_runtime.export(vehicle, "coreml-f32", cache_root=tmp_path)
+
+
+def test_a_deprecated_call_of_ours_during_coreml_conversion_still_shows(
+    exported, monkeypatch, tmp_path
+):
+    coremltools = pytest.importorskip("coremltools")
+
+    def convert(*args, **kwargs):
+        warnings.warn("ours", DeprecationWarning, stacklevel=1)
+        raise AssertionError("the warning was swallowed")
+
+    monkeypatch.setattr(coremltools, "convert", convert)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        with pytest.raises(DeprecationWarning, match="ours"):
+            mask_runtime.export(exported[0], "coreml-f32", cache_root=tmp_path)
 
 
 def test_unavailable_runtimes_are_reported_and_never_run(exported, monkeypatch, tmp_path):

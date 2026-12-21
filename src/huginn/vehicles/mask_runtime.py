@@ -1,14 +1,14 @@
 """Exports of the combined vehicle model and the runtimes that run them.
 
-A ``VehicleModel`` is exported to ONNX (``torch.onnx.export``) and to CoreML as an ML
-program in f32 and f16 (``coremltools``). Each runtime wraps one export as a ``Forward``
-callable for the timed path (``mask_model.predict``): numpy in, (orientation, usability,
-mask) logits out, with PyTorch's shapes.
+A ``VehicleModel`` is exported to ONNX (``torch.onnx.export`` on ``torch.export``) and to
+CoreML as an ML program in f32 and f16 (``coremltools``). Each runtime wraps one export
+as a ``Forward`` callable for the timed path (``mask_model.predict``): numpy in,
+(orientation, usability, mask) logits out, with PyTorch's shapes.
 
 Exports are cached by content: the key hashes the model's state dict, the export kind and
 the exporter versions, so the same weights are never converted twice and a changed
-weight or exporter always gives a new export. ``onnx``, ``onnxruntime`` and
-``coremltools`` come from the optional ``background`` group and are imported lazily.
+weight or exporter always gives a new export. ``onnx``, ``onnxscript``, ``onnxruntime``
+and ``coremltools`` come from the optional ``background`` group and are imported lazily.
 """
 
 import hashlib
@@ -28,7 +28,7 @@ from .mask_model import INPUT, Forward, VehicleModel
 from .source import _publish, _safe_absolute
 
 EXPORT_ROOT = "data/vehicles/mask/exports"
-EXPORT_VERSION = 1  # bump when the export code changes what a file contains
+EXPORT_VERSION = 2  # bump when the export code changes what a file contains; 2: torch.export
 INPUTS = ("x", "size")
 OUTPUTS = ("orientation", "usability", "mask")
 # Parity with PyTorch on the logits. f32: absolute. f16: relative to the output's largest
@@ -38,7 +38,7 @@ TOLERANCE = {"f32": 1e-4, "f16": 5e-2}
 
 # export kind -> (file name, exporter packages whose versions join the cache key)
 EXPORTS = {
-    "onnx": ("model.onnx", ("torch", "onnx")),
+    "onnx": ("model.onnx", ("torch", "onnx", "onnxscript")),
     "coreml-f32": ("model.mlpackage", ("torch", "coremltools")),
     "coreml-f16": ("model.mlpackage", ("torch", "coremltools")),
 }
@@ -110,25 +110,25 @@ def _example(model: VehicleModel) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _export_onnx(model: VehicleModel, target: Path) -> None:
-    _require("onnx")
-    with warnings.catch_warnings():
-        # The legacy TorchScript exporter; the dynamo one needs onnxscript, a new dependency.
-        warnings.simplefilter("ignore", DeprecationWarning)
-        torch.onnx.export(
-            model,
-            _example(model),
-            str(target),
-            input_names=list(INPUTS),
-            output_names=list(OUTPUTS),
-            dynamo=False,
-        )
+    """The ``torch.export``-based exporter, weights inside the one file (~45 MB)."""
+    torch.onnx.export(
+        model,
+        _example(model),
+        str(target),
+        input_names=list(INPUTS),
+        output_names=list(OUTPUTS),
+        dynamo=True,
+        external_data=False,
+        verbose=False,
+    )
 
 
 def _export_coreml(model: VehicleModel, target: Path, precision: str) -> None:
     ct = _require("coremltools")
     program = torch.export.export(model, _example(model)).run_decompositions({})
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)  # coremltools' own internals
+        # coremltools calls its own deprecated internals; ours would still show
+        warnings.filterwarnings("ignore", category=DeprecationWarning, module="coremltools")
         converted = ct.convert(
             program,
             inputs=[
