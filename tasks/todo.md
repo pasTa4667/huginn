@@ -412,6 +412,8 @@ image. Checked after publishing (2026-12-21):
 The "nothing heavy alongside" rule is lifted: Task 7's and Task 8's real measurements
 can run. The `../huginn-teacher` worktree is no longer needed.
 
+Reviewed by Felix (2026-12-21), no changes. The worktree is removed.
+
 **Verification:** standard checks; then the CoreML EP check, and a first 6-hour
 session.
 
