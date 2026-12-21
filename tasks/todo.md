@@ -445,10 +445,60 @@ It wraps each runtime as a forward callable for Task 2:
 Exports are cached by content hash.
 
 **Acceptance criteria:**
-- [ ] Every runtime returns the three outputs with PyTorch's shapes.
-- [ ] On random weights, f32 runtimes match PyTorch within 1e-4 absolute on the logits,
+- [x] Every runtime returns the three outputs with PyTorch's shapes.
+- [x] On random weights, f32 runtimes match PyTorch within 1e-4 absolute on the logits,
       and f16 within a looser, recorded tolerance.
-- [ ] Tests skip cleanly without the optional group, and the main install is unchanged.
+- [x] Tests skip cleanly without the optional group, and the main install is unchanged.
+
+Implemented. `coremltools` 9.0 is in the `background` group (it has macOS and
+linux/amd64 wheels, so Task 8's image can install the group). `mask_runtime.py`:
+`export(model, kind)` with kinds `onnx`, `coreml-f32` and `coreml-f16`;
+`session(model, runtime, threads=…)` returns a `Forward` for `predict`; `unavailable(name)`
+says why a runtime can't run here; `within_tolerance` holds the parity rule. Eight
+runtimes: `onnx-cpu`, `onnx-coreml`, and `coreml-{all,cpu-gpu,cpu}-{f32,f16}`. Choices to
+review:
+- **ONNX:** the legacy TorchScript exporter (`dynamo=False`). The new default needs
+  `onnxscript`, a dependency the spec doesn't allow. Deprecated in torch, but pinned by
+  the lock.
+- **CoreML:** `torch.export`, then `ct.convert` to an ML program with a macOS 13 target.
+  `torch.jit.trace` also works but is deprecated. `size` is an int32 input, because
+  CoreML has no int64; the wrapper casts it.
+- **ORT CoreML EP in `MLProgram` format, all units.** The EP's default (NeuralNetwork)
+  computes in f16: 7e-3 off PyTorch, against 3e-6 with MLProgram. 2 of the graph's
+  73–78 nodes stay on the CPU (2 partitions). Task 7 will show whether that costs
+  time. The teacher's `background.RUNTIMES["coreml"]` is unchanged.
+- **Fixed batch 1:** the timed path calls one image at a time.
+- **Threads:** ONNX Runtime gets intra- and inter-op limits (`session_options`).
+  CoreML has no thread setting, so `threads` is ignored there; Task 7 records that.
+- **Cache key:** SHA-256 of the state dict (name, dtype, shape and bytes of every
+  entry, buffers included), the kind, `EXPORT_VERSION` and the exporter versions
+  (torch, onnx or coremltools). Stored at `data/vehicles/mask/exports/<key>/` with
+  `export.json`, staged and published atomically. Every export puts the model in
+  eval mode; the legacy ONNX exporter already exported eval, but `torch.export` didn't.
+- **f16 tolerance:** 5% of the output's largest magnitude (at least 1), so it scales
+  with trained logits.
+
+Tests: 14 new, failing first against a stub. Without the group (a fresh environment),
+the 11 runtime cases skip with the install hint and the rest pass. Checked by hand,
+then reverted; each fails a test: ORT CoreML EP in its default format, no eval before
+export, hashing parameters only, an unscaled f16 tolerance, no availability check.
+
+Parity on random weights, all six designs, 3 inputs each (sizes 300×200, 96×640,
+1000×3); max absolute difference to PyTorch. Everything is within tolerance:
+
+| runtime | orientation | usability | mask | tolerance |
+|---|---:|---:|---:|---|
+| `onnx-cpu` | 4.8e-06 | 2.1e-06 | 5.7e-06 | 1e-4 abs |
+| `onnx-coreml` | 3.3e-06 | 3.0e-06 | 6.9e-06 | 1e-4 abs |
+| `coreml-all-f32` | 2.4e-06 | 2.9e-06 | 6.4e-06 | 1e-4 abs |
+| `coreml-all-f16` | 7.4e-03 | 2.8e-03 | 5.4e-03 | 5% of max |
+| `coreml-cpu-gpu-f32` | 2.4e-06 | 2.9e-06 | 6.4e-06 | 1e-4 abs |
+| `coreml-cpu-gpu-f16` | 3.5e-03 | 1.6e-03 | 4.5e-03 | 5% of max |
+| `coreml-cpu-f32` | 5.7e-06 | 3.3e-06 | 6.6e-06 | 1e-4 abs |
+| `coreml-cpu-f16` | 3.1e-02 | 2.9e-02 | 4.6e-02 | 5% of max |
+
+CoreML f16 on the CPU alone is the least precise, at up to 2.5% of the largest logit.
+The other f16 runtimes stay under 0.4%.
 
 **Verification:** standard checks, with the group installed.
 
