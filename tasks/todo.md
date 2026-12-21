@@ -460,6 +460,8 @@ review:
 - **ONNX:** the legacy TorchScript exporter (`dynamo=False`). The new default needs
   `onnxscript`, a dependency the spec doesn't allow. Deprecated in torch, but pinned by
   the lock.
+  *Felix (2026-12-21): no deprecated APIs, and new dependencies no longer need asking.
+  Task 6b moves to the new exporter.*
 - **CoreML:** `torch.export`, then `ct.convert` to an ML program with a macOS 13 target.
   `torch.jit.trace` also works but is deprecated. `size` is an int32 input, because
   CoreML has no int64; the wrapper casts it.
@@ -500,6 +502,8 @@ Parity on random weights, all six designs, 3 inputs each (sizes 300×200, 96×64
 CoreML f16 on the CPU alone is the least precise, at up to 2.5% of the largest logit.
 The other f16 runtimes stay under 0.4%.
 
+Reviewed by Felix (2026-12-21): the ONNX exporter changes in Task 6b; nothing else.
+
 **Verification:** standard checks, with the group installed.
 
 **Dependencies:** Task 2
@@ -509,11 +513,46 @@ The other f16 runtimes stay under 0.4%.
 
 **Scope:** Medium
 
+## Task 6b: ONNX through the new exporter
+
+**Description:** `_export_onnx` switches from the legacy TorchScript exporter
+(`dynamo=False`, deprecated) to the `torch.export`-based one (`dynamo=True`). That one
+needs `onnxscript`, which joins the optional `background` group (decided 2026-12-21: no
+deprecated APIs, and new dependencies no longer need asking).
+
+- **No deprecated calls.** The `DeprecationWarning` filter around the ONNX export goes
+  away. The filter around `ct.convert` is narrowed to warnings raised inside
+  `coremltools` itself (its own internal calls), so a deprecated call of ours would
+  still show.
+- **Same contract.** Inputs `x` and `size`, outputs `orientation`, `usability`, `mask`,
+  batch 1, opset recorded. The ONNX Runtime CoreML EP still runs it in `MLProgram`
+  format; its CPU partitions are recorded again for Task 7.
+- **Cache.** `EXPORT_VERSION` goes to 2 and `onnxscript`'s version joins the ONNX cache
+  key, so no legacy export is reused.
+
+**Acceptance criteria:**
+- [ ] `onnxscript` is in the `background` group only; the main install is unchanged, and
+      tests still skip cleanly without the group.
+- [ ] Exporting every design raises no `DeprecationWarning` or `FutureWarning` from
+      `torch` or our code (a test turns them into errors).
+- [ ] `onnx-cpu` and `onnx-coreml` match PyTorch within 1e-4 on all six designs, and the
+      size input is not baked in. The parity table is re-recorded.
+
+**Verification:** standard checks, with the group installed; the parity table over all
+designs.
+
+**Dependencies:** Task 6
+
+**Files:** `pyproject.toml`, `uv.lock`, `src/huginn/vehicles/mask_runtime.py`,
+`tests/test_vehicle_mask.py`
+
+**Scope:** Small
+
 ## Task 7: Latency budget report
 
 **Description:** `huginn vehicles mask budget <frozen-set> --threads 1,4,8 [--runtimes …]`
 runs every design × runtime × thread count through the timed path on the frozen set's
-140 images. The runtimes are Task 6's plus PyTorch on CPU and MPS; on Linux only the CPU
+140 images. The runtimes are Task 6's (ONNX from Task 6b) plus PyTorch on CPU and MPS; on Linux only the CPU
 runtimes exist. This task produces the M3 Pro comparison numbers, and Task 8 runs the
 same command on the x86 target.
 
@@ -532,7 +571,7 @@ same command on the x86 target.
 **Verification:** standard checks; then two runs on the real frozen set, and a third if
 their p95 differs by more than 10%.
 
-**Dependencies:** Tasks 3, 6
+**Dependencies:** Tasks 3, 6, 6b
 
 **Files:** `src/huginn/vehicles/mask_runtime.py`, `src/huginn/cli.py`,
 `tests/test_vehicle_mask.py`, `README.md`

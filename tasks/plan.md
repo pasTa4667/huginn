@@ -79,7 +79,8 @@ final test, once ─────────────────────
     included, are for comparison.
   - Nothing goes into `ac-mono` or `ac-mono-environment`.
 - **Exports:**
-  - ONNX via `torch.onnx.export`;
+  - ONNX via `torch.onnx.export(..., dynamo=True)`, the `torch.export`-based exporter
+    (`onnxscript`); no deprecated APIs;
   - CoreML via `coremltools`, as an ML program in f32 and f16;
   - safetensors via a small writer of our own (an 8-byte header length, a JSON header,
     raw little-endian data). Batch norm is folded in, so `vision` needs no batch-norm
@@ -95,7 +96,7 @@ final test, once ─────────────────────
 |---|---|---|
 | 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
 | 2. Labels | 4–5 | the first teacher session has run |
-| 3. Latency budget | 6–8 | A: up to three designs and the runtime chosen |
+| 3. Latency budget | 6, 6b, 7, 8 | A: up to three designs and the runtime chosen |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
 | 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
 | 6. Final test | 15 | D: the test has run once; outcome recorded |

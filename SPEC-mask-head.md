@@ -97,8 +97,10 @@ Done when:
    - Re-parameterised decoder blocks (train with extra branches, merge them into one conv
      for inference) only if the budget is tight.
    - int8 and other speed work belong to `vision`.
-9. **Dependencies:** `coremltools` (BSD-3-Clause) joins the optional `background` group,
-   next to `onnx` and `onnxruntime`. Nothing new in the main install. Safetensors files
+9. **Dependencies:** `coremltools` (BSD-3-Clause) and `onnxscript` (MIT, for the
+   `torch.export`-based ONNX exporter) join the optional `background` group, next to
+   `onnx` and `onnxruntime`. Nothing new in the main install. New code uses no
+   deprecated APIs. Safetensors files
    are written by a small writer of our own; the `safetensors` package, already
    installed with `transformers`, checks them in tests.
 
@@ -193,7 +195,7 @@ class VehicleModel(nn.Module):
   - measure quality on the deployed runtime and precision;
   - stop at each checkpoint.
 - **Ask first:** unfreezing the encoder; changing the 224 input; adding a shadow
-  channel; dependencies beyond `coremltools`; changing the bars.
+  channel; changing the bars.
 - **Never:**
   - train, select or tune on the frozen set;
   - edit teacher masks;
@@ -260,3 +262,6 @@ class VehicleModel(nn.Module):
 8. **The x86 test host** is a hosted Zen 4 VM of our own, a cloud instance from the same
    EPYC generation as the EPYC 9554, not the nonprod VM. The frozen set's 140 images go
    there; nothing else does.
+9. **Dependencies and deprecations** (2026-12-21): new dependencies no longer need
+   asking first. New code uses no deprecated APIs, so ONNX goes through the
+   `torch.export`-based exporter, with `onnxscript` in the `background` group.
