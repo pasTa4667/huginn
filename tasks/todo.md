@@ -600,9 +600,69 @@ same command on the x86 target.
   error, is recorded and the remaining pairs still run.
 
 **Acceptance criteria:**
-- [ ] Per-stage times sum to each image's end-to-end time.
-- [ ] With stub runtimes, a failing runtime is recorded and the others still run.
-- [ ] The command reads only images, never references.
+- [x] Per-stage times sum to each image's end-to-end time.
+- [x] With stub runtimes, a failing runtime is recorded and the others still run.
+- [x] The command reads only images, never references.
+
+Implemented. `mask_runtime.budget(frozen, factory, *, usability_threshold, designs,
+runtimes, threads, ...)` publishes `data/vehicles/mask/budget/<id>/` with `report.json`
+and `summary.md`; `budget_model(usability_run)` gives the real factory, the run's
+usability threshold and the report context. CLI: `vehicles mask budget <frozen-set>
+--usability-run <run> --threads 1,4,8 [--designs …] [--runtimes …] [--timeout 900]`.
+Choices to review:
+- **PyTorch joins `RUNTIMES`** as `torch-cpu` and `torch-mps` (no export; `export` is
+  None), so there is one registry of ten, and Task 14 can loop over it. `torch_forward`
+  takes a device; on MPS it runs a copy of the model, so the caller's stays on the CPU.
+  MPS matches PyTorch CPU within 1e-4 on random weights (in the parity test).
+- **`--usability-run` is required,** though the spec's command omits it: the frozen
+  encoder and heads come from it, and the decision needs its usability threshold. The
+  untrained decoder is seeded (0), so the model hash, and so the export cache key, is
+  the same in every run: only the first run converts.
+- **Every runtime at every thread count, CoreML too.** Torch's intra- and inter-op
+  threads are limited for every runtime, because torch also runs preprocessing and the
+  mask; ONNX Runtime gets the same count. CoreML has no thread setting, so its rows
+  differ only in the torch side. Each run records its `thread_limits`.
+- **Isolation:** one spawned process per pair, as the background benchmark, but on a
+  pipe with a timeout (900 s): a pair that raises, crashes (exit code) or hangs (as
+  BiRefNet's ANE compile did in Task 5) is recorded as `failed` and the rest still run.
+  Runtimes missing here are `unavailable` and never spawned.
+- **Images only:** `frozen_images` reads the manifest and verifies the images' SHA-256;
+  references are never opened (`load_frozen_set` would hash them). Rows hold name,
+  size, empty flag and stage times; no metric.
+- **Marks:** p95 end to end ≤ 30 ms (`MAX_P95_MS`) and ≤ 15 ms (`TARGET_P95_MS`), per
+  run and listed in `within`. The summary gives p95 per design × runtime × thread
+  count, then p50/p95 per stage with setup time and peak RSS, then what wasn't measured.
+- **No decision in the report:** Checkpoint A decides on the x86 numbers.
+
+Tests: 17 new cases (2 of them the parity test on the PyTorch runtimes), failing first
+against the missing code. One spawned test covers a conversion error, a hang, a crash
+and an unavailable runtime next to a good one, and checks the child's torch limits
+(`(2, 2)`). Checked by hand, then reverted; each fails a
+test: no thread limits, `<` at 15 ms, no image checksum, no availability check, no
+handling of a crashed child, verifying references (`load_frozen_set`), no warm-up, p50
+instead of p95 for the marks. The last two passed at first, with every image equally
+fast; a test with one slow image after warm-up now catches them. Without the group:
+91 passed, 19 skipped.
+
+**Smoke run on real data** (`w32e`, all ten runtimes, 4 threads, 65 s, on battery, so
+not the measurement; `data/vehicles/mask/checks/task7-smoke/`). Everything ran:
+
+| runtime | forward p50 / p95 | encode p50 / p95 | total p50 / p95 ms |
+|---|---:|---:|---:|
+| `torch-cpu` | 11.9 / 12.2 | 2.2 / 15.9 | 15.5 / 36.0 |
+| `torch-mps` | 6.7 / 8.5 | 2.2 / 16.5 | 10.5 / 29.4 |
+| `onnx-cpu` | 14.6 / 15.0 | 2.2 / 17.6 | 18.5 / 39.8 |
+| `onnx-coreml` | 2.7 / 4.1 | 2.1 / 17.0 | 6.7 / 27.3 |
+| `coreml-all-f16` | 1.6 / 1.8 | 2.1 / 16.7 | 5.1 / 25.9 |
+| `coreml-cpu-f32` | 6.0 / 6.3 | 2.2 / 17.3 | 9.5 / 30.5 |
+
+**Finding, for review:** PNG encoding sets the p95, not the forward pass. The untrained
+mask is ~0.5 everywhere, so the cutout is the whole image; the largest source
+(2634×1759) takes 146 ms to encode. A trained mask crops to the vehicle, so these encode
+times are an upper bound. Forward times are what this budget measures well.
+
+**Pending:** the two full runs (6 designs × 10 runtimes × 1, 4, 8 threads, ~20 min
+each) on mains power with the machine otherwise idle; the Mac was on battery.
 
 **Verification:** standard checks; then two runs on the real frozen set, and a third if
 their p95 differs by more than 10%.
