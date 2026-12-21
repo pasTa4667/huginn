@@ -572,6 +572,8 @@ rows can change), run with torch's deprecation and future warnings as errors:
 | `coreml-cpu-f32` | 5.7e-06 | 3.3e-06 | 6.6e-06 | 1e-4 abs |
 | `coreml-cpu-f16` | 3.1e-02 | 2.9e-02 | 4.6e-02 | 5% of max |
 
+Reviewed by Felix (2026-12-21), no changes.
+
 **Verification:** standard checks, with the group installed; the parity table over all
 designs.
 
