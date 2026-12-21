@@ -674,6 +674,13 @@ The crop keeps 66% of the pixels at p50, and the time follows the pixel count. P
 level 1 cuts the encode p95 by ~9 ms for 40% larger files; the spec already names a
 lower compression level as the option.
 
+**Decided with Felix (2026-12-21):** the timed path writes the cutout at PNG level 1
+(`mask_model.PNG_COMPRESS_LEVEL`), still lossless; `background.encode_png` keeps PIL's
+default unless asked, so the background benchmark stays comparable with its recorded
+baseline. A faster encoder (our own, in Rust) or WebP comes later (spec, Resolved
+question 10). One test: the cutout is level 1 and decodes to the same pixels. The smoke
+run above used level 6; the full runs will use level 1.
+
 **Pending:** the two full runs (6 designs × 10 runtimes × 1, 4, 8 threads, ~20 min
 each) on mains power with the machine otherwise idle; the Mac was on battery.
 

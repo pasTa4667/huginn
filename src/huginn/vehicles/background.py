@@ -304,9 +304,11 @@ def cutout(image: Image.Image, alpha: Image.Image) -> Image.Image:
     return result.crop(bounds)
 
 
-def encode_png(image: Image.Image) -> bytes:
+def encode_png(image: Image.Image, compress_level: int | None = None) -> bytes:
+    """Lossless PNG; ``compress_level`` 0–9 trades size for speed (None: PIL's default, 6)."""
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+    options = {} if compress_level is None else {"compress_level": compress_level}
+    image.save(buffer, format="PNG", **options)
     return buffer.getvalue()
 
 

@@ -244,8 +244,9 @@ class VehicleModel(nn.Module):
   `large` tag or the leakage bar fails, add edge refinement at source resolution, for
   example a guided filter.
 - **PNG encoding** takes 11.8 ms at p95 with PIL defaults, a third of the 30 ms budget,
-  and it counts. A lower compression level or a faster encoder are the options. The
-  output format (PNG or WebP) is a product choice.
+  and it counts. The cutout is now written at PNG level 1 (decided 2026-12-21): on 400
+  teacher cutouts the encode p95 drops from 14.4 to 5.6 ms, with files 40% larger,
+  still lossless. A faster encoder or another format comes later (Resolved question 10).
 
 ## Resolved questions
 
@@ -265,3 +266,7 @@ class VehicleModel(nn.Module):
 9. **Dependencies and deprecations** (2026-12-21): new dependencies no longer need
    asking first. New code uses no deprecated APIs, so ONNX goes through the
    `torch.export`-based exporter, with `onnxscript` in the `background` group.
+10. **Encoding** (2026-12-21): the cutout is a lossless PNG at compression level 1, PIL
+    as before. Making encoding faster or smaller is deferred: candidates are our own
+    Rust encoder (`vision`) and WebP, which was slower than PNG in a first test (lossless
+    21 ms, lossy 39 ms at p95). The output format stays a product choice.

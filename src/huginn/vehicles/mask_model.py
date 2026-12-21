@@ -154,6 +154,9 @@ class VehicleModel(nn.Module):
 # --- timed path ------------------------------------------------------------------------
 
 INPUT = 224  # the classifier's v1 square input; the mask comes out at the same size
+# Lossless either way. On 400 teacher cutouts, level 1 cut the encode p95 from 14.4 to
+# 5.6 ms for files 40% larger than PIL's default (6). A faster encoder comes later.
+PNG_COMPRESS_LEVEL = 1
 STAGES = ("decode", "preprocess", "forward", "mask", "encode")
 # (1, 3, 224, 224) float32 input, (1, 2) int64 source size → orientation logits (1, 2),
 # usability logits (1, 6) and mask logits (1, 1, 224, 224), all numpy
@@ -234,7 +237,7 @@ def predict(
     decode: one full decode (EXIF applied, RGBA); preprocess: the classifier's v1 input
     from that decode; forward: the runtime call only; mask: decisions, alpha cropped from
     the padding, resized to the source and ``min``-ed with the original alpha; encode:
-    crop to the visible alpha and PNG.
+    crop to the visible alpha and PNG at ``PNG_COMPRESS_LEVEL``.
     """
     marks = [clock()]
     image = decode_full(raw)
@@ -248,7 +251,7 @@ def predict(
     alpha = combine_alpha(mask_alpha(mask[0, 0], image.size), image)
     marks.append(clock())
     try:
-        png = encode_png(cutout(image, alpha))
+        png = encode_png(cutout(image, alpha), PNG_COMPRESS_LEVEL)
     except EmptyMaskError:
         png = None
     marks.append(clock())

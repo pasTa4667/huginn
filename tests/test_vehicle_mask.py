@@ -18,9 +18,9 @@ import torch
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from torchvision.models import resnet18
 
+from huginn.vehicles import background, mask_runtime, training, usability_model
 from huginn.vehicles import mask_model as model
-from huginn.vehicles import mask_runtime, training, usability_model
-from huginn.vehicles.background import decode_full
+from huginn.vehicles.background import cutout, decode_full
 
 
 @pytest.fixture
@@ -228,6 +228,26 @@ def test_prediction_answers_cutout_and_stage_times():
     assert all(value >= 0 for value in result.times_ms.values())
     assert sum(result.times_ms.values()) == pytest.approx(result.total_ms, abs=1e-6)
     assert not result.empty
+
+
+def _png(image, **options) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", **options)
+    return buffer.getvalue()
+
+
+def test_cutout_png_uses_compression_level_one_and_stays_lossless():
+    raw = _bytes(_pattern(5, (640, 360)))
+    result = model.predict(raw, lambda x, size: _outputs(), usability_threshold=0.5)
+    image = decode_full(raw)
+    expected = cutout(image, result.alpha)
+    assert model.PNG_COMPRESS_LEVEL == 1
+    assert result.png == _png(expected, compress_level=1)
+    assert result.png != _png(expected)  # not PIL's default (level 6)
+    with Image.open(io.BytesIO(result.png)) as png:
+        assert np.array_equal(np.asarray(png), np.asarray(expected))
+    # the background benchmark keeps PIL's default, comparable with its recorded baseline
+    assert background.encode_png(expected) == _png(expected)
 
 
 def test_original_alpha_bounds_the_mask_and_an_empty_mask_has_no_png():
