@@ -715,10 +715,69 @@ runs Task 7's command on our hosted Zen 4 VM for PyTorch CPU and ONNX Runtime CP
   pull the image, run, copy the report back, stop the VM.
 
 **Acceptance criteria:**
-- [ ] The image builds for linux/amd64 on the Mac, and a stub-model budget runs in it
+- [x] The image builds for linux/amd64 on the Mac, and a stub-model budget runs in it
       under emulation. Those timings are meaningless and marked as such.
-- [ ] The report records the CPU model and flags, and warns off Zen 4.
-- [ ] ONNX Runtime CPU matches PyTorch within the Task 6 tolerance on x86.
+- [x] The report records the CPU model and flags, and warns off Zen 4.
+- [x] ONNX Runtime CPU matches PyTorch within the Task 6 tolerance on x86 (under
+      emulation; the VM run repeats it with Zen 4's AVX-512 kernels).
+
+Implemented. The budget command is unchanged; the report gains `parity`, `cpu` and
+`warnings`. Choices to review:
+- **Parity is part of every budget,** not x86 only: after timing, each measured runtime
+  but `torch-cpu` runs every frozen image's model input next to `torch-cpu`
+  (`mask_runtime.parity`), in its own spawned process with the same timeout, at the first
+  thread count it was measured with. It records the largest difference per output and
+  whether every image is within Task 6's `within_tolerance`. Unmeasured runtimes are
+  skipped; a failed check is recorded. On the Mac's full budget that adds 54 short
+  checks (CoreML included, from the export cache). `mask_model.model_input` now builds
+  the input for both `predict` and parity, so they can't differ.
+- **Zen 4 rule:** vendor `AuthenticAMD`, CPU family 25 and `avx512f`. Zen 3 shares the
+  family but has no AVX-512; Zen 5 is family 26. `cpu_info` reads `/proc/cpuinfo` on
+  Linux (model, vendor, family, model number, logical CPUs, cores as distinct
+  (physical id, core id), flags) and sysctl on macOS; `usable_cpus` is the affinity mask.
+  Anything else gets `warning`, shown in bold at the top of the summary.
+- **Image:** `DEPENDENCY_GROUPS` build argument (one group name; empty keeps the main
+  install), and `CODE_REVISION`, set as `HUGINN_CODE_REVISION`: the image has no `.git`,
+  so `_code_provenance` falls back to it (`code_dirty` stays null; the runbook builds
+  from a clean checkout only). 2.3 GB with the group.
+- **What goes to the VM:** the frozen set's `manifest.json` and `images/` (7 MB, no
+  references) and the model weights: the usability run and its orientation run (43 MB,
+  no images). The spec says "images and exports"; the budget builds its model from the
+  runs, and exports from the Mac wouldn't be reused anyway (torch is `2.15.0+cpu` on
+  Linux, so the cache key differs). The orientation run must be mounted at the absolute
+  path the usability run's `config.json` records.
+- **Runbook** (README): build on the VM from `git archive` (native, not the 2.3 GB
+  image over the wire), `rsync` the inputs, `docker run --user … -e HOME=/tmp` over
+  `ssh`, copy `budget/` back, stop the VM and delete its disk.
+
+Tests: 12 new cases, all failing first: CPU records for Zen 4, Zen 3, Zen 5, Intel with AVX-512 and an empty
+cpuinfo; parity per runtime, skipped when not measured, isolated with a failure
+recorded; the CPU and warning in report and summary; the Dockerfile's build arguments;
+the revision fallback. Checked by hand, then reverted; each fails a test: no AVX-512 in
+the rule, parity over the last image only, the reference checked against itself, parity
+on unmeasured runtimes, parity not isolated, cores counted as logical CPUs, no warning
+in the report.
+
+**Emulated smoke run** (2026-12-21, OrbStack with Rosetta, battery). The image builds
+for linux/amd64 in 8 min. The container sees `VirtualApple @ 2.50GHz` (family 6, no AVX,
+so NNPACK warns), and the summary opens with the not-Zen-4 warning. The smoke used the
+real usability run instead of a stub model: it also checks the mounts and the absolute
+orientation-run path. `w16` and `w32e` × `torch-cpu` and `onnx-cpu` × 1 and 4 threads,
+140 images (`data/vehicles/mask/checks/task8-emulated/budget/`): p95 100–310 ms,
+slower at 4 threads than at 1, so meaningless as expected. Parity on all 140 images:
+
+| design | runtime | orientation | usability | mask | tolerance |
+|---|---|---:|---:|---:|---|
+| `w16` | `onnx-cpu` | 7.6e-06 | 4.1e-05 | 4.4e-06 | 1e-4 abs |
+| `w32e` | `onnx-cpu` | 7.6e-06 | 4.1e-05 | 4.9e-06 | 1e-4 abs |
+
+The usability logits differ 10× more than on the Mac (3e-6), still within 1e-4. The
+runbook was then rehearsed on the Mac from a clean `git archive` of `8e0e008`, inputs
+staged with its `rsync` lines, `--user` and `-e HOME=/tmp`: the report records
+`code_revision` `8e0e008`, parity within tolerance (`…/task8-emulated/runbook/`).
+
+**Pending:** the real run on the hosted Zen 4 VM (two runs, a third if their p95
+differs by more than 10%), which needs the VM.
 
 **Verification:** standard checks; the emulated smoke run. Then the real run on the
 hosted Zen 4 VM: two runs, and a third if their p95 differs by more than 10%.

@@ -646,7 +646,7 @@ usability run and its orientation run) go to the VM. Nothing goes into `ac-mono`
    run is mounted at the path the usability run records:
 
    ```sh
-   ssh vm "cd huginn && docker run --rm --user \$(id -u):\$(id -g) \
+   ssh vm "cd huginn && docker run --rm --user \$(id -u):\$(id -g) -e HOME=/tmp \
      -v \$PWD/data:/app/data -v \$PWD/orientation-run:$ORIENT:ro \
      huginn-mask:$REV huginn vehicles mask budget $FROZEN --usability-run $RUN \
      --threads 1,4,8 --runtimes torch-cpu onnx-cpu"
