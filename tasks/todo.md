@@ -387,6 +387,31 @@ never finished its warm-up: `ANECompilerService` was still compiling BiRefNet af
 38 min, so there is no CoreML number. **The run uses the CPU.** The compiler kept a
 core busy after the check was stopped.
 
+**Teacher run, finished** (`teacher/20261219T123930.676691Z-…a84`, published
+2026-12-21 08:19 UTC). Three sessions from the pinned worktree (`d678754`, clean),
+CPU, 8 threads:
+
+| session | start (UTC) | images | hours | stop |
+|---:|---|---:|---:|---|
+| 1 | 12-19 12:40 | 3,027 | 6.0 | `hours` |
+| 2 | 12-20 10:59 | 5,239 | 10.2 | `signal` (Ctrl-C) |
+| 3 | 12-21 08:00 | 169 | 0.3 | `finished` |
+
+8,435 masks, 16.5 h of labelling: 7.05 s mean, p50 7.03, p95 7.22, max 11.98 s per
+image. Checked after publishing (2026-12-21):
+- `load_teacher_run` verifies every checksum, the 8,435 masks included.
+- Labels are exactly the eligible list: no excluded image, no stray file, one progress
+  line per image. The teacher SHA-256 equals the frozen set's.
+- Every mask is mode L at its source size. Coverage (alpha > 127) p5/p50/p95 is
+  0.25/0.46/0.63, min 0.014, max 0.79. With Task 9's draft thresholds: no empty mask,
+  none ≥ 95%, none touching 3+ borders (8,125 touch none, 239 one, 71 two). 41 masks
+  are under 10% coverage; worth a look in Task 9's review pool.
+- Re-labelling 2 seeded images per session today, from the main checkout with the
+  same settings, gives byte-identical PNGs, so the sessions labelled the same way.
+
+The "nothing heavy alongside" rule is lifted: Task 7's and Task 8's real measurements
+can run. The `../huginn-teacher` worktree is no longer needed.
+
 **Verification:** standard checks; then the CoreML EP check, and a first 6-hour
 session.
 
