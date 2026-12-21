@@ -531,12 +531,46 @@ deprecated APIs, and new dependencies no longer need asking).
   key, so no legacy export is reused.
 
 **Acceptance criteria:**
-- [ ] `onnxscript` is in the `background` group only; the main install is unchanged, and
+- [x] `onnxscript` is in the `background` group only; the main install is unchanged, and
       tests still skip cleanly without the group.
-- [ ] Exporting every design raises no `DeprecationWarning` or `FutureWarning` from
+- [x] Exporting every design raises no `DeprecationWarning` or `FutureWarning` from
       `torch` or our code (a test turns them into errors).
-- [ ] `onnx-cpu` and `onnx-coreml` match PyTorch within 1e-4 on all six designs, and the
+- [x] `onnx-cpu` and `onnx-coreml` match PyTorch within 1e-4 on all six designs, and the
       size input is not baked in. The parity table is re-recorded.
+
+Implemented. `onnxscript` 0.7.2 (pure Python, with `onnx-ir`) is in the `background`
+group. `_export_onnx` calls `torch.onnx.export(..., dynamo=True, external_data=False,
+verbose=False)`: opset 20, one ~45 MB file (the default writes the weights to a separate
+`.data` file next to it), about 1 s per design, nothing printed. Choices to review:
+- **No deprecation filter of ours.** The ONNX export has none. Around `ct.convert`, only
+  `DeprecationWarning`s attributed to `coremltools` modules are ignored: it calls its own
+  deprecated `_TORCH_OPS_REGISTRY` about 250 times per conversion.
+- **Cache:** `EXPORT_VERSION` 2, and `onnxscript`'s version is in the ONNX key.
+- **CoreML EP partitions:** with the new graph, 1 node of 74–79 stays on the CPU, down
+  from 2: the `Log` of the usability head's `log2(size)`, a scalar op.
+
+Tests: 3 new (the exporter's arguments and single file, no deprecation or future warnings
+for all six designs plus one CoreML export, a deprecated call of ours inside the CoreML
+conversion still raises), 1 tightened (cache key). The 3 that pin the change failed
+first against Task 6's code. The warnings test passed there too, because the old filter hid
+the warning, which is why the exporter's arguments are checked directly. Checked by
+hand, then reverted; each fails a test: the legacy exporter, external data, the blanket
+CoreML filter, `EXPORT_VERSION` 1, no `onnxscript` in the key. Without the group, the
+new tests skip too (74 passed, 19 skipped).
+
+Parity on random weights, all six designs, 3 inputs each, as in Task 6 (only the ONNX
+rows can change), run with torch's deprecation and future warnings as errors:
+
+| runtime | orientation | usability | mask | tolerance |
+|---|---:|---:|---:|---|
+| `onnx-cpu` | 3.3e-06 | 2.7e-06 | 6.1e-06 | 1e-4 abs |
+| `onnx-coreml` | 2.9e-06 | 3.0e-06 | 6.9e-06 | 1e-4 abs |
+| `coreml-all-f32` | 2.4e-06 | 2.9e-06 | 6.4e-06 | 1e-4 abs |
+| `coreml-all-f16` | 7.4e-03 | 2.8e-03 | 5.4e-03 | 5% of max |
+| `coreml-cpu-gpu-f32` | 2.4e-06 | 2.9e-06 | 6.4e-06 | 1e-4 abs |
+| `coreml-cpu-gpu-f16` | 3.5e-03 | 1.6e-03 | 4.5e-03 | 5% of max |
+| `coreml-cpu-f32` | 5.7e-06 | 3.3e-06 | 6.6e-06 | 1e-4 abs |
+| `coreml-cpu-f16` | 3.1e-02 | 2.9e-02 | 4.6e-02 | 5% of max |
 
 **Verification:** standard checks, with the group installed; the parity table over all
 designs.
