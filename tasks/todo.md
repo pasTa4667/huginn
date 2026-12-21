@@ -656,10 +656,23 @@ not the measurement; `data/vehicles/mask/checks/task7-smoke/`). Everything ran:
 | `coreml-all-f16` | 1.6 / 1.8 | 2.1 / 16.7 | 5.1 / 25.9 |
 | `coreml-cpu-f32` | 6.0 / 6.3 | 2.2 / 17.3 | 9.5 / 30.5 |
 
-**Finding, for review:** PNG encoding sets the p95, not the forward pass. The untrained
-mask is ~0.5 everywhere, so the cutout is the whole image; the largest source
-(2634×1759) takes 146 ms to encode. A trained mask crops to the vehicle, so these encode
-times are an upper bound. Forward times are what this budget measures well.
+**Finding, for review:** PNG encoding sets the p95, not the forward pass; the largest
+source (2634×1759) takes 146 ms to encode. The untrained mask is ~0.5 everywhere, so the
+cutout is the whole image, but a realistic mask barely helps. Encode time on 400 seeded
+teacher-run images (eligible, not frozen), cutout with the teacher's mask, M3 Pro, one
+thread:
+
+| encoder | p50 / p95 / max ms | size p50 |
+|---|---:|---:|
+| PNG, PIL default (level 6) | 1.5 / 14.4 / 222 | 41 KiB |
+| same, full-frame alpha 128 (as untrained) | 1.7 / 14.7 / 237 | – |
+| PNG level 1 | 0.6 / 5.6 / 79 | 57 KiB |
+| PNG level 0 | 0.3 / 3.1 / 42 | 103 KiB |
+| WebP lossless, method 0 | 1.0 / 21.1 / 488 | 29 KiB |
+
+The crop keeps 66% of the pixels at p50, and the time follows the pixel count. PNG
+level 1 cuts the encode p95 by ~9 ms for 40% larger files; the spec already names a
+lower compression level as the option.
 
 **Pending:** the two full runs (6 designs × 10 runtimes × 1, 4, 8 threads, ~20 min
 each) on mains power with the machine otherwise idle; the Mac was on battery.
