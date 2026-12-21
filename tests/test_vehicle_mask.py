@@ -3,6 +3,9 @@
 import hashlib
 import io
 import json
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +15,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from torchvision.models import resnet18
 
 from huginn.vehicles import mask_model as model
-from huginn.vehicles import training, usability_model
+from huginn.vehicles import mask_runtime, training, usability_model
 from huginn.vehicles.background import decode_full
 
 
@@ -983,3 +986,135 @@ def test_a_new_run_needs_all_its_inputs(teacher_inputs):
     snapshot, frozen, _, _, root = teacher_inputs
     with pytest.raises(ValueError, match="new teacher run needs"):
         mask_data.run_teacher(snapshot, frozen, output_root=root, remover=_Teacher())
+
+
+# --- exports and runtimes ---------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def exported(tmp_path_factory):
+    """A random-weight model with the edge path (every op type) and a shared export cache."""
+    torch.manual_seed(0)
+    vehicle = model.VehicleModel(
+        resnet18(weights=None, num_classes=2),
+        usability_model.UsabilityHead(),
+        model.decoder("w16e"),
+    )
+    return vehicle.eval(), tmp_path_factory.mktemp("exports")
+
+
+def _parity_inputs():
+    generator = np.random.default_rng(4)
+    return [
+        (generator.normal(size=(1, 3, 224, 224)).astype(np.float32), np.array([size], np.int64))
+        for size in ((300, 200), (96, 640))
+    ]
+
+
+@pytest.mark.parametrize("name", list(mask_runtime.RUNTIMES))
+def test_every_runtime_matches_pytorch_within_its_tolerance(exported, name):
+    if reason := mask_runtime.unavailable(name):
+        pytest.skip(reason)
+    vehicle, cache = exported
+    forward = mask_runtime.session(vehicle, name, threads=2, cache_root=cache)
+    reference = model.torch_forward(vehicle)
+    precision = mask_runtime.RUNTIMES[name].precision
+    usability = []
+    for x, size in _parity_inputs():
+        expected, actual = reference(x, size), forward(x, size)
+        assert len(actual) == 3
+        for got, want in zip(actual, expected, strict=True):
+            assert got.shape == want.shape and got.dtype == np.float32
+            assert mask_runtime.within_tolerance(got, want, precision)
+        usability.append(actual[1])
+    assert np.abs(usability[0] - usability[1]).max() > 0.01  # the size input is not baked in
+
+
+def test_tolerances_are_absolute_for_f32_and_scaled_for_f16():
+    expected = np.array([10.0, -20.0], np.float32)
+    assert mask_runtime.within_tolerance(expected + 5e-5, expected, "f32")
+    assert not mask_runtime.within_tolerance(expected + 2e-4, expected, "f32")
+    assert mask_runtime.within_tolerance(expected + 1.0, expected, "f16")  # 5% of 20
+    assert not mask_runtime.within_tolerance(expected + 1.1, expected, "f16")
+    small = np.array([0.1], np.float32)
+    assert mask_runtime.within_tolerance(small + 0.04, small, "f16")  # scale at least 1
+    assert not mask_runtime.within_tolerance(small + 0.06, small, "f16")
+
+
+@pytest.mark.parametrize("name", ["onnx-cpu", "coreml-cpu-f32"])
+def test_a_model_in_train_mode_is_exported_as_in_eval(exported, tmp_path, name):
+    if reason := mask_runtime.unavailable(name):
+        pytest.skip(reason)
+    vehicle, _ = exported
+    with torch.no_grad():
+        vehicle.mask.smooth[1].running_mean.add_(0.5)  # train-mode batch norm would ignore it
+    try:
+        forward = mask_runtime.session(vehicle.train(), name, threads=1, cache_root=tmp_path)
+        x, size = _parity_inputs()[0]
+        for got, want in zip(forward(x, size), model.torch_forward(vehicle)(x, size), strict=True):
+            assert mask_runtime.within_tolerance(got, want, "f32")
+    finally:
+        with torch.no_grad():
+            vehicle.mask.smooth[1].running_mean.sub_(0.5)
+        vehicle.eval()
+
+
+def test_exports_are_cached_by_content(exported, monkeypatch, tmp_path):
+    pytest.importorskip("onnx")
+    vehicle, _ = exported
+    calls = []
+
+    def fake_export(model_, target):
+        calls.append(mask_runtime.model_sha256(model_))
+        target.write_bytes(b"onnx")
+
+    monkeypatch.setattr(mask_runtime, "_export_onnx", fake_export)
+    first = mask_runtime.export(vehicle, "onnx", cache_root=tmp_path)
+    assert mask_runtime.export(vehicle, "onnx", cache_root=tmp_path) == first
+    assert len(calls) == 1 and first.name == "model.onnx"
+    record = json.loads((first.parent / "export.json").read_text())
+    assert record["kind"] == "onnx" and record["model_sha256"] == calls[0]
+    assert set(record["versions"]) == {"torch", "onnx"}
+
+    changed = model.VehicleModel(vehicle.encoder, vehicle.usability, model.decoder("w16e"))
+    changed.mask.load_state_dict(vehicle.mask.state_dict())
+    assert mask_runtime.model_sha256(changed) == calls[0]
+    with torch.no_grad():
+        changed.mask.smooth[1].running_var.mul_(2)  # a buffer, not a parameter
+    second = mask_runtime.export(changed, "onnx", cache_root=tmp_path)
+    assert second != first and len(calls) == 2 and calls[1] != calls[0]
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        [first.parent.name, second.parent.name]
+    )  # no staging directory left behind
+
+
+def test_unavailable_runtimes_are_reported_and_never_run(exported, monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="unknown mask runtime"):
+        mask_runtime.session(exported[0], "tensorrt", threads=1, cache_root=tmp_path)
+    monkeypatch.setattr(mask_runtime.sys, "platform", "linux")
+    coreml = [name for name, spec in mask_runtime.RUNTIMES.items() if spec.units]
+    assert len(coreml) == 7
+    assert all(mask_runtime.unavailable(name) == "CoreML runs only on macOS" for name in coreml)
+    with pytest.raises(RuntimeError, match="coreml-all-f32 is unavailable"):
+        mask_runtime.session(exported[0], "coreml-all-f32", threads=1, cache_root=tmp_path)
+    assert not tmp_path.exists() or not any(tmp_path.iterdir())
+
+    def missing(module):
+        raise RuntimeError(f"{module} is missing; install the optional group")
+
+    monkeypatch.setattr(mask_runtime, "_require", missing)
+    assert "onnxruntime is missing" in mask_runtime.unavailable("onnx-cpu")
+
+
+def test_runtimes_need_only_the_optional_group():
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    assert not any(d.startswith("coremltools") for d in project["project"]["dependencies"])
+    assert any(d.startswith("coremltools") for d in project["dependency-groups"]["background"])
+    code = (
+        "import sys, huginn.vehicles.mask_runtime; "
+        "print(sorted(m for m in ('onnx', 'onnxruntime', 'coremltools') if m in sys.modules))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "[]"
