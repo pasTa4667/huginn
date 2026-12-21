@@ -16,10 +16,16 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
+# One optional dependency group to add, e.g. `--build-arg DEPENDENCY_GROUPS=background`
+# for the mask latency budget (onnxruntime, onnx, onnxscript, coremltools). Empty: the
+# main install only.
+ARG DEPENDENCY_GROUPS=""
+
 # Install third-party deps first so they cache independently of our sources.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-workspace
+    uv sync --frozen --no-dev --no-install-workspace \
+        ${DEPENDENCY_GROUPS:+--group ${DEPENDENCY_GROUPS}}
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -27,7 +33,8 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/app/target \
-    uv sync --frozen --no-dev --no-editable
+    uv sync --frozen --no-dev --no-editable \
+        ${DEPENDENCY_GROUPS:+--group ${DEPENDENCY_GROUPS}}
 
 # ---- runtime: plain Python, venv copied over ----
 FROM python:3.13-slim-bookworm
@@ -38,8 +45,13 @@ WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 COPY --chown=app:app alembic.ini ./
 
+# The image has no .git: reports record this as their code revision.
+# Build from a clean checkout with `--build-arg CODE_REVISION=$(git rev-parse HEAD)`.
+ARG CODE_REVISION=""
+
 ENV PATH="/app/.venv/bin:${PATH}" \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HUGINN_CODE_REVISION=${CODE_REVISION}
 
 USER app
 CMD ["huginn", "--help"]

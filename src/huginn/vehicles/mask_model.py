@@ -172,6 +172,12 @@ def classifier_input(image: Image.Image) -> torch.Tensor:
     return normalize(to_tensor(padded), spec["mean"], spec["std"])
 
 
+def model_input(image: Image.Image) -> tuple[np.ndarray, np.ndarray]:
+    """A ``Forward``'s inputs from a full decode: the (1, 3, 224, 224) v1 input and the
+    (1, 2) int64 source size."""
+    return classifier_input(image).unsqueeze(0).numpy(), np.array([image.size], dtype=np.int64)
+
+
 def padding_box(size: tuple[int, int]) -> tuple[int, int, int, int]:
     """(left, top, right, bottom) of a ``size`` source inside the square, as ImageOps.pad."""
     width, height = size
@@ -242,8 +248,7 @@ def predict(
     marks = [clock()]
     image = decode_full(raw)
     marks.append(clock())
-    x = classifier_input(image).unsqueeze(0).numpy()
-    size = np.array([image.size], dtype=np.int64)
+    x, size = model_input(image)
     marks.append(clock())
     orientation, usability, mask = forward(x, size)
     marks.append(clock())

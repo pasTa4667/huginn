@@ -152,7 +152,8 @@ def _code_provenance() -> dict:
             ).strip()
         )
     except (OSError, subprocess.CalledProcessError):
-        revision, dirty = None, None
+        # no git, as in the Docker image: the revision it was built from, if recorded
+        revision, dirty = os.environ.get("HUGINN_CODE_REVISION") or None, None
     return {"code_revision": revision, "code_dirty": dirty}
 
 

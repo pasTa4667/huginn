@@ -1278,7 +1278,8 @@ def _budget(tmp_path, **kwargs):
 def test_budget_times_every_pair_per_stage(tmp_path):
     lines = []
     destination = _budget(tmp_path, log=lines.append)
-    assert len(lines) == 8 and lines[0] == "[1/8] w16 × torch-cpu × 1 threads: p95 5.0 ms"
+    assert len(lines) == 10 and lines[0] == "[1/8] w16 × torch-cpu × 1 threads: p95 5.0 ms"
+    assert lines[8].startswith("[parity] w16 × onnx-cpu vs torch-cpu: within tolerance")
     assert [p.name for p in (tmp_path / "budget").iterdir()] == [destination.name]
     report = _strict_json(destination / "report.json")
     assert report["kind"] == "mask-budget" and report["report_id"] == destination.name
@@ -1503,3 +1504,184 @@ def test_budget_command_passes_designs_runtimes_and_threads(tmp_path, monkeypatc
     assert "budget report:" in capsys.readouterr().out
     assert main([*args, "--runtimes", "tensorrt"]) == 1
     assert "unknown mask runtime" in capsys.readouterr().err
+
+
+# --- budget on the x86 target ----------------------------------------------------------
+
+
+def _cpuinfo(vendor, family, model_number, name, flags, processors=2):
+    blocks = [
+        f"processor\t: {index}\nvendor_id\t: {vendor}\ncpu family\t: {family}\n"
+        f"model\t\t: {model_number}\nmodel name\t: {name}\nphysical id\t: 0\n"
+        f"core id\t\t: {index // 2}\nflags\t\t: {flags}\n"
+        for index in range(processors)
+    ]
+    return "\n".join(blocks)
+
+
+ZEN4 = _cpuinfo("AuthenticAMD", 25, 17, "AMD EPYC 9554 64-Core Processor", "fpu avx2 avx512f")
+
+
+def test_cpu_record_has_model_cores_and_flags_and_recognises_zen4():
+    info = mask_runtime.cpu_info(ZEN4)
+    assert info["model"] == "AMD EPYC 9554 64-Core Processor"
+    assert (info["vendor"], info["family"], info["model_number"]) == ("AuthenticAMD", 25, 17)
+    assert info["logical_cpus"] == 2 and info["cores"] == 1  # two threads of one core
+    assert info["usable_cpus"] >= 1
+    assert info["flags"] == ["avx2", "avx512f", "fpu"]
+    assert info["zen4"] is True and info["warning"] is None
+
+
+@pytest.mark.parametrize(
+    "cpuinfo",
+    [
+        # Zen 3: the same family, no AVX-512
+        _cpuinfo("AuthenticAMD", 25, 1, "AMD EPYC 7763 64-Core Processor", "fpu avx2"),
+        # Zen 5: a newer family
+        _cpuinfo("AuthenticAMD", 26, 2, "AMD EPYC 9575F", "fpu avx2 avx512f"),
+        # Intel with AVX-512
+        _cpuinfo("GenuineIntel", 6, 143, "Intel Xeon Platinum 8488C", "fpu avx2 avx512f"),
+        "",  # an emulator or a host that tells nothing
+    ],
+)
+def test_any_other_cpu_gets_a_warning(cpuinfo):
+    info = mask_runtime.cpu_info(cpuinfo)
+    assert info["zen4"] is False
+    assert info["warning"].startswith("not Zen 4")
+
+
+def _segmenting_off_by(orientation=0.0, mask=0.0, on_call=None):
+    """The colour-segmenting stub, with offsets on the orientation and mask logits; with
+    ``on_call``, only on that call."""
+    forward, calls = _segmenting(False), [0]
+
+    def shifted(x, size):
+        calls[0] += 1
+        logits = forward(x, size)
+        if on_call is not None and calls[0] != on_call:
+            return logits
+        return logits[0] + orientation, logits[1], logits[2] + mask
+
+    return shifted
+
+
+class _ParityRuntimes(_StubRuntimes):
+    """onnx-cpu off by 5e-5 everywhere (within 1e-4), coreml-all-f32 off by 2e-4 on the
+    third image only, coreml-all-f16 off by 1.0 on mask logits of ±30 (within 5%)."""
+
+    def __call__(self, design, name, threads):
+        if name == "onnx-cpu":
+            return _segmenting_off_by(mask=5e-5)
+        if name == "coreml-all-f32":
+            return _segmenting_off_by(orientation=2e-4, on_call=3)
+        if name == "coreml-all-f16":
+            return _segmenting_off_by(mask=1.0)
+        return super().__call__(design, name, threads)
+
+
+def _parity_budget(tmp_path, runtimes, **kwargs):
+    return mask_runtime.budget(
+        _frozen_images(tmp_path),
+        _ParityRuntimes(),
+        designs=["w16"],
+        runtimes=runtimes,
+        threads=[4, 1],
+        usability_threshold=0.5,
+        output_root=tmp_path / "budget",
+        isolate=False,
+        clock=_ticks(),
+        warmup=0,
+        **kwargs,
+    )
+
+
+def test_every_measured_runtime_is_checked_against_pytorch_cpu(tmp_path):
+    lines = []
+    runtimes = ["onnx-cpu", "coreml-all-f32", "coreml-all-f16", "torch-cpu"]
+    destination = _parity_budget(tmp_path, runtimes, log=lines.append)
+    parity = _strict_json(destination / "report.json")["parity"]
+    assert parity["reference"] == "torch-cpu"
+    checks = {check["runtime"]: check for check in parity["checks"]}
+    assert list(checks) == ["onnx-cpu", "coreml-all-f32", "coreml-all-f16"]  # not itself
+    onnx, f32, f16 = checks.values()
+    assert onnx["status"] == "ok" and onnx["design"] == "w16" and onnx["threads"] == 4
+    assert onnx["images"] == 5 and onnx["precision"] == "f32"
+    assert onnx["max_abs"]["mask"] == pytest.approx(5e-5, rel=0.1)
+    assert onnx["max_abs"]["orientation"] == 0 and onnx["max_abs"]["usability"] == 0
+    assert onnx["within_tolerance"] is True
+    assert f32["max_abs"]["orientation"] == pytest.approx(2e-4, rel=0.1)
+    assert f32["within_tolerance"] is False  # one image is enough
+    assert f16["precision"] == "f16" and f16["within_tolerance"] is True
+    assert parity["within_tolerance"] is False
+    assert any(line.startswith("[parity] w16 × coreml-all-f32") for line in lines)
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert "## Parity with torch-cpu" in summary
+    assert "| w16 | coreml-all-f32 | 4 | 5 |" in summary and "**no**" in summary
+
+
+def test_parity_skips_runtimes_that_were_not_measured(tmp_path):
+    runtimes = ["onnx-coreml", "coreml-cpu-gpu-f32", "onnx-cpu"]  # failed, unavailable, ok
+    destination = _parity_budget(tmp_path, runtimes)
+    parity = _strict_json(destination / "report.json")["parity"]
+    assert [check["runtime"] for check in parity["checks"]] == ["onnx-cpu"]
+    assert parity["within_tolerance"] is True
+
+
+class _BrokenReference(_ParityRuntimes):
+    def __call__(self, design, name, threads):
+        if name == "torch-cpu":  # only parity builds the reference here
+            raise RuntimeError(f"no reference in process {os.getpid()}")
+        return super().__call__(design, name, threads)
+
+
+def test_parity_runs_in_its_own_process_and_a_failure_is_recorded(tmp_path):
+    destination = mask_runtime.budget(
+        _frozen_images(tmp_path),
+        _BrokenReference(),
+        designs=["w16"],
+        runtimes=["onnx-cpu"],
+        threads=[1],
+        usability_threshold=0.5,
+        output_root=tmp_path / "budget",
+        timeout=30,
+    )
+    parity = _strict_json(destination / "report.json")["parity"]
+    (check,) = parity["checks"]
+    assert check["status"] == "failed" and "no reference in process" in check["error"]
+    assert str(os.getpid()) not in check["error"]
+    assert parity["within_tolerance"] is False
+
+
+@pytest.mark.parametrize(("cpuinfo", "warned"), [(ZEN4, False), ("", True)])
+def test_budget_report_records_the_cpu_and_warns_off_zen4(tmp_path, monkeypatch, cpuinfo, warned):
+    real = mask_runtime.cpu_info
+    monkeypatch.setattr(mask_runtime, "cpu_info", lambda: real(cpuinfo))
+    destination = _budget(tmp_path, designs=["w16"], runtimes=["torch-cpu"], threads=[1])
+    report = _strict_json(destination / "report.json")
+    assert report["cpu"] == real(cpuinfo)
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert ("**Warning: not Zen 4" in summary) is warned
+    assert report["warnings"] == ([report["cpu"]["warning"]] if warned else [])
+    if not warned:
+        assert "AMD EPYC 9554 64-Core Processor" in summary and "Zen 4: yes" in summary
+
+
+def test_dockerfile_installs_optional_groups_only_when_asked():
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
+    assert 'ARG DEPENDENCY_GROUPS=""' in dockerfile
+    assert dockerfile.count("${DEPENDENCY_GROUPS:+--group ${DEPENDENCY_GROUPS}}") == 2
+
+
+def test_without_git_the_revision_comes_from_the_image(monkeypatch):
+    from huginn.vehicles import source
+
+    def no_git(*args, **kwargs):
+        raise OSError("no git here")
+
+    monkeypatch.setattr(source.subprocess, "check_output", no_git)
+    monkeypatch.delenv("HUGINN_CODE_REVISION", raising=False)
+    assert source._code_provenance() == {"code_revision": None, "code_dirty": None}
+    monkeypatch.setenv("HUGINN_CODE_REVISION", "abc123")
+    assert source._code_provenance() == {"code_revision": "abc123", "code_dirty": None}
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
+    assert "HUGINN_CODE_REVISION=${CODE_REVISION}" in dockerfile

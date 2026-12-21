@@ -13,6 +13,8 @@ and ``coremltools`` come from the optional ``background`` group and are imported
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import warnings
@@ -25,7 +27,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from .background import _require, session_options
+from .background import _require, decode_full, session_options
 from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
 from .mask_model import (
     DESIGNS,
@@ -35,6 +37,7 @@ from .mask_model import (
     Forward,
     VehicleModel,
     decoder,
+    model_input,
     parameter_counts,
     predict,
     stage_latency,
@@ -379,21 +382,51 @@ def measure(
     return {"setup_s": setup_s, "images": rows, "peak_rss_bytes": _peak_rss()}
 
 
-def _child(connection, task: dict) -> None:
+PARITY_REFERENCE = "torch-cpu"
+
+
+def parity(frozen: Path, names: list[str], factory, design: str, name: str, threads: int) -> dict:
+    """Runtime ``name`` against PyTorch CPU on every image's model input: the largest
+    absolute difference per output, and whether every image is within the runtime's
+    tolerance (``within_tolerance``)."""
+    reference = factory(design, PARITY_REFERENCE, threads)
+    forward = factory(design, name, threads)
+    precision = runtime(name).precision
+    largest = dict.fromkeys(OUTPUTS, 0.0)
+    within = True
+    for image in names:
+        x, size = model_input(decode_full((frozen / "images" / image).read_bytes()))
+        expected, actual = reference(x, size), forward(x, size)
+        for output, got, want in zip(OUTPUTS, actual, expected, strict=True):
+            largest[output] = max(largest[output], float(np.abs(got - want).max()))
+            within = within and within_tolerance(got, want, precision)
+    return {
+        "images": len(names),
+        "precision": precision,
+        "max_abs": largest,
+        "within_tolerance": within,
+    }
+
+
+_JOBS = {"measure": measure, "parity": parity}
+
+
+def _child(connection, job: str, task: dict) -> None:
     try:
         limit_threads(task["threads"])
-        message = ("ok", measure(**task))
+        message = ("ok", _JOBS[job](**task))
     except Exception as exc:  # reported by the parent; the other pairs still run
         message = ("error", f"{type(exc).__name__}: {exc}")
     connection.send(message)
     connection.close()
 
 
-def _isolated(task: dict, timeout: float) -> dict:
-    """``measure`` in a fresh spawned process with its own thread limits and RSS."""
+def _isolated(task: dict, timeout: float, job: str = "measure") -> dict:
+    """``measure`` (or ``parity``) in a fresh spawned process with its own thread limits
+    and RSS."""
     context = get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_child, args=(sender, task), daemon=True)
+    process = context.Process(target=_child, args=(sender, job, task), daemon=True)
     process.start()
     sender.close()
     try:
@@ -416,6 +449,95 @@ def _isolated(task: dict, timeout: float) -> dict:
     return value
 
 
+ZEN4 = "Zen 4 (AuthenticAMD, CPU family 25, AVX-512)"
+
+
+def _sysctl(*names: str) -> str:
+    try:
+        return subprocess.check_output(["sysctl", *names], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def _macos_cpu() -> dict:
+    values = dict(
+        line.split(": ", 1)
+        for line in _sysctl(
+            "machdep.cpu.brand_string", "hw.physicalcpu", "hw.logicalcpu"
+        ).splitlines()
+        if ": " in line
+    )
+    flags = [
+        line.split(": ")[0].removeprefix("hw.optional.")
+        for line in _sysctl("hw.optional").splitlines()
+        if line.endswith(": 1")
+    ]
+    return {
+        "model": values.get("machdep.cpu.brand_string"),
+        "vendor": "Apple" if sys.platform == "darwin" else None,
+        "family": None,
+        "model_number": None,
+        "logical_cpus": int(values.get("hw.logicalcpu", 0)) or None,
+        "cores": int(values.get("hw.physicalcpu", 0)) or None,
+        "flags": flags,
+    }
+
+
+def _linux_cpu(cpuinfo: str) -> dict:
+    processors = [
+        dict(
+            (key.strip(), value.strip())
+            for key, value in (line.split(":", 1) for line in block.splitlines() if ":" in line)
+        )
+        for block in cpuinfo.strip().split("\n\n")
+        if block.strip()
+    ]
+    first = processors[0] if processors else {}
+
+    def number(key):
+        return int(first[key]) if first.get(key, "").isdigit() else None
+
+    cores = {(p.get("physical id"), p.get("core id")) for p in processors if "core id" in p}
+    return {
+        "model": first.get("model name"),
+        "vendor": first.get("vendor_id"),
+        "family": number("cpu family"),
+        "model_number": number("model"),
+        "logical_cpus": len(processors) or None,
+        "cores": len(cores) or None,
+        "flags": first.get("flags", "").split(),
+    }
+
+
+def cpu_info(cpuinfo: str | None = None) -> dict:
+    """Model, vendor, family, logical CPUs, cores, usable CPUs and flags of this host,
+    from ``cpuinfo`` (``/proc/cpuinfo``'s text; read here on Linux) or macOS's sysctl.
+
+    The x86 target is Zen 4: AuthenticAMD, family 25 (Zen 3 too) with AVX-512 (Zen 4
+    only). Any other host gets a ``warning``: its timings don't decide the budget.
+    """
+    if cpuinfo is None and Path("/proc/cpuinfo").exists():
+        cpuinfo = Path("/proc/cpuinfo").read_text(errors="replace")
+    record = _linux_cpu(cpuinfo) if cpuinfo is not None else _macos_cpu()
+    record["flags"] = sorted(set(record["flags"]))
+    record["usable_cpus"] = (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    )
+    zen4 = (
+        record["vendor"] == "AuthenticAMD"
+        and record["family"] == 25
+        and "avx512f" in record["flags"]
+    )
+    record["zen4"] = zen4
+    record["warning"] = (
+        None
+        if zen4
+        else f"not Zen 4: {record['model'] or 'unknown CPU'} is not the x86 target "
+        f"({ZEN4}); these timings don't decide the budget"
+    )
+    return record
+
+
 def _budget_environment() -> dict:
     from importlib.metadata import PackageNotFoundError
 
@@ -432,6 +554,46 @@ def _budget_environment() -> dict:
         "coremltools": package("coremltools"),
         "mps": torch.backends.mps.is_available(),
     }
+
+
+def _error(exc: Exception) -> str:
+    return str(exc) if isinstance(exc, MeasureError) else f"{type(exc).__name__}: {exc}"
+
+
+def _parity_checks(
+    frozen: Path, names: list[str], factory, runs: list[dict], *, isolate, timeout, log
+) -> list[dict]:
+    """``parity`` for every measured design × runtime but the reference, at the first
+    thread count it was measured with; runtimes that weren't measured are skipped."""
+    checks, seen = [], set()
+    for run in runs:
+        pair = (run["design"], run["runtime"])
+        if run["status"] != "ok" or run["runtime"] == PARITY_REFERENCE or pair in seen:
+            continue
+        seen.add(pair)
+        task = {
+            "frozen": frozen,
+            "names": names,
+            "factory": factory,
+            "design": run["design"],
+            "name": run["runtime"],
+            "threads": run["threads"],
+        }
+        check = {key: run[key] for key in ("design", "runtime", "threads")}
+        try:
+            result = _isolated(task, timeout, "parity") if isolate else parity(**task)
+            check |= {"status": "ok", **result}
+            outcome = (
+                f"{'within' if result['within_tolerance'] else 'NOT within'} tolerance, max "
+                + ", ".join(f"{k} {v:.1e}" for k, v in result["max_abs"].items())
+            )
+        except Exception as exc:  # recorded; the other checks still run
+            check |= {"status": "failed", "error": _error(exc)}
+            outcome = f"failed: {check['error']}"
+        checks.append(check)
+        if log is not None:
+            log(f"[parity] {pair[0]} × {pair[1]} vs {PARITY_REFERENCE}: {outcome}")
+    return checks
 
 
 def budget(
@@ -456,7 +618,10 @@ def budget(
     ``factory(design, runtime, threads)`` returns a ``Forward``; ``factory.unavailable``
     says why a runtime can't run here. Each pair runs in a fresh spawned process unless
     ``isolate`` is false (then ``clock`` times it and no limits are set). A failed, hung
-    or crashed pair is recorded and the others still run. ``log`` gets one line per pair.
+    or crashed pair is recorded and the others still run. Every measured runtime but
+    PyTorch CPU is then checked against it (``parity``), isolated the same way. The
+    report records the CPU (``cpu_info``) and warns off Zen 4. ``log`` gets one line per
+    pair and per parity check.
     """
     designs, runtimes, threads = list(designs), list(runtimes), list(threads)
     for name in runtimes:
@@ -511,12 +676,7 @@ def budget(
                 try:
                     result = _isolated(task, timeout) if isolate else measure(**task, clock=clock)
                 except Exception as exc:  # recorded per pair; the others still run
-                    error = (
-                        str(exc)
-                        if isinstance(exc, MeasureError)
-                        else f"{type(exc).__name__}: {exc}"
-                    )
-                    done({**run, "status": "failed", "error": error})
+                    done({**run, "status": "failed", "error": _error(exc)})
                     continue
                 latency = stage_latency(result["images"])
                 done(
@@ -530,7 +690,9 @@ def budget(
                         "images": result["images"],
                     }
                 )
+    checks = _parity_checks(frozen, names, factory, runs, isolate=isolate, timeout=timeout, log=log)
     ok = [run for run in runs if run["status"] == "ok"]
+    cpu = cpu_info()
     created, report_id = _new_id()
     results = {
         "format_version": 1,
@@ -562,6 +724,20 @@ def budget(
             for limit in (MAX_P95_MS, TARGET_P95_MS)
         },
         "runs": runs,
+        "parity": {
+            "reference": PARITY_REFERENCE,
+            "rule": (
+                "every image's logits within the runtime's tolerance of PyTorch CPU: f32 "
+                f"{TOLERANCE['f32']:g} absolute, f16 {TOLERANCE['f16']:.0%} of the largest "
+                "magnitude (at least 1)"
+            ),
+            "checks": checks,
+            "within_tolerance": all(
+                check["status"] == "ok" and check["within_tolerance"] for check in checks
+            ),
+        },
+        "cpu": cpu,
+        "warnings": [cpu["warning"]] if cpu["warning"] else [],
         "environment": _budget_environment(),
         "caveat": (
             "Untrained decoders: the mask is ~0.5 everywhere, so the cutout is the whole "
@@ -602,6 +778,7 @@ def _budget_summary(results: dict) -> str:
         "",
         f"Caveat: {results['caveat']}",
         "",
+        *(f"**Warning: {warning}.**\n" for warning in results["warnings"]),
         "## p95 end to end (ms); ✓ within 30 ms, ✓✓ within 15 ms",
         "",
         "| design | params | runtime | " + " | ".join(f"{t} threads" for t in threads) + " |",
@@ -645,10 +822,38 @@ def _budget_summary(results: dict) -> str:
                 f"- {run['design']} × {run['runtime']} × {run['threads']} threads: "
                 f"{run['status']}: {run['error']}"
             )
-    env = results["environment"]
+    parity = results["parity"]
+    if parity["checks"]:
+        lines += [
+            "",
+            f"## Parity with {parity['reference']}",
+            "",
+            f"Rule: {parity['rule']}. Largest absolute difference over the images.",
+            "",
+            "| design | runtime | threads | images | "
+            + " | ".join(OUTPUTS)
+            + " | within tolerance |",
+            "|---|---|---:|---:|" + "---:|" * len(OUTPUTS) + "---|",
+        ]
+        for check in parity["checks"]:
+            head = f"| {check['design']} | {check['runtime']} | {check['threads']} | "
+            if check["status"] != "ok":
+                blank = " | ".join("" for _ in OUTPUTS)
+                lines.append(f"{head}– | {blank} | failed: {check['error']} |")
+                continue
+            cells = " | ".join(f"{check['max_abs'][output]:.1e}" for output in OUTPUTS)
+            verdict = "yes" if check["within_tolerance"] else "**no**"
+            lines.append(f"{head}{check['images']} | {cells} | {verdict} |")
+    env, cpu = results["environment"], results["cpu"]
     lines += [
         "",
         "## Environment",
+        "",
+        f"CPU: {cpu['model'] or 'unknown'}; vendor {cpu['vendor']}, family {cpu['family']}, "
+        f"model {cpu['model_number']}; {cpu['cores']} cores, {cpu['logical_cpus']} logical, "
+        f"{cpu['usable_cpus']} usable; AVX-512 "
+        f"{'yes' if 'avx512f' in cpu['flags'] else 'no'}; Zen 4: "
+        f"{'yes' if cpu['zen4'] else 'no'}. Flags in `report.json`.",
         "",
         f"{env['cpu']} ({env['cpu_count']} logical CPUs, {env['machine']}), {env['os']}; "
         f"Python {env['python']}, torch {env['torch']}, onnxruntime {env['onnxruntime']}, "
