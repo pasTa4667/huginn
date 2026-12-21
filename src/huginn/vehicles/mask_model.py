@@ -15,6 +15,7 @@ benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
 ``summary.md`` and worst-image sheets under a new id, atomically.
 """
 
+import copy
 import math
 import tempfile
 from collections.abc import Callable, Iterable
@@ -256,14 +257,20 @@ def predict(
     return Prediction(*answers, png, alpha, times, (marks[-1] - marks[0]) * 1000)
 
 
-def torch_forward(model: VehicleModel) -> Forward:
-    """The PyTorch runtime: eval mode, inference mode, numpy in and out."""
+def torch_forward(model: VehicleModel, device: str = "cpu") -> Forward:
+    """The PyTorch runtime: eval mode, inference mode, numpy in and out.
+
+    On another device (``mps``) a copy of ``model`` runs there; inputs go to it and the
+    outputs come back to the CPU, which waits for the device.
+    """
     model.eval()
+    if device != "cpu":
+        model = copy.deepcopy(model).to(device)
 
     @torch.inference_mode()
     def forward(x: np.ndarray, size: np.ndarray):
-        outputs = model(torch.from_numpy(x), torch.from_numpy(size))
-        return tuple(output.numpy() for output in outputs)
+        outputs = model(torch.from_numpy(x).to(device), torch.from_numpy(size).to(device))
+        return tuple(output.cpu().numpy() for output in outputs)
 
     return forward
 

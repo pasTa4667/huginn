@@ -1,10 +1,13 @@
 """Offline contracts for the vehicle mask head: designs, combined model, timed path."""
 
+import copy
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
+import time
 import tomllib
 import warnings
 from pathlib import Path
@@ -1167,3 +1170,316 @@ def test_runtimes_need_only_the_optional_group():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "[]"
+
+
+# --- latency budget --------------------------------------------------------------------
+
+
+def test_runtimes_include_pytorch_cpu_and_mps_without_an_export():
+    assert tuple(mask_runtime.RUNTIMES)[:2] == ("torch-cpu", "torch-mps")
+    assert len(mask_runtime.RUNTIMES) == 10
+    assert [s.export for s in mask_runtime.RUNTIMES.values()][:3] == [None, None, "onnx"]
+    assert mask_runtime.unavailable("torch-cpu") is None
+    if not torch.backends.mps.is_available():
+        assert "MPS" in mask_runtime.unavailable("torch-mps")
+
+
+@pytest.mark.parametrize("name", ["torch-cpu", "torch-mps"])
+def test_pytorch_runtimes_run_the_combined_model(exported, name):
+    if reason := mask_runtime.unavailable(name):
+        pytest.skip(reason)
+    vehicle, cache = exported
+    forward = mask_runtime.session(vehicle, name, threads=1, cache_root=cache)
+    for x, size in _parity_inputs():
+        expected = model.torch_forward(copy.deepcopy(vehicle))(x, size)
+        actual = forward(x, size)
+        for got, want in zip(actual, expected, strict=True):
+            assert isinstance(got, np.ndarray) and got.shape == want.shape
+            if name == "torch-cpu":
+                assert np.array_equal(got, want)
+            else:
+                assert mask_runtime.within_tolerance(got, want, "f32")
+    assert not any(cache.glob("*/model.pt"))  # nothing exported for PyTorch
+
+
+def _frozen_images(root: Path, count=5) -> Path:
+    """A frozen set with images and a manifest only: no references on disk at all."""
+    frozen = root / "frozen-set"
+    (frozen / "images").mkdir(parents=True)
+    items = []
+    for item in _items(count):
+        (frozen / "images" / item.name).write_bytes(item.raw)
+        items.append(
+            {
+                "name": item.name,
+                "sha256": hashlib.sha256(item.raw).hexdigest(),
+                "category": "white",
+                "tags": [],
+                "reference": item.name,
+                "reference_sha256": "0" * 64,
+            }
+        )
+    manifest = {"kind": "background-eval-frozen", "frozen_id": frozen.name, "items": items}
+    _write_json(frozen / "manifest.json", manifest)
+    return frozen
+
+
+class _StubRuntimes:
+    """Budget runtimes by name: one fails to convert, one hangs, one crashes, one is
+    missing here; every other one segments the input by colour."""
+
+    def unavailable(self, name):
+        return "stub: not on this machine" if name == "coreml-cpu-gpu-f32" else None
+
+    def __call__(self, design, name, threads):
+        if name == "onnx-coreml":  # and which torch limits the process had
+            limits = torch.get_num_threads(), torch.get_num_interop_threads()
+            raise RuntimeError(f"conversion failed with torch threads {limits}")
+        if name == "coreml-all-f16":
+            time.sleep(60)
+        if name == "coreml-cpu-f16":
+            os._exit(3)
+        return _segmenting(False)
+
+
+def _budget(tmp_path, **kwargs):
+    arguments = {
+        "designs": ["w16", "w32e"],
+        "runtimes": ["torch-cpu", "onnx-cpu"],
+        "threads": [1, 4],
+        "usability_threshold": 0.5,
+        "output_root": tmp_path / "budget",
+        "isolate": False,
+        "clock": _ticks(),
+    } | kwargs
+    return mask_runtime.budget(_frozen_images(tmp_path), _StubRuntimes(), **arguments)
+
+
+def test_budget_times_every_pair_per_stage(tmp_path):
+    lines = []
+    destination = _budget(tmp_path, log=lines.append)
+    assert len(lines) == 8 and lines[0] == "[1/8] w16 × torch-cpu × 1 threads: p95 5.0 ms"
+    assert [p.name for p in (tmp_path / "budget").iterdir()] == [destination.name]
+    report = _strict_json(destination / "report.json")
+    assert report["kind"] == "mask-budget" and report["report_id"] == destination.name
+    assert [(r["design"], r["runtime"], r["threads"]) for r in report["runs"]] == [
+        (design, runtime, threads)
+        for design in ("w16", "w32e")
+        for runtime in ("torch-cpu", "onnx-cpu")
+        for threads in (1, 4)
+    ]
+    assert report["designs"] == {"w16": 17_905, "w32e": 41_313}
+    assert report["frozen_set"]["count"] == 5 and report["warmup"] == 3
+    for run in report["runs"]:
+        assert run["status"] == "ok" and run["isolated"] is False
+        assert [row["name"] for row in run["images"]] == [item.name for item in _items()]
+        for row in run["images"]:
+            assert tuple(row["times_ms"]) == model.STAGES
+            assert sum(row["times_ms"].values()) == pytest.approx(row["total_ms"], abs=1e-9)
+        # one tick (1 ms) per stage: hand-computed percentiles
+        assert run["latency_ms"]["forward"] == pytest.approx(
+            {"mean": 1.0, "p50": 1.0, "p95": 1.0, "max": 1.0}
+        )
+        assert run["latency_ms"]["total"]["p95"] == pytest.approx(5.0)
+        assert run["within_30_ms"] is True and run["within_15_ms"] is True
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert "w32e" in summary and "onnx-cpu" in summary and "p95" in summary
+    assert "cpu" in report["environment"] and "code_revision" in report
+
+
+@pytest.mark.parametrize(
+    ("p95", "within_30", "within_15"),
+    [(15.0, True, True), (15.01, True, False), (30.0, True, False), (30.01, False, False)],
+)
+def test_pairs_are_marked_within_30_and_15_ms_at_p95(tmp_path, p95, within_30, within_15):
+    assert mask_runtime.within_budget(p95) == {
+        "within_30_ms": within_30,
+        "within_15_ms": within_15,
+    }
+
+
+def test_slow_stages_fail_the_marks(tmp_path):
+    report = _strict_json(_budget(tmp_path, clock=_ticks(0.004)) / "report.json")
+    run = report["runs"][0]
+    assert run["latency_ms"]["total"]["p95"] == pytest.approx(20.0)
+    assert run["within_30_ms"] is True and run["within_15_ms"] is False
+    assert report["within"] == {
+        "30_ms": [[r["design"], r["runtime"], r["threads"]] for r in report["runs"]],
+        "15_ms": [],
+    }
+
+
+class _SlowLastImage(_StubRuntimes):
+    """Segments by colour on a shared 1 ms-per-mark clock; the 8th forward call (the last
+    timed image after 3 warm-up calls) takes 40 ms more."""
+
+    def __init__(self):
+        self.now, self.calls = [0.0], 0
+
+    def clock(self):
+        self.now[0] += 0.001
+        return self.now[0]
+
+    def __call__(self, design, name, threads):
+        forward = _segmenting(False)
+
+        def slow(x, size):
+            self.calls += 1
+            if self.calls == 8:
+                self.now[0] += 0.040
+            return forward(x, size)
+
+        return slow
+
+
+def test_marks_use_the_p95_of_the_timed_images_after_warm_up(tmp_path):
+    runtimes = _SlowLastImage()
+    destination = mask_runtime.budget(
+        _frozen_images(tmp_path),
+        runtimes,
+        designs=["w16"],
+        runtimes=["torch-cpu"],
+        threads=[1],
+        usability_threshold=0.5,
+        output_root=tmp_path / "budget",
+        isolate=False,
+        clock=runtimes.clock,
+    )
+    (run,) = _strict_json(destination / "report.json")["runs"]
+    assert [row["total_ms"] for row in run["images"]] == pytest.approx([5, 5, 5, 5, 45])
+    # numpy's linear percentile: p50 = 5, p95 = 5 + 0.8 × 40 = 37
+    assert run["latency_ms"]["total"]["p50"] == pytest.approx(5.0)
+    assert run["latency_ms"]["total"]["p95"] == pytest.approx(37.0)
+    assert run["latency_ms"]["forward"]["max"] == pytest.approx(41.0)
+    assert run["within_30_ms"] is False and run["within_15_ms"] is False
+
+
+def test_the_budget_reads_only_images_never_references(tmp_path, monkeypatch):
+    opened = []
+    real_open = Image.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", spy)
+    report = _strict_json(_budget(tmp_path, designs=["w16"], threads=[1]) / "report.json")
+    assert all(run["status"] == "ok" for run in report["runs"])
+    assert not (tmp_path / "frozen-set" / "references").exists()
+    assert not any("reference" in path for path in opened)
+    assert set(report["runs"][0]["images"][0]) == {
+        "name",
+        "width",
+        "height",
+        "empty",
+        "times_ms",
+        "total_ms",
+    }  # no metric is scored
+
+
+def test_the_budget_verifies_the_images_it_times(tmp_path):
+    frozen = _frozen_images(tmp_path)
+    image = next((frozen / "images").iterdir())
+    image.write_bytes(image.read_bytes() + b"x")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        mask_runtime.budget(
+            frozen,
+            _StubRuntimes(),
+            designs=["w16"],
+            runtimes=["torch-cpu"],
+            threads=[1],
+            usability_threshold=0.5,
+            output_root=tmp_path / "budget",
+            isolate=False,
+        )
+    with pytest.raises(ValueError, match="unknown mask runtime"):
+        _budget(tmp_path / "again", runtimes=["tensorrt"])
+    assert not (tmp_path / "budget").exists() or not any((tmp_path / "budget").iterdir())
+
+
+def test_failing_runtimes_are_recorded_and_the_others_still_run(tmp_path):
+    runtimes = [
+        "onnx-coreml",
+        "coreml-all-f16",
+        "coreml-cpu-f16",
+        "coreml-cpu-gpu-f32",
+        "torch-cpu",
+    ]
+    destination = mask_runtime.budget(
+        _frozen_images(tmp_path),
+        _StubRuntimes(),
+        designs=["w16"],
+        runtimes=runtimes,
+        threads=[2],
+        usability_threshold=0.5,
+        output_root=tmp_path / "budget",
+        timeout=8,
+    )
+    report = _strict_json(destination / "report.json")
+    failed, hung, crashed, missing, ok = report["runs"]
+    assert failed["status"] == "failed"
+    assert failed["error"] == "RuntimeError: conversion failed with torch threads (2, 2)"
+    assert hung["status"] == "failed" and "no result after 8 s" in hung["error"]
+    assert crashed["status"] == "failed" and "exited with code 3" in crashed["error"]
+    assert missing["status"] == "unavailable" and missing["error"] == "stub: not on this machine"
+    assert ok["status"] == "ok" and ok["isolated"] is True
+    assert ok["thread_limits"] == {"torch": 2, "onnxruntime": None, "coreml_units": None}
+    assert ok["peak_rss_bytes"] > 10_000_000 and ok["setup_s"] > 0
+    for row in ok["images"]:  # timed in the child with the real clock
+        assert sum(row["times_ms"].values()) == pytest.approx(row["total_ms"], abs=1e-6)
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert "conversion failed" in summary and "stub: not on this machine" in summary
+
+
+def test_thread_limits_follow_the_runtime():
+    assert mask_runtime.thread_limits("onnx-coreml", 4) == {
+        "torch": 4,
+        "onnxruntime": 4,
+        "coreml_units": "ALL",
+    }
+    assert mask_runtime.thread_limits("coreml-cpu-f32", 1) == {
+        "torch": 1,
+        "onnxruntime": None,
+        "coreml_units": "CPU_ONLY",
+    }
+
+
+def test_budget_command_passes_designs_runtimes_and_threads(tmp_path, monkeypatch, capsys):
+    from huginn.cli import main
+
+    seen = {}
+
+    def fake_model(run, *, cache_root):
+        seen["run"] = run
+        return _StubRuntimes(), 0.25, {"usability_run": run}
+
+    def fake_budget(frozen, factory, **kwargs):
+        seen.update(frozen=frozen, **kwargs)
+        return tmp_path / "budget" / "id"
+
+    monkeypatch.setattr(mask_runtime, "budget_model", fake_model)
+    monkeypatch.setattr(mask_runtime, "budget", fake_budget)
+    args = ["vehicles", "mask", "budget", "frozen", "--usability-run", "run"]
+    assert (
+        main(
+            [
+                *args,
+                "--threads",
+                "1,4,8",
+                "--designs",
+                "w16",
+                "w64e",
+                "--runtimes",
+                "torch-cpu",
+                "onnx-cpu",
+            ]
+        )
+        == 0
+    )
+    assert seen["run"] == "run" and seen["frozen"] == "frozen"
+    assert seen["threads"] == [1, 4, 8] and seen["usability_threshold"] == 0.25
+    assert seen["designs"] == ["w16", "w64e"] and seen["runtimes"] == ["torch-cpu", "onnx-cpu"]
+    assert seen["context"] == {"usability_run": "run"}
+    assert "budget report:" in capsys.readouterr().out
+    assert main([*args, "--runtimes", "tensorrt"]) == 1
+    assert "unknown mask runtime" in capsys.readouterr().err

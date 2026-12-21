@@ -576,6 +576,35 @@ An unfinished run lives in `data/vehicles/mask/teacher/.unfinished/<id>/`
 revisions) and is published as `data/vehicles/mask/teacher/<id>/`. Only published runs
 are read by the next steps.
 
+## Vehicle mask head: latency budget
+
+Before any training, the frozen encoder and heads from a usability run, with each
+untrained decoder design (seed 0), go through the one timed path on a frozen set's
+images: decode, preprocess, forward, mask, PNG encode. Images only: references are
+never opened and nothing is scored.
+
+```sh
+uv run --group background huginn vehicles mask budget \
+  data/vehicles/background/eval-sets/<frozen-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> --threads 1,4,8 \
+  [--designs w16 w32e …] [--runtimes torch-cpu onnx-cpu …]
+```
+
+- **Runtimes:** `torch-cpu`, `torch-mps`, `onnx-cpu`, `onnx-coreml` and
+  `coreml-{all,cpu-gpu,cpu}-{f32,f16}`; all ten by default. Missing ones (CoreML and MPS
+  on Linux) are recorded as unavailable. Exports are cached in
+  `data/vehicles/mask/exports/<key>/`, so only the first run converts.
+- **Isolation:** each design × runtime × thread count runs in a fresh spawned process
+  with torch's intra- and inter-op threads and ONNX Runtime's limited to the count;
+  CoreML has no thread setting, only compute units. 3 warm-up images, then one timed
+  call per image. A pair that fails, crashes or gives no result within `--timeout`
+  (900 s) is recorded and the rest still run.
+- **Report:** `data/vehicles/mask/budget/<id>/report.json` (per-image stage times,
+  p50/p95 per stage and end to end, setup time, peak RSS, environment) and `summary.md`,
+  which marks the pairs with p95 within 30 ms and within 15 ms.
+- **Measuring:** mains power, other apps closed, the machine otherwise idle. Two runs;
+  a third if their p95 differs by more than 10%.
+
 ## Generic classification reports
 
 `build_classification_report()` works with ordinary integer or string labels,

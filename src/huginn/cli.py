@@ -643,10 +643,74 @@ def _mask_teacher_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _thread_counts(value: str) -> list[int]:
+    try:
+        counts = [int(part) for part in value.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a list like 1,4,8: {value!r}") from None
+    if not counts or min(counts) < 1:
+        raise argparse.ArgumentTypeError("thread counts must be at least 1")
+    return counts
+
+
+def _mask_budget(args: argparse.Namespace) -> int:
+    from huginn.vehicles import mask_runtime
+    from huginn.vehicles.mask_model import DESIGNS
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    designs = args.designs or list(DESIGNS)
+    runtimes = args.runtimes or list(mask_runtime.RUNTIMES)
+    try:
+        for name in runtimes:
+            mask_runtime.runtime(name)  # fail before loading anything
+        factory, threshold, context = mask_runtime.budget_model(
+            args.usability_run, cache_root=args.export_cache
+        )
+        with _keep_awake():
+            destination = mask_runtime.budget(
+                args.frozen_set,
+                factory,
+                usability_threshold=threshold,
+                designs=designs,
+                runtimes=runtimes,
+                threads=args.threads,
+                output_root=args.output_root,
+                timeout=args.timeout,
+                context=context,
+                log=log,
+            )
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"vehicles mask budget: {exc}", file=sys.stderr)
+        return 1
+    print(f"budget report: {destination}")
+    return 0
+
+
 def _add_mask_commands(vehicles) -> None:
     mask = vehicles.add_parser(
-        "mask", help="vehicle mask head: teacher labels (local only)"
+        "mask", help="vehicle mask head: teacher labels, latency budget (local only)"
     ).add_subparsers(dest="mask_command", required=True)
+    budget = mask.add_parser(
+        "budget",
+        help="time untrained designs x runtimes x thread counts on a frozen set's images",
+        description=(
+            "Each pair runs in a fresh process with explicit thread limits: 3 warm-up "
+            "images, then one timed call per image through the timed path (decode, "
+            "preprocess, forward, mask, PNG encode). Images only; nothing is scored. "
+            "Unavailable runtimes and failed pairs are recorded; the others still run."
+        ),
+    )
+    budget.add_argument("frozen_set", help="frozen background evaluation set")
+    budget.add_argument("--usability-run", required=True, help="frozen encoder and heads")
+    budget.add_argument("--threads", type=_thread_counts, default=[1, 4, 8], help="e.g. 1,4,8")
+    budget.add_argument("--designs", nargs="+", help="default: all six")
+    budget.add_argument("--runtimes", nargs="+", help="default: all ten; missing ones recorded")
+    budget.add_argument("--timeout", type=float, default=900.0, help="seconds per pair")
+    budget.add_argument("--export-cache", default="data/vehicles/mask/exports")
+    budget.add_argument("--output-root", default="data/vehicles/mask/budget")
+    budget.set_defaults(func=_mask_budget)
     teacher = mask.add_parser(
         "teacher",
         help="label every eligible snapshot image with the teacher, in resumable sessions",
