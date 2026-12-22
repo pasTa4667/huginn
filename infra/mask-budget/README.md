@@ -27,9 +27,9 @@ forgotten VM deletes itself 3 hours after it starts.
 4. **User:** IAM → Policies → Create policy → JSON: paste `iam-policy.json`, name it
    `huginn-budget`. IAM → Users → Create user `huginn-budget`, without console access,
    with that policy attached. Then Security credentials → Create access key.
-5. **1Password:** in the vault `Employee`, an item `aws-huginn-budget` with two password
-   fields, `access key id` and `secret access key`. Copy the key from the AWS page straight
-   into them; don't download the CSV.
+5. **1Password:** in the vault `Employee`, an item `aws-huginn-budget` of the type API
+   Credential: the access key id goes into `username`, the secret access key into
+   `credential`. Copy both straight from the AWS page; don't download the CSV.
 6. **Check:** this names the user `huginn-budget`:
 
    ```sh

@@ -802,14 +802,14 @@ days to lift.
     `terraform destroy` would delete it.
 - **The policy** allows only EC2 in `eu-central-1`, launches only of `t3.micro`,
   `c7a.xlarge` and `c7a.2xlarge`, and reading the vCPU quota. No IAM rights.
-- **In 1Password:** vault `Employee`, item `aws-huginn-budget`, fields `access key id`
-  and `secret access key`. Felix pastes the key from the console straight into the item;
+- **In 1Password:** vault `Employee`, item `aws-huginn-budget` (API Credential), fields
+  `username` (access key id) and `credential` (secret access key). Felix pastes the key from the console straight into the item;
   it never goes into a file, a chat or the shell history.
 - **`aws.env`** is committed. It holds the region and two references, no values:
 
   ```sh
-  AWS_ACCESS_KEY_ID="op://Employee/aws-huginn-budget/access key id"
-  AWS_SECRET_ACCESS_KEY="op://Employee/aws-huginn-budget/secret access key"
+  AWS_ACCESS_KEY_ID="op://Employee/aws-huginn-budget/username"
+  AWS_SECRET_ACCESS_KEY="op://Employee/aws-huginn-budget/credential"
   AWS_REGION=eu-central-1
   ```
 
@@ -822,9 +822,9 @@ days to lift.
   refused, 4, which is enough for a `c7a.xlarge` (decided 2026-12-22).
 
 **Acceptance criteria:**
-- [ ] `op run --env-file=aws.env -- aws sts get-caller-identity` names `huginn-budget` in
+- [x] `op run --env-file=aws.env -- aws sts get-caller-identity` names `huginn-budget` in
       the intended account. Without `op run`, the key isn't available.
-- [ ] The policy holds, checked with `aws ec2 run-instances --dry-run`: `c7a.2xlarge` in
+- [x] The policy holds, checked with `aws ec2 run-instances --dry-run`: `c7a.2xlarge` in
       `eu-central-1` is allowed; another type and another region are refused.
 - [ ] The quota is at least 8 vCPUs (or 4, see above), the account is on the Paid plan,
       and the $5 alert exists.
@@ -832,8 +832,12 @@ days to lift.
 Files written (2026-12-22): `aws.env`, `iam-policy.json` and the guide,
 `infra/mask-budget/README.md`. The policy lists the actions Terraform should need instead
 of `ec2:*`, so buying reservations or changing a VM's type isn't allowed. If one is
-missing, Task 8c shows it. **Pending:** Felix's steps ("Once" in the guide), then the
-criteria above.
+missing, Task 8c shows it.
+
+Checked on AWS (2026-12-22): the key belongs to `user/huginn-budget`; dry runs allow
+`t3.micro`, `c7a.xlarge` and `c7a.2xlarge` and refuse `m7a.large`; `us-east-1` and IAM are
+refused. The quota is 16 vCPUs, so the run uses `c7a.2xlarge`. Felix set the budget alert.
+**Pending:** confirmation that the account is on the Paid plan.
 
 **Verification:** the commands above, results recorded here without the account id.
 `git grep -nE 'AKIA[0-9A-Z]{16}'` finds nothing.
