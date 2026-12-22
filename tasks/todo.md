@@ -777,7 +777,7 @@ staged with its `rsync` lines, `--user` and `-e HOME=/tmp`: the report records
 `code_revision` `8e0e008`, parity within tolerance (`…/task8-emulated/runbook/`).
 
 **Pending:** the real run on the hosted Zen 4 VM (two runs, a third if their p95
-differs by more than 10%), which needs the VM.
+differs by more than 10%). Tasks 8b–8d create the VM and do it.
 
 **Verification:** standard checks; the emulated smoke run. Then the real run on the
 hosted Zen 4 VM: two runs, and a third if their p95 differs by more than 10%.
@@ -788,6 +788,140 @@ hosted Zen 4 VM: two runs, and a third if their p95 differs by more than 10%.
 `tests/test_vehicle_mask.py`, `README.md`
 
 **Scope:** Small
+
+## Task 8b: AWS access through 1Password
+
+**Description:** The Mac can call AWS with a key that exists only in 1Password. Nothing
+is created on AWS yet except the user itself. First, because account limits can take
+days to lift.
+
+- **By hand in the AWS console** (Felix; Terraform can't create the key it logs in with):
+  - an IAM user `huginn-budget` without console access, with the policy from
+    `iam-policy.json` and one access key;
+  - a monthly cost budget of $5 with an email alert. Not in Terraform, because
+    `terraform destroy` would delete it.
+- **The policy** allows only EC2 in `eu-central-1`, launches only of `t3.micro`,
+  `c7a.xlarge` and `c7a.2xlarge`, and reading the vCPU quota. No IAM rights.
+- **In 1Password:** vault `Employee`, item `aws-huginn-budget`, fields `access key id`
+  and `secret access key`. Felix pastes the key from the console straight into the item;
+  it never goes into a file, a chat or the shell history.
+- **`aws.env`** is committed. It holds the region and two references, no values:
+
+  ```sh
+  AWS_ACCESS_KEY_ID="op://Employee/aws-huginn-budget/access key id"
+  AWS_SECRET_ACCESS_KEY="op://Employee/aws-huginn-budget/secret access key"
+  AWS_REGION=eu-central-1
+  ```
+
+  `op run --env-file=aws.env -- <command>` asks 1Password, passes the values to that one
+  command as environment variables, and hides them in its output.
+- **Account limits,** checked here: the account is on the Paid plan (the Free plan only
+  offers selected instance types), and the quota for running On-Demand Standard instances
+  (`L-1216C47A`) is at least 8 vCPUs in `eu-central-1`. AWS's default is 5, and new
+  accounts have reported 1, which blocks even a `t3.micro` (2 vCPUs). Request 8; if
+  refused, 4, which is enough for a `c7a.xlarge` (decided 2026-12-22).
+
+**Acceptance criteria:**
+- [ ] `op run --env-file=aws.env -- aws sts get-caller-identity` names `huginn-budget` in
+      the intended account. Without `op run`, the key isn't available.
+- [ ] The policy holds, checked with `aws ec2 run-instances --dry-run`: `c7a.2xlarge` in
+      `eu-central-1` is allowed; another type and another region are refused.
+- [ ] The quota is at least 8 vCPUs (or 4, see above), the account is on the Paid plan,
+      and the $5 alert exists.
+
+**Verification:** the commands above, results recorded here without the account id.
+`git grep -nE 'AKIA[0-9A-Z]{16}'` finds nothing.
+
+**Dependencies:** None (Task 8's code is done). Needs Felix: the account, the IAM user and
+the 1Password item.
+
+**Files:** `infra/mask-budget/aws.env`, `infra/mask-budget/iam-policy.json`,
+`infra/mask-budget/README.md`
+
+**Scope:** Small
+
+## Task 8c: The VM with Terraform
+
+**Description:** `terraform apply` creates a VM reachable over SSH, `terraform destroy`
+removes everything, and a forgotten VM deletes itself. Tried on a `t3.micro` (about a
+cent an hour) before the real machine.
+
+- **Resources:** one instance (Ubuntu LTS, amd64) in the default VPC, a security group
+  with SSH from one address only, and an EC2 key pair from `~/.ssh/id_ed25519.pub`. Only
+  the public key goes to AWS.
+- **Disk:** 30 GB, encrypted, deleted with the instance.
+- **Self-deletion:** user data schedules `shutdown` after `max_lifetime_minutes` (180),
+  and `instance_initiated_shutdown_behavior = "terminate"` makes a shutdown delete the
+  VM. A reboot would cancel the timer, so nothing reboots it.
+- **No secrets on the VM:** no instance profile, and IMDSv2 only.
+- **Variables:** `instance_type` (default `c7a.2xlarge`), `max_lifetime_minutes`,
+  `ssh_cidr` (no default, so SSH is never open to everyone by accident). Output:
+  `public_ip`. Everything is tagged `Project=huginn-mask-budget`.
+- **State** is local and gitignored, as are saved plans. `.terraform.lock.hcl` is
+  committed. The provider block names no credentials: the AWS provider reads them from
+  the environment `op run` sets, so they don't end up in the state.
+- **Every apply is a saved plan** (`plan -out`, read it, `apply`), so what runs is what
+  was reviewed.
+
+**Acceptance criteria:**
+- [ ] On a `t3.micro`: apply, log in over SSH, destroy. Afterwards no instance, volume,
+      security group or key pair with the tag is left.
+- [ ] With `max_lifetime_minutes=5` and no destroy, the VM and its disk are gone by
+      themselves, and `destroy` then still cleans up the rest.
+- [ ] The secret key is in neither the state nor a saved plan (searched inside `op run`,
+      printing only the number of matches).
+
+**Verification:** `terraform fmt -check` and `terraform validate`; the two `t3.micro` runs.
+Felix runs the `plan` / `apply` / `destroy` commands himself, to learn them.
+
+**Dependencies:** Task 8b
+
+**Files:** `infra/mask-budget/terraform/{main,variables,outputs}.tf`,
+`infra/mask-budget/terraform/.terraform.lock.hcl`, `.gitignore`
+
+**Scope:** Medium
+
+## Task 8d: Setup and budget run with Ansible
+
+**Description:** Two playbooks replace the README runbook's manual steps, then produce
+Task 8's pending x86 numbers.
+
+- **`setup.yml`,** repeatable: waits for SSH, installs Docker with BuildKit (the
+  `Dockerfile` needs it), copies `git archive HEAD`, the frozen set's manifest and images,
+  and the two model runs, then builds the image. It refuses a dirty checkout, and the
+  image is tagged with the commit, so an unchanged commit isn't rebuilt.
+- **`budget.yml`,** measures on every call: runs Task 7's command `runs` times (default 2)
+  one after the other, and fetches the reports after each run, so a VM that deletes itself
+  loses at most the current one. A third run is `-e runs=1`. `designs` can be narrowed for
+  a smoke run.
+- **Inventory** is the address from `terraform output`. That reads the local state, so
+  Ansible never gets AWS credentials. There are no secrets for Ansible to handle, so no
+  Ansible Vault.
+- **SSH** uses a `known_hosts` file of its own, gitignored, because the addresses are
+  throwaway.
+- **Variables:** `frozen` (`20261205T102204…`, the 140 images Task 8 used) and
+  `usability_run`. The orientation run's path is read from its `config.json`.
+- **README:** the runbook shrinks to the five commands (plan, apply, setup, budget,
+  destroy) and links to `infra/mask-budget/README.md`.
+
+**Acceptance criteria:**
+- [ ] A second `setup.yml` run reports `changed=0`.
+- [ ] Two full budget reports from the `c7a` VM are under `data/vehicles/mask/budget/`: no
+      Zen 4 warning, parity within tolerance, and `code_revision` is the commit. A third
+      if their p95 differs by more than 10%.
+- [ ] After `destroy`, nothing with the tag is left on AWS, and the access key is
+      deactivated until Task 15 needs it.
+
+**Verification:** standard checks; `ansible-playbook --syntax-check` and `ansible-lint`. On
+the `c7a` VM: `setup.yml` twice, a smoke run with `w16` only, then the real runs. The
+p95 table is recorded here and closes Task 8's **Pending**.
+
+**Dependencies:** Tasks 8, 8c
+
+**Files:** `infra/mask-budget/ansible/{setup,budget}.yml`,
+`infra/mask-budget/ansible/ansible.cfg`, `README.md`, `infra/mask-budget/README.md`
+
+**Scope:** Medium
 
 ### Checkpoint A: Latency budget
 

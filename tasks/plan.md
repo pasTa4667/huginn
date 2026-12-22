@@ -78,6 +78,27 @@ final test, once ─────────────────────
   - The M3 Pro is the development machine. It scores quality, and its numbers, CoreML
     included, are for comparison.
   - Nothing goes into `ac-mono` or `ac-mono-environment`.
+- **The VM as code** (`infra/mask-budget/`, Tasks 8b–8d). More than one short run needs;
+  chosen to learn the tools.
+  - Terraform decides what exists (VM, disk, firewall, SSH key); Ansible decides what
+    happens on it (Docker, inputs, image, runs). One directory each, no modules or roles,
+    local state.
+  - AWS `c7a.2xlarge` in Frankfurt: guaranteed Zen 4, and each vCPU is a physical core.
+    If the account's quota stays below 8 vCPUs, `c7a.xlarge` with 4: the deciding 4-thread
+    numbers remain, the 8-thread ones are dropped, and a design that lands just above
+    30 ms is repeated on a larger VM before it's rejected.
+    Hetzner's dedicated plan reported Zen 3 in third-party tests, and its Zen 4 plan shares
+    the CPU, which would distort the p95.
+  - The VM deletes itself after 3 hours if it's forgotten.
+- **Secrets:** the AWS access key is the only one.
+  - It lives in 1Password (`Employee` vault). The repository holds `op://` references, and
+    `op run` resolves them for one command at a time.
+  - It reaches the AWS CLI and Terraform as environment variables: never a Terraform
+    variable, a file, the state, Ansible or the VM.
+  - Not 1Password's Terraform provider: it passes secrets into resources, and none of ours
+    needs one.
+  - Its IAM user can only manage EC2 in one region and launch two instance types, which
+    limits the damage if the key leaks.
 - **Exports:**
   - ONNX via `torch.onnx.export(..., dynamo=True)`, the `torch.export`-based exporter
     (`onnxscript`); no deprecated APIs;
@@ -96,7 +117,7 @@ final test, once ─────────────────────
 |---|---|---|
 | 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
 | 2. Labels | 4–5 | the first teacher session has run |
-| 3. Latency budget | 6, 6b, 7, 8 | A: up to three designs and the runtime chosen |
+| 3. Latency budget | 6, 6b, 7, 8, 8b–8d | A: up to three designs and the runtime chosen |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
 | 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
 | 6. Final test | 15 | D: the test has run once; outcome recorded |
@@ -122,9 +143,15 @@ final test, once ─────────────────────
 | No design fits 30 ms | Med | Narrower decoder, no edge path, faster PNG settings; `vision` later |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |
 | The cloud VM's CPU differs from production's EPYC 9554 (model, clock, neighbours) | Med | The report records the CPU model and flags and warns off Zen 4. Use a non-burstable instance type. Two runs, a third if they differ by more than 10%. Confirm once on production hardware before integrating |
+| A new AWS account can't launch 8 vCPUs (quota, Free plan) | Med: could wait days | Checked first, in Task 8b. Then: request 8; if refused, 4 (`c7a.xlarge`); if that's refused too, Hetzner's CPX42 (Zen 4, shared CPU) |
+| A forgotten VM keeps costing (~$11 a day) | Med | It deletes itself after 3 hours; $5 alert; a check for leftovers after `destroy` |
+| The AWS key leaks | Med | Only in 1Password; narrow policy; deactivated between uses |
 | Laptop timing noise | Med | Isolated processes, warm-up, mains power with other apps closed. Two budget runs; a third if they differ by more than 10% |
 | f16 changes decisions near a threshold | Low | Agreement with PyTorch is measured on validation; disagreements are listed with their scores |
 
 ## Open Questions
 
 None blocking. Checkpoint A decides which designs get trained.
+
+Settled 2026-12-22: the VM runs in Felix's private AWS account, and the 140 images and the
+model weights may go there if they are deleted afterwards (spec, Resolved question 8).

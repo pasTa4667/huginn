@@ -32,7 +32,8 @@ Done when:
    full-resolution edge path. Each is timed end to end on the frozen set's images, with
    p50 and p95 per stage.
    - **The number that counts:** PyTorch CPU and ONNX Runtime CPU in a linux/amd64
-     container on our hosted Zen 4 VM, at 1, 4 and 8 threads.
+     container on our hosted Zen 4 VM, at 1 and 4 threads, and at 8 if the VM has 8
+     vCPUs (decided 2026-12-22).
    - **For comparison, on the M3 Pro:** PyTorch CPU and MPS; ONNX Runtime on the CPU and
      with the CoreML EP; CoreML directly, on all compute units, CPU + GPU, and CPU only.
 
@@ -200,7 +201,7 @@ class VehicleModel(nn.Module):
   - train, select or tune on the frozen set;
   - edit teacher masks;
   - send images off the machine. The one exception is the frozen set's 140 images, which
-    go to our hosted Zen 4 test VM;
+    go to our hosted Zen 4 test VM and are deleted with it;
   - change `ac-mono` or `ac-mono-environment`;
   - use non-commercial weights (for example `bria-rmbg`) for labels.
 
@@ -261,8 +262,10 @@ class VehicleModel(nn.Module):
    `ac-mono-environment`.
 
 8. **The x86 test host** is a hosted Zen 4 VM of our own, a cloud instance from the same
-   EPYC generation as the EPYC 9554, not the nonprod VM. The frozen set's 140 images go
-   there; nothing else does.
+   EPYC generation as the EPYC 9554, not the nonprod VM. The frozen set's 140 images and
+   the model weights go there; nothing else does. It runs in Felix's private AWS account;
+   Felix asked, and both may go there if they are deleted afterwards (2026-12-22). So: no
+   snapshots, backups or S3, and the disk is deleted with the VM.
 9. **Dependencies and deprecations** (2026-12-21): new dependencies no longer need
    asking first. New code uses no deprecated APIs, so ONNX goes through the
    `torch.export`-based exporter, with `onnxscript` in the `background` group.
