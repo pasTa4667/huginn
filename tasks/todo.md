@@ -893,7 +893,9 @@ once more after launch, which needs `ec2:ModifyInstanceAttribute`. The policy no
 for the value `terminate` only. The next apply replaced the half-finished `t3.micro`.
 Checked: running, `terminate` on shutdown, IMDSv2, a 30 GB encrypted and tagged disk deleted
 with the VM, SSH from one address, no volume left from the replaced VM. The secret key isn't
-in the state, its backup or the plan. **Pending:** SSH login, self-deletion, `destroy`.
+in the state, its backup or the plan. With a 5-minute limit, the VM
+terminated itself (`Client.InstanceInitiatedShutdown`) and its disk went with it; no volumes
+or snapshots in the account. **Pending:** SSH login, and `destroy` for the rest.
 
 **Verification:** `terraform fmt -check` and `terraform validate`; the two `t3.micro` runs.
 Felix runs the `plan` / `apply` / `destroy` commands himself, to learn them.
