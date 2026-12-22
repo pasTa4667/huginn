@@ -31,3 +31,11 @@ crates/huginn-core/python/huginn_core/*.pyd
 # OS
 .DS_Store
 Thumbs.db
+
+# Terraform state and saved plans; Ansible's known_hosts for throwaway VMs
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+/infra/mask-budget/ansible/.known_hosts
