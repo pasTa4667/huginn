@@ -237,7 +237,7 @@ def _png(image, **options) -> bytes:
 
 
 def test_cutout_png_uses_compression_level_one_and_stays_lossless():
-    raw = _bytes(_pattern(5, (640, 360)))
+    raw = _bytes(_pattern(5, (400, 225)))  # at the size limit: not resized
     result = model.predict(raw, lambda x, size: _outputs(), usability_threshold=0.5)
     image = decode_full(raw)
     expected = cutout(image, result.alpha)
@@ -248,6 +248,80 @@ def test_cutout_png_uses_compression_level_one_and_stays_lossless():
         assert np.array_equal(np.asarray(png), np.asarray(expected))
     # the background benchmark keeps PIL's default, comparable with its recorded baseline
     assert background.encode_png(expected) == _png(expected)
+
+
+def _box_mask(size, *boxes) -> np.ndarray:
+    """(1, 1, 224, 224) mask logits: inside only in ``boxes``, given in mask pixels from the
+    top left corner of a ``size`` source in the padded square."""
+    left, top, _, _ = model.padding_box(size)
+    mask = np.full((1, 1, 224, 224), -30.0, dtype=np.float32)
+    for x0, y0, x1, y1 in boxes:
+        mask[0, 0, top + y0 : top + y1, left + x0 : left + x1] = 30.0
+    return mask
+
+
+def _predict_mask(image: Image.Image, mask: np.ndarray):
+    """The timed path's prediction and decoded PNG for an image with known mask logits."""
+    orientation, usability, _ = _outputs()
+    result = model.predict(
+        _bytes(image), lambda x, size: (orientation, usability, mask), usability_threshold=0.5
+    )
+    with Image.open(io.BytesIO(result.png)) as png:
+        return result, png.convert("RGBA")
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        ((1000, 500), (400, 200)),
+        ((466, 810), (230, 400)),
+        ((401, 401), (400, 400)),
+        ((1000, 3), (400, 1)),
+    ],
+)
+def test_large_cutouts_shrink_to_400_px_on_the_longer_side(size, expected):
+    result, png = _predict_mask(_pattern(6, size), _outputs()[2])
+    assert model.MAX_CUTOUT == 400
+    assert png.size == expected
+    assert result.alpha.size == size  # scored at the source size
+
+
+def test_a_sliver_left_by_the_original_alpha_keeps_one_pixel_of_width():
+    image = Image.new("RGBA", (300, 1000), (200, 0, 0, 0))
+    ImageDraw.Draw(image).line((150, 0, 150, 999), fill=(200, 0, 0, 255))
+    _, png = _predict_mask(image, _outputs()[2])
+    assert png.size == (1, 400)  # 0.4 px wide by the ratio
+
+
+@pytest.mark.parametrize("size", [(400, 225), (225, 400), (120, 60)])
+def test_cutouts_within_the_limit_are_never_resized(size):
+    image = _pattern(7, size)
+    result, png = _predict_mask(image, _outputs()[2])
+    assert np.array_equal(np.asarray(png), np.asarray(cutout(image, result.alpha)))
+    assert png.size == size
+
+
+def test_the_limit_applies_to_the_cropped_vehicle_not_the_source():
+    image = _pattern(8, (1120, 560))  # 5 source pixels per mask pixel
+    result, png = _predict_mask(image, _box_mask(image.size, (40, 30, 110, 70)))
+    assert 350 <= png.width <= 360  # 70 mask pixels plus the soft edge
+    assert np.array_equal(np.asarray(png), np.asarray(cutout(image, result.alpha)))
+
+
+def test_shrinking_bleeds_no_background_colour_into_the_edge():
+    image = Image.new("RGB", (1120, 560), (0, 0, 255))
+    draw = ImageDraw.Draw(image)
+    body, cabin = (21, 51, 203, 89), (61, 21, 163, 60)  # mask pixels, 5 source pixels each
+    for x0, y0, x1, y1 in (body, cabin):  # blue starts where the soft edge reaches alpha 0
+        box = (5 * x0 - 3, 5 * y0 - 3, 5 * x1 + 2, 5 * y1 + 2)
+        draw.rectangle(box, fill=(200, 0, 0))
+    result, png = _predict_mask(image, _box_mask(image.size, body, cabin))
+    full = np.asarray(cutout(image, result.alpha))
+    assert full[..., 2][full[..., 3] > 0].max() == 0 and full[..., 2].max() == 255
+    small = np.asarray(png)
+    assert max(png.size) == 400
+    assert small[..., 2][small[..., 3] > 0].max() == 0
+    assert small[..., 3].max() == 255 and small[..., 3].min() == 0
 
 
 def test_original_alpha_bounds_the_mask_and_an_empty_mask_has_no_png():
@@ -1291,6 +1365,7 @@ def test_budget_times_every_pair_per_stage(tmp_path):
     ]
     assert report["designs"] == {"w16": 17_905, "w32e": 41_313}
     assert report["frozen_set"]["count"] == 5 and report["warmup"] == 3
+    assert report["max_cutout_px"] == model.MAX_CUTOUT
     for run in report["runs"]:
         assert run["status"] == "ok" and run["isolated"] is False
         assert [row["name"] for row in run["images"]] == [item.name for item in _items()]
@@ -1305,6 +1380,7 @@ def test_budget_times_every_pair_per_stage(tmp_path):
         assert run["within_30_ms"] is True and run["within_15_ms"] is True
     summary = (destination / "summary.md").read_text(encoding="utf-8")
     assert "w32e" in summary and "onnx-cpu" in summary and "p95" in summary
+    assert "at most 400 px on the longer side" in summary
     assert "cpu" in report["environment"] and "code_revision" in report
 
 

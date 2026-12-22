@@ -157,6 +157,9 @@ INPUT = 224  # the classifier's v1 square input; the mask comes out at the same 
 # Lossless either way. On 400 teacher cutouts, level 1 cut the encode p95 from 14.4 to
 # 5.6 ms for files 40% larger than PIL's default (6). A faster encoder comes later.
 PNG_COMPRESS_LEVEL = 1
+# Longer side of the delivered cutout, in px. It's displayed at up to 200×200 px; twice
+# that stays sharp on high-resolution screens. Smaller cutouts are never enlarged.
+MAX_CUTOUT = 400
 STAGES = ("decode", "preprocess", "forward", "mask", "encode")
 # (1, 3, 224, 224) float32 input, (1, 2) int64 source size → orientation logits (1, 2),
 # usability logits (1, 6) and mask logits (1, 1, 224, 224), all numpy
@@ -201,14 +204,27 @@ def mask_alpha(logits: np.ndarray, size: tuple[int, int]) -> Image.Image:
     return Image.fromarray(np.rint(resized * 255).clip(0, 255).astype(np.uint8))
 
 
+def limit_size(image: Image.Image) -> Image.Image:
+    """An RGBA cutout with at most ``MAX_CUTOUT`` px on the longer side; smaller ones as is.
+
+    Pillow resizes RGBA with premultiplied alpha, so colours hidden by the mask don't bleed
+    into the edge. Hamming takes as long as bilinear and is sharper, without ringing.
+    """
+    longest = max(image.size)
+    if longest <= MAX_CUTOUT:
+        return image
+    width, height = (max(1, round(side * MAX_CUTOUT / longest)) for side in image.size)
+    return image.resize((width, height), Image.Resampling.HAMMING)
+
+
 @dataclass(frozen=True)
 class Prediction:
     """Answers, cutout and per-stage times of one image; ``png`` is None for empty masks."""
 
     orientation: dict  # label, reason, scores: as `vehicles predict`
     usability: dict  # decision, unusable_score, threshold, reason_scores
-    png: bytes | None
-    alpha: Image.Image  # L, at the source size, after min with the original alpha
+    png: bytes | None  # at most MAX_CUTOUT px on the longer side
+    alpha: Image.Image  # L, at the source size, after min with the original alpha; scored
     times_ms: dict[str, float]  # per STAGES; they sum to total_ms
     total_ms: float
 
@@ -243,7 +259,7 @@ def predict(
     decode: one full decode (EXIF applied, RGBA); preprocess: the classifier's v1 input
     from that decode; forward: the runtime call only; mask: decisions, alpha cropped from
     the padding, resized to the source and ``min``-ed with the original alpha; encode:
-    crop to the visible alpha and PNG at ``PNG_COMPRESS_LEVEL``.
+    crop to the visible alpha, shrink to ``MAX_CUTOUT`` and PNG at ``PNG_COMPRESS_LEVEL``.
     """
     marks = [clock()]
     image = decode_full(raw)
@@ -256,7 +272,7 @@ def predict(
     alpha = combine_alpha(mask_alpha(mask[0, 0], image.size), image)
     marks.append(clock())
     try:
-        png = encode_png(cutout(image, alpha), PNG_COMPRESS_LEVEL)
+        png = encode_png(limit_size(cutout(image, alpha)), PNG_COMPRESS_LEVEL)
     except EmptyMaskError:
         png = None
     marks.append(clock())

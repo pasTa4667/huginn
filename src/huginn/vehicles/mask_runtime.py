@@ -32,6 +32,7 @@ from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
 from .mask_model import (
     DESIGNS,
     INPUT,
+    MAX_CUTOUT,
     MAX_P95_MS,
     STAGES,
     Forward,
@@ -711,6 +712,7 @@ def budget(
         "threads": threads,
         "warmup": warmup,
         "timeout_s": timeout,
+        "max_cutout_px": MAX_CUTOUT,
         "rule": (
             f"p95 end to end (decode, preprocess, forward, mask, PNG encode) <= "
             f"{MAX_P95_MS:.0f} ms; <= {TARGET_P95_MS:.0f} ms marked for vision"
@@ -741,7 +743,8 @@ def budget(
         "environment": _budget_environment(),
         "caveat": (
             "Untrained decoders: the mask is ~0.5 everywhere, so the cutout is the whole "
-            "image and PNG encoding is at its largest. Thread limits apply to torch "
+            f"image, shrunk to at most {MAX_CUTOUT} px on the longer side, and PNG encoding "
+            "is at its largest. Thread limits apply to torch "
             "(preprocessing and the mask included) and ONNX Runtime; CoreML has none."
         ),
         **_code_provenance(),

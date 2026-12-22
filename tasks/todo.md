@@ -1017,11 +1017,64 @@ high-resolution screens. Smaller images are never enlarged.
 - **The limit is a constant** next to `PNG_COMPRESS_LEVEL`, and the budget report names it.
 
 **Acceptance criteria:**
-- [ ] No cutout is longer than 400 px; its aspect ratio is kept to within a pixel. An image
+- [x] No cutout is longer than 400 px; its aspect ratio is kept to within a pixel. An image
       whose cutout is within the limit gives the same pixels as before.
-- [ ] Orientation, usability and the scored alpha are identical to before on the frozen
+- [x] Orientation, usability and the scored alpha are identical to before on the frozen
       set's 140 images.
-- [ ] A red car on a blue background has no blue fringe after shrinking.
+- [x] A red car on a blue background has no blue fringe after shrinking.
+
+Implemented. `mask_model.limit_size` shrinks the cropped cutout to `MAX_CUTOUT` (400) between
+`cutout` and `encode_png`; the budget report has `max_cutout_px` and names the limit in its
+caveat. Choices to review:
+- **Differs from the plan: the full-size alpha is still computed in the timed path.** Resizing
+  with premultiplied colours needs the alpha at the source resolution, so the two points
+  above contradict each other. The alpha stage is 1–2 ms on the VM for the images around the
+  p95; only part of that could be saved.
+- **Filter:** Hamming. Over the large cutouts it takes as long as bilinear, is closer to
+  Lanczos, and has no negative lobes, so no ringing at the edge. Bicubic adds ~0.6 ms; a box
+  filter saves ~0.4 ms and is coarser. Pillow premultiplies RGBA itself.
+- **Stage:** the shrinking counts as `encode`, so the stages stay comparable with Task 8d.
+
+Tests: 10 new cases, 2 changed (the compression test now uses a 400 px image; the budget
+report names the limit). The ones that need the change failed first. Checked by hand, then
+reverted; each fails a test: colours not premultiplied, the limit applied to the source
+instead of the cropped vehicle, small cutouts enlarged, a side rounded to 0. The first and
+last passed at first; the fringe test is now tighter and a sliver test was added.
+
+**Before and after on the frozen set** (`w32e`, ONNX Runtime CPU, images only; once with the
+model's mask, once with random smooth masks): orientation, usability and alpha identical for
+140 of 140. 110 cutouts are within the limit and byte-identical; the other 30 are 400 px on
+the longer side, at most 0.49 px off the exact ratio. (35 *images* are larger than 400 px;
+their own alpha crops 5 of them below it.) All 140 PNGs together: 18.0 → 11.9 MiB.
+
+**Budget on the Mac,** alternating before/after, twice each (`onnx-cpu` and `torch-cpu`,
+4 threads, all designs; `data/vehicles/mask/checks/task8e/`). On battery with other apps
+open, so not an official measurement: the unchanged forward pass alone varied from 9 to
+29 ms at p95. Median of the 24 calls per image, in ms:
+
+| | encode p50 / p95 / max | all but forward p50 / p95 / max |
+|---|---:|---:|
+| before | 0.9 / 6.4 / 71.3 | 2.5 / 13.6 / 157.3 |
+| after | 0.9 / 4.1 / 15.4 | 2.5 / 10.1 / 101.9 |
+
+**Finding, before Task 8f: 400 px alone probably isn't enough.** Task 8d's first run with each
+image's encode time scaled by the ratio measured here, p95 at 4 threads:
+
+| | `w16` | `w16e` | `w32` | `w32e` | `w64` | `w64e` |
+|---|---:|---:|---:|---:|---:|---:|
+| `onnx-cpu`, measured in 8d | 39.0 | 41.7 | 40.6 | 43.3 | 42.3 | 44.6 |
+| `onnx-cpu`, projected | 31.2 | 33.4 | 32.9 | 35.0 | 34.3 | 36.5 |
+
+The estimate above (26–32 ms) scaled the encoding by the pixel count, but shrinking packs the
+same detail into fewer pixels: at p50, large cutouts take 2.0 ms to encode instead of 4.2, plus
+1.2 ms for the shrinking. It's a projection from the Mac to the VM, not a measurement.
+Pillow's own fallbacks don't help either: on 80 cutouts of 400 px, level 1 takes 1.80 ms at
+p50, `Z_RLE` 2.03, `Z_HUFFMAN_ONLY` 2.15, and level 0 1.01 with files 2.5 times as large.
+
+**For Felix to look at:** ten large cutouts from the teacher run (not the frozen set), with
+the teacher's mask at 224 px, in `data/vehicles/mask/checks/task8e/sheet/`:
+`cutouts-200px.png`, and `cutouts-400px.png` as a high-resolution screen shows them. I see
+no difference.
 
 **Verification:** standard checks. A budget on the Mac before and after, and a sheet of ten
 large cutouts next to today's, on light and dark, at 200 px, for Felix to look at.

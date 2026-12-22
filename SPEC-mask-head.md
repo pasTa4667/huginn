@@ -58,7 +58,7 @@ Done when:
    2. one forward pass;
    3. crop the padding off the mask and resize it to the source size;
    4. take the minimum with the original alpha;
-   5. crop and encode as PNG.
+   5. crop, shrink to at most 400 px on the longer side, and encode as PNG.
 5. **Export** the selected model three ways, each checked against PyTorch:
    - safetensors, for `vision`;
    - ONNX, for ONNX Runtime;

@@ -599,6 +599,10 @@ uv run --group background huginn vehicles mask budget \
   CoreML has no thread setting, only compute units. 3 warm-up images, then one timed
   call per image. A pair that fails, crashes or gives no result within `--timeout`
   (900 s) is recorded and the rest still run.
+- **Cutout size:** the PNG is at most 400 px on the longer side (`mask_model.MAX_CUTOUT`,
+  `max_cutout_px` in the report): it's displayed at up to 200×200 px, and twice that stays
+  sharp on high-resolution screens. The vehicle is cropped first; smaller cutouts are never
+  enlarged. Shrinking is timed with `encode`. The scored alpha stays at the source size.
 - **Parity:** after timing, every measured runtime but `torch-cpu` runs the frozen set's
   model inputs next to `torch-cpu`, in its own process: the largest difference per
   output, and whether every image is within the runtime's tolerance (1e-4 for f32).
