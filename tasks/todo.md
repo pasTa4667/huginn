@@ -1074,7 +1074,35 @@ p50, `Z_RLE` 2.03, `Z_HUFFMAN_ONLY` 2.15, and level 0 1.01 with files 2.5 times 
 **For Felix to look at:** ten large cutouts from the teacher run (not the frozen set), with
 the teacher's mask at 224 px, in `data/vehicles/mask/checks/task8e/sheet/`:
 `cutouts-200px.png`, and `cutouts-400px.png` as a high-resolution screen shows them. I see
-no difference.
+no difference. Reviewed by Felix (2026-12-22): both fine.
+
+**What the time goes to now** (`w16`, ONNX, 4 threads, the images ranked 4–12, which set the
+p95; Task 8d's stage times with the encoding projected as above). The split inside a stage
+uses the Mac's proportions, so it's an estimate:
+
+| part | ms | share |
+|---|---:|---:|
+| forward pass (the same for every image) | 9.4 | 30% |
+| PNG encoding | 5.7 | 18% |
+| Lanczos resize to the 224 input | 4.8 | 15% |
+| shrinking the cutout to 400 px | 4.1 | 13% |
+| decode | 3.3 | 10% |
+| mask | 1.7 | 5% |
+| flatten on white | 1.5 | 5% |
+| crop, tensor, rounding | 1.2 | 4% |
+
+So the two Pillow resizes (8.9 ms) now cost more than the PNG encoding. Only the 35 images
+over 400 px are slow; the other 105 have a p95 of 18.6 ms. Projected p95 if parts get faster:
+
+| | `w16` | `w16e` | `w32` | `w32e` | `w64` | `w64e` |
+|---|---:|---:|---:|---:|---:|---:|
+| now | 31.0 | 33.4 | 32.7 | 35.3 | 34.3 | 36.9 |
+| PNG 2× faster | 28.1 | 30.4 | 29.6 | 31.9 | 31.0 | 33.7 |
+| both resizes 2× faster | 26.5 | 28.8 | 28.2 | 30.4 | 29.8 | 32.2 |
+| all three 2× faster | 23.6 | 25.8 | 25.0 | 27.4 | 26.6 | 28.9 |
+
+A trained mask won't help: on 120 large teacher-run images the encode stage takes 0.97× as
+long with the teacher's mask as with the untrained-like one.
 
 **Verification:** standard checks. A budget on the Mac before and after, and a sheet of ten
 large cutouts next to today's, on light and dark, at 200 px, for Felix to look at.
