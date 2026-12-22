@@ -14,19 +14,20 @@ list are in git at `28a91b7`.
 
 ## Goal
 
-For every supplier image, produce the orientation, the usability decision and a cutout
-of the vehicle:
+For every supplier image, produce the orientation, the usability decision and the finished
+image of the vehicle: cut out, in the requested size, as WebP:
 
 - **p95 between 15 and 30 ms.** 30 ms is the bar and 15 ms the stretch; after that,
   as fast as we can get.
 - Today the pieces take 10.6 ms (classification) and 217 ms (background removal) at
   the median, 316 ms end to end at p95.
 
-Definitions (confirmed 2026-12-18):
+Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
 
-- **Latency.** Measured the same way as the `u2net-aspect` baseline. PNG encoding
-  counts, because it is part of producing the cutout:
-  - from the encoded image bytes to orientation, usability and the cutout PNG;
+- **Latency.** Measured the same way as the `u2net-aspect` baseline, whose output was a PNG.
+  Encoding counts, because it is part of producing the image:
+  - from the encoded image bytes to orientation, usability and the finished WebP with
+    transparency, at most 400 px on the longer side (200 px is reported too);
   - warm, batch 1, p95 over the frozen background evaluation set (140 images);
   - **the number that counts:** x86 production-like CPU (Zen 4, see Decision 3), CPU
     only, 4 threads, in a linux/amd64 container. 1 and 8 threads are reported too;
@@ -77,7 +78,7 @@ Definitions (confirmed 2026-12-18):
 |---|---|---|
 | `kernels` (exists) | Compute kernels and measurement tooling. Matmul is done; the ops `vision` needs are added here under the `vision` spec | — |
 | `mask-head` (new) | Python/PyTorch. A segmentation decoder on the frozen orientation encoder:<br>• latency budget per design on off-the-shelf runtimes<br>• teacher pseudo-labels<br>• training<br>• quality on the frozen set<br>• export | — |
-| `vision` | Rust. The full model, from image bytes to orientation, usability and cutout. Our own implementations are measured against libraries and runtimes, and the fastest wins; this module owns the push from 30 ms towards 15 ms | `kernels`, `mask-head` |
+| `vision` | Rust. The full model, from image bytes to orientation, usability and the finished WebP. Our own implementations are measured against libraries and runtimes, and the fastest wins; this module owns the push from 30 ms towards 15 ms | `kernels`, `mask-head` |
 | `huginn-core` (exists) | PyO3 bindings, adds `huginn_core.vision` | `vision` |
 
 Both new modules work on **one model**: the shared ResNet18 encoder with three heads

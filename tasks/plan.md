@@ -8,7 +8,7 @@ list: [todo.md](todo.md).
 The third head is built in thin steps, each reviewable on its own:
 
 1. **A first slice on synthetic data** runs end to end: one pass with three answers,
-   the timed path to the cutout PNG, and a scored report.
+   the timed path to the finished image, and a scored report.
 2. **Labels.** Eligibility, then the teacher run (~20 h) on this Mac, in resumable
    sessions.
 3. **The latency budget** across runtimes. Code is written while sessions run; the
@@ -21,7 +21,7 @@ The third head is built in thin steps, each reviewable on its own:
 
 ```
 VehicleModel (frozen encoder + three heads)
-  └─► timed path: bytes → decode → 224 input → forward → mask → cutout PNG, per stage
+  └─► timed path: bytes → decode → 224 input → forward → mask → finished WebP, per stage
         ├─► scored report: background metrics, groups, bars, sheets
         └─► exports + runtime sessions ─► budget report ─────────────────── Checkpoint A
 
@@ -38,9 +38,12 @@ final test, once ─────────────────────
   so a latency number means the same thing everywhere. It returns per-stage times:
   decode, preprocess, forward, mask, encode. The forward step is a pluggable callable;
   PyTorch, ONNX Runtime and CoreML each provide one.
+- **We render the finished image** (decided 2026-12-22, Task 8f): the timed path ends with a
+  WebP in the requested size that the CDN can cache as it is. PHP only passes it on. The
+  whole job counts, not our share of it.
 - **Reuse, don't rewrite:**
-  - `background`: `decode_full`, `flatten_on_white`, `combine_alpha`, `cutout`,
-    `encode_png`, and the teacher via `create_remover`;
+  - `background`: `decode_full`, `flatten_on_white`, `combine_alpha`, `cutout`, and the
+    teacher via `create_remover`;
   - `background_eval`: the metrics, `categorize`, `tags_for`, `aggregate`, `worst`,
     `write_sheets`, and the bar constants;
   - `dataset._dhash`; `usability_model.load_usability_run` and `freeze`;
@@ -117,7 +120,7 @@ final test, once ─────────────────────
 |---|---|---|
 | 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
 | 2. Labels | 4–5 | the first teacher session has run |
-| 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: up to three designs and the runtime chosen |
+| 3. Latency budget | 6, 6b, 7, 8, 8b–8g | A: up to three designs and the runtime chosen |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
 | 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
 | 6. Final test | 15 | D: the test has run once; outcome recorded |
@@ -140,7 +143,8 @@ final test, once ─────────────────────
 | Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
 | The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
 | CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
-| No design fits 30 ms | High: happened (Task 8d, best 39 ms) | Large images cause it, mostly through PNG encoding. Cutouts limited to 400 px (Tasks 8e, 8f); then a faster encoder; `vision` later |
+| No design fits 30 ms | High: happened (Task 8d, best 39 ms) | Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f) and measured again (8g); then faster parts or a different bar; `vision` later |
+| The renderer in `ac-mono` changes before it's merged | Med | Size, mirroring and format are parameters of one function; agree on the open points below before integrating |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |
 | The cloud VM's CPU differs from production's EPYC 9554 (model, clock, neighbours) | Med | The report records the CPU model and flags and warns off Zen 4. Use a non-burstable instance type. Two runs, a third if they differ by more than 10%. Confirm once on production hardware before integrating |
 | A new AWS account can't launch 8 vCPUs (quota, Free plan) | Med: could wait days | Checked first, in Task 8b. Then: request 8; if refused, 4 (`c7a.xlarge`); if that's refused too, Hetzner's CPX42 (Zen 4, shared CPU) |
@@ -153,8 +157,18 @@ final test, once ─────────────────────
 
 None blocking. Checkpoint A decides which designs get trained.
 
+To agree with the renderer's author (Yauheni, ACCORE-429) before integrating:
+- **Background:** we return transparency, for light and dark mode. The renderer always
+  flattens on white today.
+- **Small images:** we never enlarge. The renderer enlarges to the requested size.
+- **Fixed boxes:** for a size like `300x200` the renderer centres the car on a canvas of
+  exactly that size. We return only the car, fitted into the box.
+- **Animated images:** the renderer uses the first frame. Our decoder refuses them.
+- **Size:** the widest list layout shows the car 224 px wide, so a sharp image there needs
+  about 450 px. We measure at 400.
+
 Settled 2026-12-22: cutouts are displayed at up to 200×200 px, so 400 px on the longer side
-is enough (Task 8e).
+is enough (Task 8e). Since Task 8f the caller chooses the size; 400 px is what we measure.
 
 Settled 2026-12-22: the VM runs in Felix's private AWS account, and the 140 images and the
 model weights may go there if they are deleted afterwards (spec, Resolved question 8).

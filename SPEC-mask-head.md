@@ -1,7 +1,8 @@
 # Spec: `mask-head` — vehicle mask from the orientation encoder
 
 Status: **Approved (2026-12-18), revised the same day:** latency is now measured on the
-x86 target CPU. First module of the
+x86 target CPU. **Revised 2026-12-22:** the output is the finished WebP instead of a PNG
+cutout (Resolved question 11). First module of the
 [vehicle vision map](SPEC.md). Plan: [tasks/plan.md](tasks/plan.md); tasks:
 [tasks/todo.md](tasks/todo.md). Idea and prototype timings:
 [docs/vehicle-mask-head.md](docs/vehicle-mask-head.md).
@@ -16,13 +17,21 @@ at the same quality.
 People only ever see the cutout, in light and dark mode, so the mask covers the vehicle
 body only: no ground shadows, banners, badges, white mattes or halos.
 
+**Where the output goes** (read in `ac-mono` on 2026-12-22; the renderer is on the unmerged
+branch `ACCORE-429-offer-image-cdn`). PHP is the origin of an image CDN that caches each
+image and size for 15 days. On a cache miss it downloads the supplier's image, asks today's
+classifier for JSON, and renders a WebP itself. With this module it would send us the image
+and the requested size, and pass our WebP through. PHP keeps the link check, the download,
+the cache headers and a fallback for when we're down.
+
 Done when:
 
 - the mask passes the `u2net-aspect` quality bars on the frozen background set (the
   test, used once);
-- the combined model reaches p95 ≤ 30 ms end to end, PNG encoding included. This is
-  measured with the fastest off-the-shelf runtime on the x86 target CPU: Zen 4, CPU only,
-  4 threads (SPEC.md Decision 3). Pushing towards 15 ms is `vision`'s job;
+- the combined model reaches p95 ≤ 30 ms end to end, from the source bytes to the finished
+  WebP at 400 px. This is measured with the fastest off-the-shelf runtime on the x86
+  target CPU: Zen 4, CPU only, 4 threads (SPEC.md Decision 3). Pushing towards 15 ms is
+  `vision`'s job;
 - orientation and usability outputs stay bit-identical in PyTorch.
 
 ## Approach
@@ -58,7 +67,10 @@ Done when:
    2. one forward pass;
    3. crop the padding off the mask and resize it to the source size;
    4. take the minimum with the original alpha;
-   5. crop, shrink to at most 400 px on the longer side, and encode as PNG.
+   5. crop to the vehicle, shrink into the requested size (never enlarge), mirror it if the
+      vehicle faces left, and encode as WebP with transparency.
+
+   Quality is scored on the alpha of step 4, at the source size and never mirrored.
 5. **Export** the selected model three ways, each checked against PyTorch:
    - safetensors, for `vision`;
    - ONNX, for ONNX Runtime;
@@ -228,8 +240,9 @@ class VehicleModel(nn.Module):
    - IoU ≥ 0.97 overall, and ≥ 0.95 in every category and tag;
    - mean leakage ≤ 0.5% beyond 3 px;
    - worst-image sheets reviewed by eye.
-5. **Latency.** End-to-end p95 ≤ 30 ms on the frozen set, PNG encoding included. It is
-   measured with the fastest off-the-shelf runtime on the x86 target CPU, at 4 threads.
+5. **Latency.** End-to-end p95 ≤ 30 ms on the frozen set, from the source bytes to the
+   finished WebP with at most 400 px on the longer side. It is measured with the fastest
+   off-the-shelf runtime on the x86 target CPU, at 4 threads. 200 px is reported too.
    Each stage is reported separately, and the M3 Pro numbers sit alongside.
 6. **Exports.** The safetensors, ONNX and CoreML exports match PyTorch within tolerance,
    and orientation and usability decisions agree on validation.
@@ -244,14 +257,15 @@ class VehicleModel(nn.Module):
 - **Large sources.** A 224-px mask is upsampled up to ~7×, which softens edges. If the
   `large` tag or the leakage bar fails, add edge refinement at source resolution, for
   example a guided filter.
-- **PNG encoding** takes 11.8 ms at p95 with PIL defaults, a third of the 30 ms budget,
-  and it counts. The cutout is now written at PNG level 1 (decided 2026-12-21): on 400
-  teacher cutouts the encode p95 drops from 14.4 to 5.6 ms, with files 40% larger,
-  still lossless. A faster encoder or another format comes later (Resolved question 10).
+- **30 ms may not be reachable with the finished WebP at 400 px.** A rough projection for
+  `w16` on the VM is 35 ms at p95. Task 8g measures it, and Checkpoint A decides what
+  follows: faster parts or a different bar.
+- **The renderer isn't merged,** so the way PHP calls us can still change. What it needs is
+  agreed with its author before integrating (plan, Open Questions).
 
 ## Resolved questions
 
-1. **Latency:** PNG encoding counts. The target is a p95 between 15 and 30 ms.
+1. **Latency:** encoding the output counts. The target is a p95 between 15 and 30 ms.
 2. **The frozen set** is a once-only test.
 3. **Shadows:** body only. Shadows are a follow-up.
 4. **Teacher review:** 200 sampled masks plus everything the checks flag.
@@ -269,10 +283,16 @@ class VehicleModel(nn.Module):
 9. **Dependencies and deprecations** (2026-12-21): new dependencies no longer need
    asking first. New code uses no deprecated APIs, so ONNX goes through the
    `torch.export`-based exporter, with `onnxscript` in the `background` group.
-10. **Encoding** (2026-12-21): the cutout is a lossless PNG at compression level 1, PIL
-    as before. Making encoding faster or smaller is deferred: candidates are our own
+10. **Encoding** (2026-12-21; replaced by 11): the cutout is a lossless PNG at compression
+    level 1, PIL as before. Making encoding faster or smaller is deferred: candidates are our own
     Rust encoder (`vision`) and WebP, which was slower than PNG in a first test (lossless
     21 ms, lossy 39 ms at p95). The output format stays a product choice.
     On the VM no design was within 30 ms, mostly because of large images. So the cutout is
     limited to 400 px on the longer side (2026-12-22): it's displayed at up to 200×200 px,
     and twice that stays sharp on high-resolution screens.
+11. **The output is the finished image** (2026-12-22): a WebP with transparency, in the
+    requested size, mirrored if the vehicle faces left. What counts is the whole time until
+    the CDN has the image, not our share of it. Returning only the mask, or a PNG, makes our
+    part faster but the whole slower, because PHP then has to decode, resize and encode
+    again (measured, Task 8f). Quality 90 as in PHP's renderer, and libwebp's `method 0`:
+    3–5× faster than the default for files 7–9% larger.

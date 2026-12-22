@@ -1057,7 +1057,7 @@ open, so not an official measurement: the unchanged forward pass alone varied fr
 | before | 0.9 / 6.4 / 71.3 | 2.5 / 13.6 / 157.3 |
 | after | 0.9 / 4.1 / 15.4 | 2.5 / 10.1 / 101.9 |
 
-**Finding, before Task 8f: 400 px alone probably isn't enough.** Task 8d's first run with each
+**Finding, before the next VM run: 400 px alone probably isn't enough.** Task 8d's first run with each
 image's encode time scaled by the ratio measured here, p95 at 4 threads:
 
 | | `w16` | `w16e` | `w32` | `w32e` | `w64` | `w64e` |
@@ -1114,33 +1114,93 @@ large cutouts next to today's, on light and dark, at 200 px, for Felix to look a
 
 **Scope:** Small
 
-## Task 8f: Repeat the budget on the VM
+## Task 8f: The finished WebP as the output
 
-**Description:** The same measurement as Task 8d, with the limit, on a VM created with
-`infra/mask-budget/` (about $1; the AWS key is set to active for it).
+**Description:** The timed path returns the image the CDN will cache, instead of a PNG that
+PHP would have to decode and render again (decided 2026-12-22; spec, Resolved question 11).
+
+- **Size:** `predict` takes the requested width and height, either of them optional. The
+  cropped vehicle is shrunk to fit and never enlarged. This replaces `MAX_CUTOUT`.
+- **Mirroring:** a vehicle labelled `left` is mirrored, so it faces right, as in the
+  renderer. `right` and `unknown` stay as they are. Only the output is mirrored: the scored
+  alpha isn't.
+- **Format:** WebP with transparency, quality 90, `method 0`. This replaces
+  `PNG_COMPRESS_LEVEL`. `background.encode_png` and the background benchmark don't change.
+- **Unusable images** are rendered too, and the caller decides what to do with them. Skipping
+  them would make the p95 look better than it is.
+- **Stages** stay the same; `encode` covers crop, shrink, mirror and WebP.
+- **The budget** gets `--size` (longer side, default 400), and its report names the size and
+  the format.
+
+**Why we render, not PHP.** Measured 2026-12-22 on 140 seeded teacher-run images (not the
+frozen set), in one Alpine container on the Mac with 4 cores: ImageMagick 7.1.2 through PHP's
+imagick, as in the renderer, against Pillow 13. Time after the forward pass until the WebP is
+done (quality 90, transparent, at most 400 px), in ms:
+
+| | `method 0`, p50 / p95 | default method, p50 / p95 |
+|---|---:|---:|
+| our service returns the finished WebP | 2.2 / 6.4 | 6.4 / 22.8 |
+| our service returns the PNG, PHP makes the WebP | 4.6 / 13.1 | 8.3 / 27.0 |
+| our service returns the mask, PHP does the rest | 5.0 / 30.5 | 8.5 / 40.7 |
+
+At 200 px with `method 0`: 2.1 / 3.8, 5.5 / 12.3 and 5.7 / 24.2. The PHP code for the mask is
+ours, not the renderer's. Even without its mask step PHP is slower: on images over 400 px,
+decoding, resizing and encoding alone take about 11.6 ms there, against 5.5 ms for everything
+here. A PNG is slightly quicker to make than the WebP, but about 4 times as large for every
+visitor.
 
 **Acceptance criteria:**
-- [ ] Two full budget reports from the VM (a third if they differ by more than 10%), next to
-      Task 8d's numbers.
-- [ ] The designs within 30 ms at 4 threads are listed for Checkpoint A.
-- [ ] After `destroy`, nothing is left on AWS, and the key is inactive again.
+- [ ] The output is a WebP with transparency that fits the requested size, with one side,
+      both or neither given. The aspect ratio is kept to within a pixel, and nothing is
+      enlarged.
+- [ ] Only vehicles labelled `left` are mirrored, and the scored alpha never is.
+- [ ] Orientation, usability and the scored alpha are identical to before on the frozen
+      set's 140 images.
+- [ ] A red car on a blue background has no blue fringe in the decoded WebP, shrunk or not.
 
-**If it isn't enough:** compare faster PNG encoders (Pillow's `Z_RLE` and
-`Z_HUFFMAN_ONLY`, the Rust `png` crate's fast modes through `huginn-core`, OpenCV), or
-lower the limit.
-
-**Verification:** as in Task 8d.
+**Verification:** standard checks. A budget on the Mac before and after, and a sheet of ten
+cutouts for Felix to look at: today's PNG, `method 0` and the default method, on light and
+dark.
 
 **Dependencies:** Task 8e
 
-**Files:** none; the results go into this file.
+**Files:** `src/huginn/vehicles/mask_model.py`, `src/huginn/vehicles/mask_runtime.py`,
+`src/huginn/cli.py`, `tests/test_vehicle_mask.py`, `README.md`
+
+**Scope:** Medium
+
+## Task 8g: Repeat the budget on the VM
+
+**Description:** The same measurement as Task 8d, with the finished WebP, on a VM created with
+`infra/mask-budget/` (about $1; the AWS key is set to active for it). Two full runs at 400 px,
+which decide, and one at 200 px.
+
+**Expected:** at 400 px probably not within 30 ms. `w16` projects to roughly 35 ms at p95:
+Task 8e's 31 ms with the PNG, plus about 4 ms for the WebP. A rough estimate from the Mac.
+
+**Acceptance criteria:**
+- [ ] Two full budget reports from the VM at 400 px (a third if they differ by more than 10%)
+      and one at 200 px, next to Task 8d's numbers.
+- [ ] The designs within 30 ms at 4 threads are listed for Checkpoint A.
+- [ ] After `destroy`, nothing is left on AWS, and the key is inactive again.
+
+**If it isn't enough,** Checkpoint A chooses between faster parts and a different bar. The
+parts, by their estimated share for `w16` (Task 8e): the forward pass, the two resizes, the
+encoding, decoding.
+
+**Verification:** as in Task 8d.
+
+**Dependencies:** Task 8f
+
+**Files:** `infra/mask-budget/ansible/budget.yml` if it needs the size; the results go into
+this file.
 
 **Scope:** Small
 
 ### Checkpoint A: Latency budget
 
-- [ ] No design was within 30 ms (Task 8d). Task 8e limits the cutout to 400 px and 8f
-      measures again; if that isn't enough, a faster PNG encoder or a different bar.
+- [ ] No design was within 30 ms (Task 8d). Task 8f makes the output the finished WebP and 8g
+      measures again; if that isn't enough, faster parts or a different bar.
 - [ ] Budget reports reviewed. The x86 numbers at 4 threads decide; the M3 Pro numbers
       are for comparison.
 - [ ] Up to three designs to train, and the runtime for the latency checks, chosen and
