@@ -24,6 +24,15 @@
       "Condition": { "StringEquals": { "aws:RequestedRegion": "eu-central-1" } }
     },
     {
+      "Sid": "LetTheVmDeleteItself",
+      "Effect": "Allow",
+      "Action": "ec2:ModifyInstanceAttribute",
+      "Resource": "arn:aws:ec2:eu-central-1:*:instance/*",
+      "Condition": {
+        "StringEquals": { "ec2:Attribute/InstanceInitiatedShutdownBehavior": "terminate" }
+      }
+    },
+    {
       "Sid": "OnlyTheTypesWeUse",
       "Effect": "Deny",
       "Action": "ec2:RunInstances",

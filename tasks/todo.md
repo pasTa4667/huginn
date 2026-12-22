@@ -878,7 +878,7 @@ cent an hour) before the real machine.
       security group or key pair with the tag is left.
 - [ ] With `max_lifetime_minutes=5` and no destroy, the VM and its disk are gone by
       themselves, and `destroy` then still cleans up the rest.
-- [ ] The secret key is in neither the state nor a saved plan (searched inside `op run`,
+- [x] The secret key is in neither the state nor a saved plan (searched inside `op run`,
       printing only the number of matches).
 
 Implemented (2026-12-22), not yet run on AWS. `terraform test` with a faked provider has 6
@@ -887,7 +887,13 @@ address only, IMDSv2, encryption, and refused values for the address, type and l
 Seven rules broken by hand, then restored: each fails a test. The same startup script on
 a local Ubuntu 24.04 machine armed the timer in `poweroff` mode, as the self-deletion needs.
 Terraform is HashiCorp's binary in `~/.local/bin` (checksum verified); Homebrew wanted
-newer Command Line Tools. **Pending:** the `t3.micro` runs, after Task 8b.
+newer Command Line Tools. 
+On AWS (2026-12-22): the first apply failed because the provider sets the shutdown behaviour
+once more after launch, which needs `ec2:ModifyInstanceAttribute`. The policy now allows it
+for the value `terminate` only. The next apply replaced the half-finished `t3.micro`.
+Checked: running, `terminate` on shutdown, IMDSv2, a 30 GB encrypted and tagged disk deleted
+with the VM, SSH from one address, no volume left from the replaced VM. The secret key isn't
+in the state, its backup or the plan. **Pending:** SSH login, self-deletion, `destroy`.
 
 **Verification:** `terraform fmt -check` and `terraform validate`; the two `t3.micro` runs.
 Felix runs the `plan` / `apply` / `destroy` commands himself, to learn them.
