@@ -54,7 +54,9 @@ op run --env-file=../aws.env -- terraform apply vm.tfplan           # billing st
 
 ## Measure
 
-In `ansible/`, from a clean checkout. The comma matters: it makes this a list of hosts, not
+Unlock the SSH key once with `ssh-add ~/.ssh/id_ed25519`, because Ansible opens many
+connections. Then in `ansible/`, from a clean checkout; don't commit between `setup.yml` and
+`budget.yml`, because the image belongs to one commit. The comma matters: it makes this a list of hosts, not
 a file name.
 
 ```sh

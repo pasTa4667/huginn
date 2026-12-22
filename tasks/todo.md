@@ -776,8 +776,7 @@ runbook was then rehearsed on the Mac from a clean `git archive` of `8e0e008`, i
 staged with its `rsync` lines, `--user` and `-e HOME=/tmp`: the report records
 `code_revision` `8e0e008`, parity within tolerance (`…/task8-emulated/runbook/`).
 
-**Pending:** the real run on the hosted Zen 4 VM (two runs, a third if their p95
-differs by more than 10%). Tasks 8b–8d create the VM and do it.
+The real run on the hosted Zen 4 VM is done; results in Task 8d.
 
 **Verification:** standard checks; the emulated smoke run. Then the real run on the
 hosted Zen 4 VM: two runs, and a third if their p95 differs by more than 10%.
@@ -933,7 +932,7 @@ Task 8's pending x86 numbers.
 
 **Acceptance criteria:**
 - [ ] A second `setup.yml` run reports `changed=0`.
-- [ ] Two full budget reports from the `c7a` VM are under `data/vehicles/mask/budget/`: no
+- [x] Two full budget reports from the `c7a` VM are under `data/vehicles/mask/budget/`: no
       Zen 4 warning, parity within tolerance, and `code_revision` is the commit. A third
       if their p95 differs by more than 10%.
 - [ ] After `destroy`, nothing with the tag is left on AWS, and the access key is
@@ -951,7 +950,34 @@ emulated), not yet on AWS:
 - `setup.yml` also stops Ubuntu's background updates, which could disturb the p95.
 - Threads follow the VM's vCPUs: 1, 4 and 8 on `c7a.2xlarge`, 1 and 4 on `c7a.xlarge`.
 
-**Pending:** the run on AWS, after Task 8c.
+**Run on AWS** (2026-12-22, `c7a.2xlarge`, AMD EPYC 9R14, commit `92361a8`). `setup.yml` built
+the image on the VM in about 3 min. Two full runs, and a third at 8 threads only, because
+four ONNX pairs differed by 11–20% there. No Zen 4 warning, all pairs `ok`, parity within
+tolerance. p95 end to end in ms, runs 1 / 2, and 3 at 8 threads:
+
+| design | `onnx-cpu`, 4 | `torch-cpu`, 4 | `onnx-cpu`, 8 | `torch-cpu`, 8 |
+|---|---:|---:|---:|---:|
+| `w16` | 39.0 / 38.8 | 44.6 / 44.1 | 50.3 / 44.6 / 48.1 | 39.2 / 39.1 / 39.4 |
+| `w16e` | 41.7 / 41.6 | 46.8 / 46.8 | 47.2 / 44.9 / 44.9 | 40.9 / 41.4 / 41.3 |
+| `w32` | 40.6 / 40.3 | 47.3 / 46.6 | 43.4 / 44.2 / 44.7 | 40.9 / 41.4 / 40.8 |
+| `w32e` | 43.3 / 43.2 | 49.1 / 48.7 | 44.5 / 52.2 / 47.5 | 43.7 / 43.8 / 42.8 |
+| `w64` | 42.3 / 42.2 | 51.2 / 50.9 | 54.4 / 43.3 / 43.8 | 43.4 / 42.8 / 44.3 |
+| `w64e` | 44.6 / 44.9 | 58.8 / 53.1 | 48.2 / 57.8 / 46.8 | 44.9 / 44.5 / 44.5 |
+
+**Finding: no design is within 30 ms.** The forward pass isn't the cause (ONNX at 4
+threads: 9–14 ms, the same for every image). Large images are: with `w16`, 16 of 140 take
+over 30 ms, mostly those above ~0.25 megapixels, and there the PNG encoding takes ~16 ms.
+Calculated from the first run's stage times, ONNX at 4 threads:
+
+| encode time | `w16` | `w32` | `w64` | `w64e` |
+|---|---:|---:|---:|---:|
+| half | 29.9 | 31.5 | 33.1 | 35.4 |
+| a quarter | 25.1 | 26.1 | 27.7 | 30.3 |
+
+Caveat: untrained decoders, so the cutout is the whole image.
+
+After `destroy`: no instances, volumes, snapshots, security groups or key pairs left.
+**Pending:** the access key set to inactive (Felix).
 
 **Verification:** standard checks; `ansible-playbook --syntax-check` and `ansible-lint`. On
 the `c7a` VM: `setup.yml` twice, a smoke run with `w16` only, then the real runs. The
@@ -966,6 +992,8 @@ p95 table is recorded here and closes Task 8's **Pending**.
 
 ### Checkpoint A: Latency budget
 
+- [ ] No design is within 30 ms (Task 8d). Decide first how large images get there: a faster
+      PNG encoder, another format, a size limit, or a different bar.
 - [ ] Budget reports reviewed. The x86 numbers at 4 threads decide; the M3 Pro numbers
       are for comparison.
 - [ ] Up to three designs to train, and the runtime for the latency checks, chosen and
