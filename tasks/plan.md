@@ -117,7 +117,7 @@ final test, once ─────────────────────
 |---|---|---|
 | 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
 | 2. Labels | 4–5 | the first teacher session has run |
-| 3. Latency budget | 6, 6b, 7, 8, 8b–8d | A: up to three designs and the runtime chosen |
+| 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: up to three designs and the runtime chosen |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
 | 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
 | 6. Final test | 15 | D: the test has run once; outcome recorded |
@@ -140,7 +140,7 @@ final test, once ─────────────────────
 | Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
 | The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
 | CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
-| No design fits 30 ms | Med | Narrower decoder, no edge path, faster PNG settings; `vision` later |
+| No design fits 30 ms | High: happened (Task 8d, best 39 ms) | Large images cause it, mostly through PNG encoding. Cutouts limited to 400 px (Tasks 8e, 8f); then a faster encoder; `vision` later |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |
 | The cloud VM's CPU differs from production's EPYC 9554 (model, clock, neighbours) | Med | The report records the CPU model and flags and warns off Zen 4. Use a non-burstable instance type. Two runs, a third if they differ by more than 10%. Confirm once on production hardware before integrating |
 | A new AWS account can't launch 8 vCPUs (quota, Free plan) | Med: could wait days | Checked first, in Task 8b. Then: request 8; if refused, 4 (`c7a.xlarge`); if that's refused too, Hetzner's CPX42 (Zen 4, shared CPU) |
@@ -152,6 +152,9 @@ final test, once ─────────────────────
 ## Open Questions
 
 None blocking. Checkpoint A decides which designs get trained.
+
+Settled 2026-12-22: cutouts are displayed at up to 200×200 px, so 400 px on the longer side
+is enough (Task 8e).
 
 Settled 2026-12-22: the VM runs in Felix's private AWS account, and the 140 images and the
 model weights may go there if they are deleted afterwards (spec, Resolved question 8).

@@ -990,10 +990,76 @@ p95 table is recorded here and closes Task 8's **Pending**.
 
 **Scope:** Medium
 
+## Task 8e: Limit the cutout's size
+
+**Description:** The timed path delivers cutouts of at most 400 px on the longer side.
+They are displayed at up to 200×200 px (Felix, 2026-12-22); twice that stays sharp on
+high-resolution screens. Smaller images are never enlarged.
+
+- **Why this instead of a faster encoder:** estimated from Task 8d's stage times (`w16` to
+  `w64e`, ONNX, 4 threads, mask and encode scaled by the pixel count), p95 with 2 ms assumed
+  for the resizing:
+
+  | longer side | `w16` | `w16e` | `w32` | `w32e` | `w64` | `w64e` |
+  |---|---:|---:|---:|---:|---:|---:|
+  | today, no limit | 39.0 | 41.7 | 40.6 | 43.3 | 42.3 | 44.6 |
+  | 400 px | 26.1 | 28.7 | 27.7 | 29.8 | 29.4 | 31.7 |
+  | 200 px | 22.0 | 24.1 | 23.2 | 25.3 | 24.7 | 26.9 |
+
+  35 of the 140 images are larger than 400 px, so most stay as they are.
+- **Only the output shrinks.** The model's input is still computed from the full image, so
+  orientation and usability decisions can't change.
+- **Order:** crop to the visible car first, then shrink, so the limit applies to what is
+  displayed. The colours are resized with premultiplied alpha, so no background colour
+  bleeds into the edge.
+- **Scoring stays at source resolution:** the bars (IoU, leakage beyond 3 px) are defined
+  there. The full-size alpha for it is computed outside the timed stages.
+- **The limit is a constant** next to `PNG_COMPRESS_LEVEL`, and the budget report names it.
+
+**Acceptance criteria:**
+- [ ] No cutout is longer than 400 px; its aspect ratio is kept to within a pixel. An image
+      whose cutout is within the limit gives the same pixels as before.
+- [ ] Orientation, usability and the scored alpha are identical to before on the frozen
+      set's 140 images.
+- [ ] A red car on a blue background has no blue fringe after shrinking.
+
+**Verification:** standard checks. A budget on the Mac before and after, and a sheet of ten
+large cutouts next to today's, on light and dark, at 200 px, for Felix to look at.
+
+**Dependencies:** Task 8d
+
+**Files:** `src/huginn/vehicles/mask_model.py`, `src/huginn/vehicles/mask_runtime.py`,
+`tests/test_vehicle_mask.py`, `README.md`
+
+**Scope:** Small
+
+## Task 8f: Repeat the budget on the VM
+
+**Description:** The same measurement as Task 8d, with the limit, on a VM created with
+`infra/mask-budget/` (about $1; the AWS key is set to active for it).
+
+**Acceptance criteria:**
+- [ ] Two full budget reports from the VM (a third if they differ by more than 10%), next to
+      Task 8d's numbers.
+- [ ] The designs within 30 ms at 4 threads are listed for Checkpoint A.
+- [ ] After `destroy`, nothing is left on AWS, and the key is inactive again.
+
+**If it isn't enough:** compare faster PNG encoders (Pillow's `Z_RLE` and
+`Z_HUFFMAN_ONLY`, the Rust `png` crate's fast modes through `huginn-core`, OpenCV), or
+lower the limit.
+
+**Verification:** as in Task 8d.
+
+**Dependencies:** Task 8e
+
+**Files:** none; the results go into this file.
+
+**Scope:** Small
+
 ### Checkpoint A: Latency budget
 
-- [ ] No design is within 30 ms (Task 8d). Decide first how large images get there: a faster
-      PNG encoder, another format, a size limit, or a different bar.
+- [ ] No design was within 30 ms (Task 8d). Task 8e limits the cutout to 400 px and 8f
+      measures again; if that isn't enough, a faster PNG encoder or a different bar.
 - [ ] Budget reports reviewed. The x86 numbers at 4 threads decide; the M3 Pro numbers
       are for comparison.
 - [ ] Up to three designs to train, and the runtime for the latency checks, chosen and

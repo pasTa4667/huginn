@@ -273,3 +273,6 @@ class VehicleModel(nn.Module):
     as before. Making encoding faster or smaller is deferred: candidates are our own
     Rust encoder (`vision`) and WebP, which was slower than PNG in a first test (lossless
     21 ms, lossy 39 ms at p95). The output format stays a product choice.
+    On the VM no design was within 30 ms, mostly because of large images. So the cutout is
+    limited to 400 px on the longer side (2026-12-22): it's displayed at up to 200×200 px,
+    and twice that stays sharp on high-resolution screens.
