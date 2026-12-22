@@ -1,0 +1,42 @@
+---
+- name: Measure run {{ run }}
+  ansible.builtin.command:
+    argv: "{{ docker + budget + (['--designs'] + designs.split(',') if designs else []) }}"
+  vars:
+    docker:
+      - docker
+      - run
+      - --rm
+      - --pull=never
+      - --user={{ ansible_facts.user_uid }}:{{ ansible_facts.user_gid }}
+      - --env=HOME=/tmp
+      - --volume={{ remote }}/data:/app/data
+      - --volume={{ remote }}/orientation-run:{{ orientation_run }}:ro
+      - "{{ image }}"
+    budget:
+      - huginn
+      - vehicles
+      - mask
+      - budget
+      - "{{ frozen }}"
+      - --usability-run={{ usability_run }}
+      - --threads={{ threads }}
+      - --output-root={{ reports }}
+      - --runtimes
+      - torch-cpu
+      - onnx-cpu
+  become: true
+  register: measured
+  changed_when: true
+  async: 7200
+  poll: 15
+
+- name: Fetch the reports
+  ansible.posix.synchronize:
+    mode: pull
+    src: "{{ remote }}/{{ reports }}/"
+    dest: "{{ repo }}/{{ reports }}/"
+
+- name: Show where the report is
+  ansible.builtin.debug:
+    var: measured.stdout_lines

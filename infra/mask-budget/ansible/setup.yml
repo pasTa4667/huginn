@@ -1,0 +1,103 @@
+---
+# Prepares the VM: Docker, the inputs, and the image of the current commit. Safe to repeat.
+- name: Check this checkout
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Look for uncommitted changes
+      ansible.builtin.command: git -C {{ repo | quote }} status --porcelain # noqa: command-instead-of-module
+      register: worktree
+      changed_when: false
+
+    - name: Refuse them, because the reports name a commit
+      ansible.builtin.assert:
+        that: worktree.stdout == ""
+        fail_msg: "Commit or stash first:\n{{ worktree.stdout }}"
+
+- name: Prepare the VM
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Wait until SSH answers
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Wait until the first boot has finished
+      ansible.builtin.command: cloud-init status --wait
+      register: first_boot
+      changed_when: false
+      failed_when: first_boot.rc not in [0, 2] # 2: finished, with warnings
+
+    - name: Read facts about the VM
+      ansible.builtin.setup:
+
+    - name: Stop background updates, which would disturb the measurement
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop: [apt-daily.timer, apt-daily-upgrade.timer, unattended-upgrades.service]
+      become: true
+
+    - name: Install Docker with BuildKit, and rsync
+      ansible.builtin.apt:
+        name: [docker.io, docker-buildx, rsync]
+        update_cache: true
+        cache_valid_time: 86400
+        lock_timeout: 300
+      become: true
+
+    - name: Create the directory for the inputs
+      ansible.builtin.file:
+        path: "{{ remote }}"
+        state: directory
+        mode: "0755"
+
+    # The /./ tells rsync where the path to recreate on the VM starts.
+    - name: Copy the images' manifest, the images and the usability run
+      ansible.posix.synchronize:
+        src: "{{ repo }}/./{{ item }}"
+        dest: "{{ remote }}/"
+        rsync_opts: [--relative]
+      loop:
+        - "{{ frozen }}/manifest.json"
+        - "{{ frozen }}/images"
+        - "{{ usability_run }}"
+
+    - name: Copy the orientation run
+      ansible.posix.synchronize:
+        src: "{{ orientation_run }}/"
+        dest: "{{ remote }}/orientation-run/"
+
+    - name: Look for this commit's image
+      ansible.builtin.command: docker image inspect {{ image }}
+      become: true
+      register: existing_image
+      changed_when: false
+      failed_when: existing_image.rc not in [0, 1]
+
+    - name: Build the image
+      when: existing_image.rc == 1
+      block:
+        - name: Pack the commit # noqa: command-instead-of-module
+          ansible.builtin.command: >-
+            git -C {{ repo | quote }} archive --output /tmp/huginn-{{ revision }}.tar {{ revision }}
+          args:
+            creates: /tmp/huginn-{{ revision }}.tar
+          delegate_to: localhost
+
+        - name: Copy it
+          ansible.builtin.copy:
+            src: /tmp/huginn-{{ revision }}.tar
+            dest: "{{ remote }}/code.tar"
+            mode: "0644"
+
+        - name: Build (a few minutes)
+          ansible.builtin.shell: >-
+            docker build --build-arg DEPENDENCY_GROUPS=background
+            --build-arg CODE_REVISION={{ revision }} --tag {{ image }} - < {{ remote }}/code.tar
+          become: true
+          changed_when: true
+          async: 3600
+          poll: 10

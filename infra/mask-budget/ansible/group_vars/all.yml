@@ -1,0 +1,16 @@
+---
+# On this Mac
+repo: "{{ playbook_dir | dirname | dirname | dirname }}"
+revision: "{{ lookup('ansible.builtin.pipe', 'git -C ' ~ repo ~ ' rev-parse HEAD') }}"
+
+# Inputs, relative to the repository
+frozen: data/vehicles/background/eval-sets/20261205T102204.681083Z-40970787444d4281b6ab3655a04461ad
+usability_run: data/vehicles/usability/runs/20261206T132149.828929Z-109466d7a78f4074a95fd2bb7d9147bb
+# Absolute, as the usability run recorded it. The container mounts it at the same path.
+orientation_run: >-
+  {{ (lookup('ansible.builtin.file', repo ~ '/' ~ usability_run ~ '/config.json')
+      | from_json).orientation_run_path }}
+
+# On the VM
+remote: "{{ ansible_facts.user_dir }}/huginn"
+image: "huginn-mask:{{ revision }}"

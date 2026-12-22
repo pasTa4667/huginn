@@ -1,0 +1,102 @@
+# The VM for the mask latency budget
+
+A Zen 4 VM on AWS, used for an hour or two and then deleted. Terraform decides what
+exists, Ansible what happens on it. Why it's built this way: `tasks/plan.md`, "The VM as
+code".
+
+| Path | What it is |
+|---|---|
+| `aws.env` | where in 1Password the AWS key is; no values |
+| `iam-policy.json` | what that key may do |
+| `terraform/` | the VM, its disk, the firewall and the SSH key |
+| `ansible/setup.yml` | Docker, inputs, image; safe to repeat |
+| `ansible/budget.yml` | measures on every call and fetches the reports |
+
+**It costs money from `apply` until `destroy`,** busy or not: about $0.47 an hour. A
+forgotten VM deletes itself 3 hours after it starts.
+
+## Once
+
+1. **Tools:** Terraform 1.17 from HashiCorp, then
+   `uv tool install --with-executables-from ansible-core,ansible-lint ansible`. In the 1Password app: Settings → Developer →
+   Integrate with 1Password CLI.
+2. **Account:** on the Paid plan. In Billing → Budgets, a monthly budget of $5 with an
+   email alert.
+3. **vCPU quota:** region Frankfurt, Service Quotas → Amazon EC2 → "Running On-Demand
+   Standard … instances". `c7a.2xlarge` needs 8, `c7a.xlarge` 4, `t3.micro` 2.
+4. **User:** IAM → Policies → Create policy → JSON: paste `iam-policy.json`, name it
+   `huginn-budget`. IAM → Users → Create user `huginn-budget`, without console access,
+   with that policy attached. Then Security credentials → Create access key.
+5. **1Password:** in the vault `Employee`, an item `aws-huginn-budget` with two password
+   fields, `access key id` and `secret access key`. Copy the key from the AWS page straight
+   into them; don't download the CSV.
+6. **Check:** this names the user `huginn-budget`:
+
+   ```sh
+   op run --env-file=aws.env -- aws sts get-caller-identity
+   ```
+
+## Create the VM
+
+In `terraform/`. The first line lets only your current address use SSH.
+
+```sh
+export TF_VAR_ssh_cidr="$(curl -4fsS https://checkip.amazonaws.com)/32"
+terraform init                                                      # once
+op run --env-file=../aws.env -- terraform plan -out=vm.tfplan       # preview, changes nothing
+op run --env-file=../aws.env -- terraform apply vm.tfplan           # billing starts
+```
+
+- To try it for about a cent, add `-var instance_type=t3.micro` to `plan`.
+- With a quota of 4: `-var instance_type=c7a.xlarge`. Measures 1 and 4 threads only.
+- Log in: `ssh ubuntu@$(terraform output -raw public_ip)`. If your address changes, `plan`
+  and `apply` again.
+
+## Measure
+
+In `ansible/`, from a clean checkout. The comma matters: it makes this a list of hosts, not
+a file name.
+
+```sh
+HOST="$(terraform -chdir=../terraform output -raw public_ip),"
+ansible-playbook -i "$HOST" setup.yml
+ansible-playbook -i "$HOST" budget.yml -e designs=w16 \
+  -e reports=data/vehicles/mask/checks/vm-smoke                     # quick try
+ansible-playbook -i "$HOST" budget.yml                              # two full runs
+```
+
+The reports land in `data/vehicles/mask/budget/`. The summary must show no Zen 4 warning,
+and parity within tolerance. If the p95 of the two runs differs by more than 10%, run
+`budget.yml` again with `-e runs=1`.
+
+## Delete the VM
+
+In `terraform/`:
+
+```sh
+op run --env-file=../aws.env -- terraform plan -destroy -out=destroy.tfplan
+op run --env-file=../aws.env -- terraform apply destroy.tfplan      # billing stops
+```
+
+Both of these must print nothing, because the disk holds supplier images:
+
+```sh
+op run --env-file=../aws.env -- aws ec2 describe-instances --output text \
+  --filters Name=tag:Project,Values=huginn-mask-budget \
+    Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].InstanceId'
+op run --env-file=../aws.env -- aws ec2 describe-volumes --output text \
+  --query 'Volumes[].VolumeId'
+```
+
+Then set the access key to inactive in IAM until it's needed again, and remove
+`ansible/.known_hosts`.
+
+## Change it
+
+```sh
+(cd terraform && terraform fmt -check -recursive && terraform validate && terraform test)
+(cd ansible && ansible-lint)
+```
+
+`terraform test` fakes AWS, so it needs no account and costs nothing.
