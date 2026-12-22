@@ -826,7 +826,7 @@ days to lift.
       the intended account. Without `op run`, the key isn't available.
 - [x] The policy holds, checked with `aws ec2 run-instances --dry-run`: `c7a.2xlarge` in
       `eu-central-1` is allowed; another type and another region are refused.
-- [ ] The quota is at least 8 vCPUs (or 4, see above), the account is on the Paid plan,
+- [x] The quota is at least 8 vCPUs (or 4, see above), the account is on the Paid plan,
       and the $5 alert exists.
 
 Files written (2026-12-22): `aws.env`, `iam-policy.json` and the guide,
@@ -836,8 +836,8 @@ missing, Task 8c shows it.
 
 Checked on AWS (2026-12-22): the key belongs to `user/huginn-budget`; dry runs allow
 `t3.micro`, `c7a.xlarge` and `c7a.2xlarge` and refuse `m7a.large`; `us-east-1` and IAM are
-refused. The quota is 16 vCPUs, so the run uses `c7a.2xlarge`. Felix set the budget alert.
-**Pending:** confirmation that the account is on the Paid plan.
+refused. The quota is 16 vCPUs, so the run uses `c7a.2xlarge`. Felix set the budget alert
+and confirmed the Paid plan.
 
 **Verification:** the commands above, results recorded here without the account id.
 `git grep -nE 'AKIA[0-9A-Z]{16}'` finds nothing.
@@ -874,9 +874,9 @@ cent an hour) before the real machine.
   was reviewed.
 
 **Acceptance criteria:**
-- [ ] On a `t3.micro`: apply, log in over SSH, destroy. Afterwards no instance, volume,
+- [x] On a `t3.micro`: apply, log in over SSH, destroy. Afterwards no instance, volume,
       security group or key pair with the tag is left.
-- [ ] With `max_lifetime_minutes=5` and no destroy, the VM and its disk are gone by
+- [x] With `max_lifetime_minutes=5` and no destroy, the VM and its disk are gone by
       themselves, and `destroy` then still cleans up the rest.
 - [x] The secret key is in neither the state nor a saved plan (searched inside `op run`,
       printing only the number of matches).
@@ -895,7 +895,8 @@ Checked: running, `terminate` on shutdown, IMDSv2, a 30 GB encrypted and tagged 
 with the VM, SSH from one address, no volume left from the replaced VM. The secret key isn't
 in the state, its backup or the plan. With a 5-minute limit, the VM
 terminated itself (`Client.InstanceInitiatedShutdown`) and its disk went with it; no volumes
-or snapshots in the account. **Pending:** SSH login, and `destroy` for the rest.
+or snapshots in the account. Felix logged in over
+SSH and destroyed the rest; the state is empty.
 
 **Verification:** `terraform fmt -check` and `terraform validate`; the two `t3.micro` runs.
 Felix runs the `plan` / `apply` / `destroy` commands himself, to learn them.
