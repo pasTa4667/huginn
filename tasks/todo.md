@@ -829,6 +829,12 @@ days to lift.
 - [ ] The quota is at least 8 vCPUs (or 4, see above), the account is on the Paid plan,
       and the $5 alert exists.
 
+Files written (2026-12-22): `aws.env`, `iam-policy.json` and the guide,
+`infra/mask-budget/README.md`. The policy lists the actions Terraform should need instead
+of `ec2:*`, so buying reservations or changing a VM's type isn't allowed. If one is
+missing, Task 8c shows it. **Pending:** Felix's steps ("Once" in the guide), then the
+criteria above.
+
 **Verification:** the commands above, results recorded here without the account id.
 `git grep -nE 'AKIA[0-9A-Z]{16}'` finds nothing.
 
@@ -871,6 +877,14 @@ cent an hour) before the real machine.
 - [ ] The secret key is in neither the state nor a saved plan (searched inside `op run`,
       printing only the number of matches).
 
+Implemented (2026-12-22), not yet run on AWS. `terraform test` with a faked provider has 6
+cases, failing first: the VM and its disk are deleted on shutdown, the timer, SSH from one
+address only, IMDSv2, encryption, and refused values for the address, type and lifetime.
+Seven rules broken by hand, then restored: each fails a test. The same startup script on
+a local Ubuntu 24.04 machine armed the timer in `poweroff` mode, as the self-deletion needs.
+Terraform is HashiCorp's binary in `~/.local/bin` (checksum verified); Homebrew wanted
+newer Command Line Tools. **Pending:** the `t3.micro` runs, after Task 8b.
+
 **Verification:** `terraform fmt -check` and `terraform validate`; the two `t3.micro` runs.
 Felix runs the `plan` / `apply` / `destroy` commands himself, to learn them.
 
@@ -912,14 +926,28 @@ Task 8's pending x86 numbers.
 - [ ] After `destroy`, nothing with the tag is left on AWS, and the access key is
       deactivated until Task 15 needs it.
 
+Implemented and rehearsed (2026-12-22) on a local Ubuntu 24.04 amd64 machine (OrbStack,
+emulated), not yet on AWS:
+- `setup.yml` ran through, then twice more with `changed=0`; a dirty checkout is refused.
+- `budget.yml` fetched three reports with parity within tolerance and the expected
+  not-Zen-4 warning (`data/vehicles/mask/checks/task8d-rehearsal/`).
+- **Not covered:** building the image on the machine itself (disk space). The same command
+  was run on the Mac's Docker, and that image was loaded into the machine.
+- **Found by it:** `range` needs `| list` in this Ansible version. And no `async` for the
+  measurement, because its polling would run on the VM meanwhile.
+- `setup.yml` also stops Ubuntu's background updates, which could disturb the p95.
+- Threads follow the VM's vCPUs: 1, 4 and 8 on `c7a.2xlarge`, 1 and 4 on `c7a.xlarge`.
+
+**Pending:** the run on AWS, after Task 8c.
+
 **Verification:** standard checks; `ansible-playbook --syntax-check` and `ansible-lint`. On
 the `c7a` VM: `setup.yml` twice, a smoke run with `w16` only, then the real runs. The
 p95 table is recorded here and closes Task 8's **Pending**.
 
 **Dependencies:** Tasks 8, 8c
 
-**Files:** `infra/mask-budget/ansible/{setup,budget}.yml`,
-`infra/mask-budget/ansible/ansible.cfg`, `README.md`, `infra/mask-budget/README.md`
+**Files:** `infra/mask-budget/ansible/{setup,budget,run}.yml`,
+`infra/mask-budget/ansible/{ansible.cfg,group_vars/all.yml}`, `README.md`, `infra/mask-budget/README.md`
 
 **Scope:** Medium
 

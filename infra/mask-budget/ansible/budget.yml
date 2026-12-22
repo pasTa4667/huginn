@@ -13,6 +13,6 @@
   tasks:
     - name: Run the budget and fetch the reports
       ansible.builtin.include_tasks: run.yml
-      loop: "{{ range(1, runs | int + 1) }}"
+      loop: "{{ range(1, runs | int + 1) | list }}"
       loop_control:
         loop_var: run

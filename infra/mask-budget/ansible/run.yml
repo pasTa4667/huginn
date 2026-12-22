@@ -1,4 +1,5 @@
 ---
+# No async here: its polling would run on the VM during the measurement.
 - name: Measure run {{ run }}
   ansible.builtin.command:
     argv: "{{ docker + budget + (['--designs'] + designs.split(',') if designs else []) }}"
@@ -28,8 +29,6 @@
   become: true
   register: measured
   changed_when: true
-  async: 7200
-  poll: 15
 
 - name: Fetch the reports
   ansible.posix.synchronize:
@@ -39,4 +38,4 @@
 
 - name: Show where the report is
   ansible.builtin.debug:
-    var: measured.stdout_lines
+    msg: "{{ reports }}/{{ measured.stdout_lines | last | basename }}/summary.md"

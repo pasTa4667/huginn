@@ -614,48 +614,31 @@ uv run --group background huginn vehicles mask budget \
 ### Runbook: the budget on the x86 target
 
 The numbers that count come from a linux/amd64 container on our hosted Zen 4 VM,
-PyTorch CPU and ONNX Runtime CPU at 1, 4 and 8 threads. The image holds code only. Only
-the frozen set's manifest and 140 images (no references) and the model weights (the
-usability run and its orientation run) go to the VM. Nothing goes into `ac-mono` or
-`ac-mono-environment`.
+PyTorch CPU and ONNX Runtime CPU at 1 and 4 threads, and at 8 if the VM has 8 vCPUs. The
+image holds code only. Only the frozen set's manifest and 140 images (no references) and
+the model weights (the usability run and its orientation run) go to the VM, and they are
+deleted with it. Nothing goes into `ac-mono` or `ac-mono-environment`.
 
-1. **Start the VM:** a non-burstable instance of the EPYC 9554's generation (Zen 4), at
-   least 8 vCPUs, e.g. AWS `c7a.2xlarge` (`c7a.4xlarge` leaves headroom at 8 threads),
-   with Docker installed. It runs only while measuring.
-2. **Copy the code** from a clean checkout, and build the image there (native, a few
-   minutes):
+The VM is an AWS `c7a`, created by Terraform and set up by Ansible. It costs money until
+it's destroyed. Setup, options and the check for leftovers:
+[infra/mask-budget/README.md](infra/mask-budget/README.md). In short, from a clean
+checkout:
 
-   ```sh
-   test -z "$(git status --porcelain)" && REV=$(git rev-parse HEAD)
-   git archive HEAD | ssh vm 'rm -rf huginn && mkdir huginn && tar -x -C huginn'
-   ssh vm "cd huginn && docker build --build-arg DEPENDENCY_GROUPS=background \
-     --build-arg CODE_REVISION=$REV -t huginn-mask:$REV ."
-   ```
+```sh
+cd infra/mask-budget/terraform
+export TF_VAR_ssh_cidr="$(curl -4fsS https://checkip.amazonaws.com)/32"
+op run --env-file=../aws.env -- terraform plan -out=vm.tfplan
+op run --env-file=../aws.env -- terraform apply vm.tfplan
 
-3. **Copy the inputs:**
+cd ../ansible
+HOST="$(terraform -chdir=../terraform output -raw public_ip),"
+ansible-playbook -i "$HOST" setup.yml
+ansible-playbook -i "$HOST" budget.yml    # two runs; a third with -e runs=1
 
-   ```sh
-   FROZEN=data/vehicles/background/eval-sets/<frozen-id>
-   RUN=data/vehicles/usability/runs/<run-id>
-   ORIENT=$(jq -r .orientation_run_path $RUN/config.json)  # absolute, as recorded
-   rsync -aR $FROZEN/manifest.json $FROZEN/images $RUN vm:huginn/
-   rsync -a $ORIENT/ vm:huginn/orientation-run/
-   ```
-
-4. **Run,** twice; a third time if the p95 differs by more than 10%. The orientation
-   run is mounted at the path the usability run records:
-
-   ```sh
-   ssh vm "cd huginn && docker run --rm --user \$(id -u):\$(id -g) -e HOME=/tmp \
-     -v \$PWD/data:/app/data -v \$PWD/orientation-run:$ORIENT:ro \
-     huginn-mask:$REV huginn vehicles mask budget $FROZEN --usability-run $RUN \
-     --threads 1,4,8 --runtimes torch-cpu onnx-cpu"
-   ```
-
-   Check that the summary has no Zen 4 warning and that parity is within tolerance.
-5. **Copy the reports back:**
-   `rsync -a vm:huginn/data/vehicles/mask/budget/ data/vehicles/mask/budget/`.
-6. **Stop the VM** and delete its disk, so the images don't stay on it.
+cd ../terraform
+op run --env-file=../aws.env -- terraform plan -destroy -out=destroy.tfplan
+op run --env-file=../aws.env -- terraform apply destroy.tfplan
+```
 
 A smoke run on the Mac under emulation (`docker build --platform linux/amd64 …`, then
 the same `docker run --platform linux/amd64 …`) checks the image and the mounts. Its
