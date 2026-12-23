@@ -222,8 +222,8 @@ def test_prediction_answers_cutout_and_stage_times():
     assert result.usability["unusable_score"] == 0.5 and result.usability["threshold"] == 0.5
     assert set(result.usability["reason_scores"]) == set(usability_model.REASONS)
     assert result.alpha.size == (300, 160) and np.asarray(result.alpha).min() == 255
-    with Image.open(io.BytesIO(result.png)) as png:
-        assert png.format == "PNG" and png.mode == "RGBA" and png.size == (300, 160)
+    with Image.open(io.BytesIO(result.webp)) as webp:
+        assert webp.format == "WEBP" and webp.size == (300, 160)
     assert tuple(result.times_ms) == model.STAGES
     assert all(value >= 0 for value in result.times_ms.values())
     assert sum(result.times_ms.values()) == pytest.approx(result.total_ms, abs=1e-6)
@@ -236,18 +236,49 @@ def _png(image, **options) -> bytes:
     return buffer.getvalue()
 
 
-def test_cutout_png_uses_compression_level_one_and_stays_lossless():
-    raw = _bytes(_pattern(5, (400, 225)))  # at the size limit: not resized
-    result = model.predict(raw, lambda x, size: _outputs(), usability_threshold=0.5)
-    image = decode_full(raw)
+def _webp(image, **options) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="WEBP", **options)
+    return buffer.getvalue()
+
+
+LEFT, RIGHT, UNKNOWN = (2.0, 0.0), (0.0, 2.0), (0.0, 0.0)  # orientation logits
+
+
+def test_the_output_is_a_webp_at_quality_90_and_method_0():
+    image = _pattern(5, (400, 225))
+    result, _ = _predict_mask(image, _outputs()[2])
     expected = cutout(image, result.alpha)
-    assert model.PNG_COMPRESS_LEVEL == 1
-    assert result.png == _png(expected, compress_level=1)
-    assert result.png != _png(expected)  # not PIL's default (level 6)
-    with Image.open(io.BytesIO(result.png)) as png:
-        assert np.array_equal(np.asarray(png), np.asarray(expected))
-    # the background benchmark keeps PIL's default, comparable with its recorded baseline
+    assert result.webp == _webp(expected, quality=90, method=0)
+    assert result.webp != _webp(expected, quality=90)  # not libwebp's default method (4)
+    # the background benchmark keeps its PNG, comparable with its recorded baseline
     assert background.encode_png(expected) == _png(expected)
+
+
+def test_the_webp_keeps_the_alpha_exactly():
+    image = _pattern(5, (560, 280))
+    result, webp = _predict_mask(image, _box_mask(image.size, (40, 30, 110, 70)))
+    expected = np.asarray(cutout(image, result.alpha))[..., 3]
+    assert ((expected > 0) & (expected < 255)).any()  # soft edges
+    assert np.array_equal(np.asarray(webp)[..., 3], expected)
+
+
+@pytest.mark.parametrize(
+    ("logits", "label", "mirrored"),
+    [(LEFT, "left", True), (RIGHT, "right", False), (UNKNOWN, "unknown", False)],
+)
+@pytest.mark.parametrize("size", [None, 100])
+def test_only_vehicles_labelled_left_are_mirrored(logits, label, mirrored, size):
+    image = _pattern(9, (560, 280))
+    mask = _box_mask(image.size, (10, 30, 110, 70), (10, 10, 40, 40))  # not symmetric
+    result, webp = _predict_mask(image, mask, orientation=logits, width=size)
+    reference, plain = _predict_mask(image, mask, orientation=RIGHT, width=size)
+    assert result.orientation["label"] == label
+    alpha, straight = np.asarray(webp)[..., 3], np.asarray(plain)[..., 3]
+    assert not np.array_equal(straight, straight[:, ::-1])
+    assert np.array_equal(alpha, straight[:, ::-1] if mirrored else straight)
+    # the scored alpha stays as the source shows the vehicle
+    assert np.array_equal(np.asarray(result.alpha), np.asarray(reference.alpha))
 
 
 def _box_mask(size, *boxes) -> np.ndarray:
@@ -260,81 +291,96 @@ def _box_mask(size, *boxes) -> np.ndarray:
     return mask
 
 
-def _predict_mask(image: Image.Image, mask: np.ndarray):
-    """The timed path's prediction and decoded PNG for an image with known mask logits."""
-    orientation, usability, _ = _outputs()
+def _predict_mask(image: Image.Image, mask: np.ndarray, *, orientation=RIGHT, **size):
+    """The timed path's prediction and decoded WebP for an image with known mask logits; the
+    vehicle faces right unless ``orientation`` says otherwise, so nothing is mirrored."""
+    answers = _outputs(orientation)[:2]
     result = model.predict(
-        _bytes(image), lambda x, size: (orientation, usability, mask), usability_threshold=0.5
+        _bytes(image), lambda x, _: (*answers, mask), usability_threshold=0.5, **size
     )
-    with Image.open(io.BytesIO(result.png)) as png:
-        return result, png.convert("RGBA")
+    with Image.open(io.BytesIO(result.webp)) as webp:
+        return result, webp.convert("RGBA")
 
 
 @pytest.mark.parametrize(
-    ("size", "expected"),
+    ("source", "requested", "expected"),
     [
-        ((1000, 500), (400, 200)),
-        ((466, 810), (230, 400)),
-        ((401, 401), (400, 400)),
-        ((1000, 3), (400, 1)),
+        ((1000, 500), {"width": 400}, (400, 200)),
+        ((1000, 500), {"height": 400}, (800, 400)),
+        ((1000, 500), {"width": 400, "height": 400}, (400, 200)),
+        ((1000, 500), {"width": 400, "height": 100}, (200, 100)),
+        ((1000, 500), {}, (1000, 500)),
+        ((466, 810), {"width": 400, "height": 400}, (230, 400)),
+        ((401, 401), {"width": 400, "height": 400}, (400, 400)),
+        ((1000, 3), {"width": 400}, (400, 1)),
+        ((300, 160), {"width": 300, "height": 160}, (300, 160)),
+        ((300, 160), {"width": 600}, (300, 160)),  # never enlarged
+        ((300, 160), {"width": 600, "height": 80}, (150, 80)),
     ],
 )
-def test_large_cutouts_shrink_to_400_px_on_the_longer_side(size, expected):
-    result, png = _predict_mask(_pattern(6, size), _outputs()[2])
-    assert model.MAX_CUTOUT == 400
-    assert png.size == expected
-    assert result.alpha.size == size  # scored at the source size
+def test_the_output_fits_the_requested_size(source, requested, expected):
+    result, webp = _predict_mask(_pattern(6, source), _outputs()[2], **requested)
+    assert webp.size == expected
+    assert result.alpha.size == source  # scored at the source size
+
+
+@pytest.mark.parametrize("requested", [{"width": 0}, {"height": -1}, {"width": 400, "height": 0}])
+def test_a_requested_size_below_one_pixel_is_refused(requested):
+    with pytest.raises(ValueError, match="at least 1 px"):
+        _predict_mask(_pattern(6), _outputs()[2], **requested)
+
+
+def test_a_source_wider_than_webp_allows_shrinks_to_its_limit():
+    _, webp = _predict_mask(Image.new("RGB", (17000, 200), "red"), _outputs()[2])
+    assert webp.size == (16383, 193)
 
 
 def test_a_sliver_left_by_the_original_alpha_keeps_one_pixel_of_width():
     image = Image.new("RGBA", (300, 1000), (200, 0, 0, 0))
     ImageDraw.Draw(image).line((150, 0, 150, 999), fill=(200, 0, 0, 255))
-    _, png = _predict_mask(image, _outputs()[2])
-    assert png.size == (1, 400)  # 0.4 px wide by the ratio
+    _, webp = _predict_mask(image, _outputs()[2], height=400)
+    assert webp.size == (1, 400)  # 0.4 px wide by the ratio
 
 
-@pytest.mark.parametrize("size", [(400, 225), (225, 400), (120, 60)])
-def test_cutouts_within_the_limit_are_never_resized(size):
-    image = _pattern(7, size)
-    result, png = _predict_mask(image, _outputs()[2])
-    assert np.array_equal(np.asarray(png), np.asarray(cutout(image, result.alpha)))
-    assert png.size == size
-
-
-def test_the_limit_applies_to_the_cropped_vehicle_not_the_source():
+def test_the_size_applies_to_the_cropped_vehicle_not_the_source():
     image = _pattern(8, (1120, 560))  # 5 source pixels per mask pixel
-    result, png = _predict_mask(image, _box_mask(image.size, (40, 30, 110, 70)))
-    assert 350 <= png.width <= 360  # 70 mask pixels plus the soft edge
-    assert np.array_equal(np.asarray(png), np.asarray(cutout(image, result.alpha)))
+    result, webp = _predict_mask(image, _box_mask(image.size, (40, 30, 110, 70)), width=400)
+    assert 350 <= webp.width <= 360  # 70 mask pixels plus the soft edge
+    assert webp.size == cutout(image, result.alpha).size
 
 
-def test_shrinking_bleeds_no_background_colour_into_the_edge():
+@pytest.mark.parametrize("width", [400, None])
+def test_no_background_colour_bleeds_into_the_edge(width):
     image = Image.new("RGB", (1120, 560), (0, 0, 255))
     draw = ImageDraw.Draw(image)
     body, cabin = (21, 51, 203, 89), (61, 21, 163, 60)  # mask pixels, 5 source pixels each
     for x0, y0, x1, y1 in (body, cabin):  # blue starts where the soft edge reaches alpha 0
         box = (5 * x0 - 3, 5 * y0 - 3, 5 * x1 + 2, 5 * y1 + 2)
         draw.rectangle(box, fill=(200, 0, 0))
-    result, png = _predict_mask(image, _box_mask(image.size, body, cabin))
+    result, webp = _predict_mask(image, _box_mask(image.size, body, cabin), width=width)
     full = np.asarray(cutout(image, result.alpha))
     assert full[..., 2][full[..., 3] > 0].max() == 0 and full[..., 2].max() == 255
-    small = np.asarray(png)
-    assert max(png.size) == 400
-    assert small[..., 2][small[..., 3] > 0].max() == 0
-    assert small[..., 3].max() == 255 and small[..., 3].min() == 0
+    output = np.asarray(webp)
+    assert webp.width == (width or full.shape[1])
+    # lossy: black instead of blue may still grey the faintest edge pixels
+    _, green, blue, alpha = np.moveaxis(output.astype(int), -1, 0)
+    assert (blue - green)[alpha > 0].max() <= 10  # 64 with the blue left under alpha 0
+    assert (blue * alpha / 255).max() <= 5  # as seen on a dark page; 14 with the blue left
+    assert output[..., 3].max() == 255 and output[..., 3].min() == 0
 
 
-def test_original_alpha_bounds_the_mask_and_an_empty_mask_has_no_png():
+def test_original_alpha_bounds_the_mask_and_an_empty_mask_has_no_output():
     raw = _encoded("rgba")
     result = model.predict(raw, lambda x, size: _outputs(), usability_threshold=0.9)
     original = decode_full(raw).getchannel("A")
     assert np.array_equal(np.asarray(result.alpha), np.asarray(original))
     assert result.usability["decision"] == "usable"
     left, top, right, bottom = original.getbbox()
-    with Image.open(io.BytesIO(result.png)) as png:
-        assert png.size == (right - left, bottom - top)
+    with Image.open(io.BytesIO(result.webp)) as webp:
+        assert webp.size == (right - left, bottom - top)
+        assert webp.mode == "RGBA"
     empty = model.predict(raw, lambda x, size: _outputs(mask=-10.0), usability_threshold=0.9)
-    assert empty.empty and empty.png is None
+    assert empty.empty and empty.webp is None
     assert np.asarray(empty.alpha).max() == 0
     assert tuple(empty.times_ms) == model.STAGES
 
@@ -452,6 +498,19 @@ def test_a_halo_within_the_band_leaks_but_not_beyond_it():
         assert row["leakage"] > 0.005 and row["edge_leakage"] == 0
     for row in _evaluate(halo=4).images:
         assert row["edge_leakage"] > 0
+
+
+def test_the_report_times_the_same_size_as_the_budget(monkeypatch):
+    requested = []
+    real = model.predict
+
+    def spy(*args, width, height, **kwargs):
+        requested.append((width, height))
+        return real(*args, width=width, height=height, **kwargs)
+
+    monkeypatch.setattr(model, "predict", spy)
+    _evaluate(warmup=1)
+    assert requested == [(400, 400)] * 6
 
 
 def test_warm_up_calls_are_not_timed_or_scored():
@@ -1365,7 +1424,7 @@ def test_budget_times_every_pair_per_stage(tmp_path):
     ]
     assert report["designs"] == {"w16": 17_905, "w32e": 41_313}
     assert report["frozen_set"]["count"] == 5 and report["warmup"] == 3
-    assert report["max_cutout_px"] == model.MAX_CUTOUT
+    assert report["output"] == {"format": "WebP", "quality": 90, "method": 0, "max_side_px": 400}
     for run in report["runs"]:
         assert run["status"] == "ok" and run["isolated"] is False
         assert [row["name"] for row in run["images"]] == [item.name for item in _items()]
@@ -1380,7 +1439,7 @@ def test_budget_times_every_pair_per_stage(tmp_path):
         assert run["within_30_ms"] is True and run["within_15_ms"] is True
     summary = (destination / "summary.md").read_text(encoding="utf-8")
     assert "w32e" in summary and "onnx-cpu" in summary and "p95" in summary
-    assert "at most 400 px on the longer side" in summary
+    assert "WebP (quality 90, method 0), at most 400 px on the longer side" in summary
     assert "cpu" in report["environment"] and "code_revision" in report
 
 
@@ -1393,6 +1452,30 @@ def test_pairs_are_marked_within_30_and_15_ms_at_p95(tmp_path, p95, within_30, w
         "within_30_ms": within_30,
         "within_15_ms": within_15,
     }
+
+
+@pytest.mark.parametrize("size", [None, 200])
+def test_the_budget_times_the_requested_size_and_names_it(tmp_path, monkeypatch, size):
+    requested = []
+    real = mask_runtime.predict
+
+    def spy(*args, width, height, **kwargs):
+        requested.append((width, height))
+        return real(*args, width=width, height=height, **kwargs)
+
+    monkeypatch.setattr(mask_runtime, "predict", spy)
+    options = {} if size is None else {"size": size}
+    destination = _budget(tmp_path, designs=["w16"], runtimes=["torch-cpu"], threads=[1], **options)
+    size = size or 400
+    assert requested == [(size, size)] * 8  # 3 warm-up images and 5 timed ones
+    assert _strict_json(destination / "report.json")["output"]["max_side_px"] == size
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert f"at most {size} px on the longer side" in summary
+
+
+def test_a_budget_size_below_one_pixel_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="size"):
+        _budget(tmp_path, size=0)
 
 
 def test_slow_stages_fail_the_marks(tmp_path):
@@ -1576,8 +1659,10 @@ def test_budget_command_passes_designs_runtimes_and_threads(tmp_path, monkeypatc
     assert seen["run"] == "run" and seen["frozen"] == "frozen"
     assert seen["threads"] == [1, 4, 8] and seen["usability_threshold"] == 0.25
     assert seen["designs"] == ["w16", "w64e"] and seen["runtimes"] == ["torch-cpu", "onnx-cpu"]
-    assert seen["context"] == {"usability_run": "run"}
+    assert seen["context"] == {"usability_run": "run"} and seen["size"] == 400
     assert "budget report:" in capsys.readouterr().out
+    assert main([*args, "--size", "200"]) == 0 and seen["size"] == 200
+    capsys.readouterr()
     assert main([*args, "--runtimes", "tensorrt"]) == 1
     assert "unknown mask runtime" in capsys.readouterr().err
 

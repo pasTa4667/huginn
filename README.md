@@ -580,14 +580,14 @@ are read by the next steps.
 
 Before any training, the frozen encoder and heads from a usability run, with each
 untrained decoder design (seed 0), go through the one timed path on a frozen set's
-images: decode, preprocess, forward, mask, PNG encode. Images only: references are
+images: decode, preprocess, forward, mask, WebP encode. Images only: references are
 never opened and nothing is scored.
 
 ```sh
 uv run --group background huginn vehicles mask budget \
   data/vehicles/background/eval-sets/<frozen-id> \
   --usability-run data/vehicles/usability/runs/<run-id> --threads 1,4,8 \
-  [--designs w16 w32e …] [--runtimes torch-cpu onnx-cpu …]
+  [--size 400] [--designs w16 w32e …] [--runtimes torch-cpu onnx-cpu …]
 ```
 
 - **Runtimes:** `torch-cpu`, `torch-mps`, `onnx-cpu`, `onnx-coreml` and
@@ -599,10 +599,13 @@ uv run --group background huginn vehicles mask budget \
   CoreML has no thread setting, only compute units. 3 warm-up images, then one timed
   call per image. A pair that fails, crashes or gives no result within `--timeout`
   (900 s) is recorded and the rest still run.
-- **Cutout size:** the PNG is at most 400 px on the longer side (`mask_model.MAX_CUTOUT`,
-  `max_cutout_px` in the report): it's displayed at up to 200×200 px, and twice that stays
-  sharp on high-resolution screens. The vehicle is cropped first; smaller cutouts are never
-  enlarged. Shrinking is timed with `encode`. The scored alpha stays at the source size.
+- **Output:** the finished image, as the CDN will cache it: a WebP with transparency
+  (quality 90, `method 0`), at most `--size` px on the longer side (default 400; `output` in
+  the report). It's displayed at up to 200×200 px, and twice that stays sharp on
+  high-resolution screens. The vehicle is cropped first, then shrunk but never enlarged, and
+  mirrored if it's labelled `left`. All of that is timed as `encode`. `mask_model.predict`
+  takes a width, a height, both or neither. The scored alpha stays at the source size and
+  is never mirrored.
 - **Parity:** after timing, every measured runtime but `torch-cpu` runs the frozen set's
   model inputs next to `torch-cpu`, in its own process: the largest difference per
   output, and whether every image is within the runtime's tolerance (1e-4 for f32).

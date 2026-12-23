@@ -676,6 +676,7 @@ def _mask_budget(args: argparse.Namespace) -> int:
                 designs=designs,
                 runtimes=runtimes,
                 threads=args.threads,
+                size=args.size,
                 output_root=args.output_root,
                 timeout=args.timeout,
                 context=context,
@@ -698,7 +699,7 @@ def _add_mask_commands(vehicles) -> None:
         description=(
             "Each pair runs in a fresh process with explicit thread limits: 3 warm-up "
             "images, then one timed call per image through the timed path (decode, "
-            "preprocess, forward, mask, PNG encode). Images only; nothing is scored. "
+            "preprocess, forward, mask, WebP encode). Images only; nothing is scored. "
             "Unavailable runtimes and failed pairs are recorded; the others still run."
         ),
     )
@@ -707,6 +708,9 @@ def _add_mask_commands(vehicles) -> None:
     budget.add_argument("--threads", type=_thread_counts, default=[1, 4, 8], help="e.g. 1,4,8")
     budget.add_argument("--designs", nargs="+", help="default: all six")
     budget.add_argument("--runtimes", nargs="+", help="default: all ten; missing ones recorded")
+    budget.add_argument(
+        "--size", type=int, default=400, help="longer side of the output in px (default 400)"
+    )
     budget.add_argument("--timeout", type=float, default=900.0, help="seconds per pair")
     budget.add_argument("--export-cache", default="data/vehicles/mask/exports")
     budget.add_argument("--output-root", default="data/vehicles/mask/budget")

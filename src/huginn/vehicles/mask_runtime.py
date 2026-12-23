@@ -32,9 +32,10 @@ from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
 from .mask_model import (
     DESIGNS,
     INPUT,
-    MAX_CUTOUT,
     MAX_P95_MS,
+    MEASURED_SIZE,
     STAGES,
+    WEBP,
     Forward,
     VehicleModel,
     decoder,
@@ -357,19 +358,27 @@ def measure(
     threads: int,
     usability_threshold: float,
     warmup: int,
+    size: int,
     clock=perf_counter,
 ) -> dict:
     """One (design, runtime, threads) pair: build, ``warmup`` untimed images, then one timed
-    call per image through ``predict``. Nothing is scored."""
+    call per image through ``predict``, with outputs of at most ``size`` px on the longer
+    side. Nothing is scored."""
+    options = {
+        "usability_threshold": usability_threshold,
+        "width": size,
+        "height": size,
+        "clock": clock,
+    }
     raws = [(frozen / "images" / image).read_bytes() for image in names]
     started = clock()
     forward = factory(design, name, threads)
     for raw in raws[:warmup]:
-        predict(raw, forward, usability_threshold=usability_threshold, clock=clock)
+        predict(raw, forward, **options)
     setup_s = clock() - started
     rows = []
     for image, raw in zip(names, raws, strict=True):
-        result = predict(raw, forward, usability_threshold=usability_threshold, clock=clock)
+        result = predict(raw, forward, **options)
         rows.append(
             {
                 "name": image,
@@ -605,6 +614,7 @@ def budget(
     designs=tuple(DESIGNS),
     runtimes=tuple(RUNTIMES),
     threads=(1, 4, 8),
+    size: int = MEASURED_SIZE,
     output_root: str | Path = BUDGET_ROOT,
     isolate: bool = True,
     clock=perf_counter,
@@ -614,7 +624,8 @@ def budget(
     log=None,
 ) -> Path:
     """Every design × runtime × thread count through the timed path on a frozen set's
-    images; ``report.json`` and ``summary.md`` published under a new id.
+    images, with outputs of at most ``size`` px on the longer side; ``report.json`` and
+    ``summary.md`` published under a new id.
 
     ``factory(design, runtime, threads)`` returns a ``Forward``; ``factory.unavailable``
     says why a runtime can't run here. Each pair runs in a fresh spawned process unless
@@ -632,6 +643,8 @@ def budget(
             raise ValueError(f"unknown mask design {design!r}; known: {', '.join(DESIGNS)}")
     if not (designs and runtimes and threads) or min(threads) < 1:
         raise ValueError("need at least one design, one runtime and thread counts >= 1")
+    if size < 1:
+        raise ValueError(f"the output size must be at least 1 px: {size}")
     frozen = _safe_absolute(frozen)
     manifest, names = frozen_images(frozen)
     parameters = parameter_counts()
@@ -673,6 +686,7 @@ def budget(
                     "threads": count,
                     "usability_threshold": usability_threshold,
                     "warmup": warmup,
+                    "size": size,
                 }
                 try:
                     result = _isolated(task, timeout) if isolate else measure(**task, clock=clock)
@@ -712,9 +726,9 @@ def budget(
         "threads": threads,
         "warmup": warmup,
         "timeout_s": timeout,
-        "max_cutout_px": MAX_CUTOUT,
+        "output": {"format": "WebP", **WEBP, "max_side_px": size},
         "rule": (
-            f"p95 end to end (decode, preprocess, forward, mask, PNG encode) <= "
+            f"p95 end to end (decode, preprocess, forward, mask, WebP encode) <= "
             f"{MAX_P95_MS:.0f} ms; <= {TARGET_P95_MS:.0f} ms marked for vision"
         ),
         "within": {
@@ -742,9 +756,10 @@ def budget(
         "warnings": [cpu["warning"]] if cpu["warning"] else [],
         "environment": _budget_environment(),
         "caveat": (
-            "Untrained decoders: the mask is ~0.5 everywhere, so the cutout is the whole "
-            f"image, shrunk to at most {MAX_CUTOUT} px on the longer side, and PNG encoding "
-            "is at its largest. Thread limits apply to torch "
+            "Untrained decoders: the mask is ~0.5 everywhere, so the output is the whole "
+            f"image as a WebP (quality {WEBP['quality']}, method {WEBP['method']}), at most "
+            f"{size} px on the longer side, and encoding is at its largest. Vehicles labelled "
+            "left are mirrored. Thread limits apply to torch "
             "(preprocessing and the mask included) and ONNX Runtime; CoreML has none."
         ),
         **_code_provenance(),

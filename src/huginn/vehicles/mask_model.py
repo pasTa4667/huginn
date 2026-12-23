@@ -6,7 +6,7 @@ decoder reads ``layer1``–``layer4`` (56×56 down to 7×7) top-down, FPN-style;
 an edge path also read the 224 input. Only the decoder is ever trained: the encoder and
 both existing heads stay in eval mode without gradients, even in ``train()``.
 
-``predict`` is the one timed path from encoded bytes to the answers and the cutout PNG,
+``predict`` is the one timed path from encoded bytes to the answers and the finished WebP,
 shared by the latency budget, validation and the test. Its forward step is a pluggable
 callable on numpy arrays, so PyTorch, ONNX Runtime and CoreML time the same work.
 
@@ -16,6 +16,7 @@ benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
 """
 
 import copy
+import io
 import math
 import tempfile
 from collections.abc import Callable, Iterable
@@ -36,7 +37,6 @@ from .background import (
     combine_alpha,
     cutout,
     decode_full,
-    encode_png,
     flatten_on_white,
 )
 from .background_eval import (
@@ -154,12 +154,13 @@ class VehicleModel(nn.Module):
 # --- timed path ------------------------------------------------------------------------
 
 INPUT = 224  # the classifier's v1 square input; the mask comes out at the same size
-# Lossless either way. On 400 teacher cutouts, level 1 cut the encode p95 from 14.4 to
-# 5.6 ms for files 40% larger than PIL's default (6). A faster encoder comes later.
-PNG_COMPRESS_LEVEL = 1
-# Longer side of the delivered cutout, in px. It's displayed at up to 200×200 px; twice
-# that stays sharp on high-resolution screens. Smaller cutouts are never enlarged.
-MAX_CUTOUT = 400
+# Quality as in PHP's renderer. Method 0 is 3–5× faster than libwebp's default (4) for files
+# 7–9% larger. The alpha channel is lossless.
+WEBP = {"quality": 90, "method": 0}
+WEBP_MAX_SIDE = 16383  # px, the format's limit
+# Longer side the latency bar is measured at, in px. The image is displayed at up to
+# 200×200 px; twice that stays sharp on high-resolution screens.
+MEASURED_SIZE = 400
 STAGES = ("decode", "preprocess", "forward", "mask", "encode")
 # (1, 3, 224, 224) float32 input, (1, 2) int64 source size → orientation logits (1, 2),
 # usability logits (1, 6) and mask logits (1, 1, 224, 224), all numpy
@@ -204,33 +205,46 @@ def mask_alpha(logits: np.ndarray, size: tuple[int, int]) -> Image.Image:
     return Image.fromarray(np.rint(resized * 255).clip(0, 255).astype(np.uint8))
 
 
-def limit_size(image: Image.Image) -> Image.Image:
-    """An RGBA cutout with at most ``MAX_CUTOUT`` px on the longer side; smaller ones as is.
+def fit(image: Image.Image, width: int | None = None, height: int | None = None) -> Image.Image:
+    """An RGBA cutout shrunk to fit ``width`` × ``height`` (None: no limit but WebP's own);
+    never enlarged. Colours under alpha 0 come out black.
 
-    Pillow resizes RGBA with premultiplied alpha, so colours hidden by the mask don't bleed
-    into the edge. Hamming takes as long as bilinear and is sharper, without ringing.
+    WebP's lossy colours would carry hidden ones into the visible edge. Pillow resizes RGBA
+    with premultiplied alpha, so only an image that isn't resized needs them cleared.
+    Hamming takes as long as bilinear and is sharper, without ringing.
     """
-    longest = max(image.size)
-    if longest <= MAX_CUTOUT:
-        return image
-    width, height = (max(1, round(side * MAX_CUTOUT / longest)) for side in image.size)
-    return image.resize((width, height), Image.Resampling.HAMMING)
+    limits = (min(limit or WEBP_MAX_SIDE, WEBP_MAX_SIDE) for limit in (width, height))
+    limit, side = min(zip(limits, image.size, strict=True), key=lambda pair: pair[0] / pair[1])
+    if limit < side:
+        size = tuple(max(1, round(length * limit / side)) for length in image.size)
+        return image.resize(size, Image.Resampling.HAMMING)
+    hidden = image.getchannel("A").point([255] + [0] * 255)
+    image = image.copy()
+    image.paste((0, 0, 0, 0), mask=hidden)
+    return image
+
+
+def encode_webp(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="WEBP", **WEBP)
+    return buffer.getvalue()
 
 
 @dataclass(frozen=True)
 class Prediction:
-    """Answers, cutout and per-stage times of one image; ``png`` is None for empty masks."""
+    """Answers, output and per-stage times of one image; ``webp`` is None for empty masks."""
 
     orientation: dict  # label, reason, scores: as `vehicles predict`
     usability: dict  # decision, unusable_score, threshold, reason_scores
-    png: bytes | None  # at most MAX_CUTOUT px on the longer side
-    alpha: Image.Image  # L, at the source size, after min with the original alpha; scored
+    webp: bytes | None  # the cropped vehicle in the requested size, facing right if known
+    # L, at the source size and never mirrored, after min with the original alpha; scored
+    alpha: Image.Image
     times_ms: dict[str, float]  # per STAGES; they sum to total_ms
     total_ms: float
 
     @property
     def empty(self) -> bool:
-        return self.png is None
+        return self.webp is None
 
 
 def _answers(orientation: np.ndarray, usability: np.ndarray, threshold: float) -> tuple:
@@ -252,15 +266,27 @@ def _answers(orientation: np.ndarray, usability: np.ndarray, threshold: float) -
 
 
 def predict(
-    raw: bytes, forward: Forward, *, usability_threshold: float, clock=perf_counter
+    raw: bytes,
+    forward: Forward,
+    *,
+    usability_threshold: float,
+    width: int | None = None,
+    height: int | None = None,
+    clock=perf_counter,
 ) -> Prediction:
-    """Encoded bytes → answers with the existing thresholds, cutout PNG and stage times.
+    """Encoded bytes → answers with the existing thresholds, finished WebP and stage times.
+
+    The WebP shows the vehicle on transparency, shrunk to fit ``width`` × ``height`` (either
+    or both optional) and never enlarged. Unusable images are rendered too; the caller
+    decides what to do with them.
 
     decode: one full decode (EXIF applied, RGBA); preprocess: the classifier's v1 input
     from that decode; forward: the runtime call only; mask: decisions, alpha cropped from
     the padding, resized to the source and ``min``-ed with the original alpha; encode:
-    crop to the visible alpha, shrink to ``MAX_CUTOUT`` and PNG at ``PNG_COMPRESS_LEVEL``.
+    crop to the visible alpha, shrink, mirror a vehicle labelled ``left``, and WebP.
     """
+    if any(side is not None and side < 1 for side in (width, height)):
+        raise ValueError(f"the requested size must be at least 1 px: {width} × {height}")
     marks = [clock()]
     image = decode_full(raw)
     marks.append(clock())
@@ -272,13 +298,16 @@ def predict(
     alpha = combine_alpha(mask_alpha(mask[0, 0], image.size), image)
     marks.append(clock())
     try:
-        png = encode_png(limit_size(cutout(image, alpha)), PNG_COMPRESS_LEVEL)
+        output = fit(cutout(image, alpha), width, height)
+        if answers[0]["label"] == "left":
+            output = ImageOps.mirror(output)
+        webp = encode_webp(output)
     except EmptyMaskError:
-        png = None
+        webp = None
     marks.append(clock())
     steps = zip(STAGES, zip(marks, marks[1:], strict=False), strict=True)
     times = {stage: (end - start) * 1000 for stage, (start, end) in steps}
-    return Prediction(*answers, png, alpha, times, (marks[-1] - marks[0]) * 1000)
+    return Prediction(*answers, webp, alpha, times, (marks[-1] - marks[0]) * 1000)
 
 
 def torch_forward(model: VehicleModel, device: str = "cpu") -> Forward:
@@ -301,7 +330,7 @@ def torch_forward(model: VehicleModel, device: str = "cpu") -> Forward:
 
 # --- scored report ---------------------------------------------------------------------
 
-MAX_P95_MS = 30.0  # end to end, PNG encoding included
+MAX_P95_MS = 30.0  # end to end, WebP encoding at MEASURED_SIZE included
 SHEET_IMAGES = 20  # worst images on dark/light sheets
 LATENCY_KEYS = (*STAGES, "total")
 
@@ -335,6 +364,7 @@ def evaluate_items(
     warmup: int = WARMUP,
 ) -> Evaluation:
     """Timed path over every item after ``warmup`` untimed calls; scored like a candidate.
+    The output is at most ``MEASURED_SIZE`` px on the longer side, as in the budget.
 
     Each row has the background metrics (IoU, MAE, leakage, leakage beyond the 3 px band),
     the group (``categorize``, ``tags_for``), the decisions and the per-stage times.
@@ -342,11 +372,17 @@ def evaluate_items(
     items = list(items)
     if not items:
         raise ValueError("no items to evaluate")
+    options = {
+        "usability_threshold": usability_threshold,
+        "width": MEASURED_SIZE,
+        "height": MEASURED_SIZE,
+        "clock": clock,
+    }
     for item in items[:warmup]:
-        predict(item.raw, forward, usability_threshold=usability_threshold, clock=clock)
+        predict(item.raw, forward, **options)
     images, kept = [], []
     for item in items:
-        result = predict(item.raw, forward, usability_threshold=usability_threshold, clock=clock)
+        result = predict(item.raw, forward, **options)
         image = decode_full(item.raw)  # outside the timed path
         alpha, reference = np.asarray(result.alpha), np.asarray(item.reference.convert("L"))
         row = {
