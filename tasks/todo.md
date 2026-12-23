@@ -1206,7 +1206,7 @@ At 200 px (`w16`, `onnx-cpu`, one run) encode is 2.1 / 3.0 / 11.2.
 **For Felix to look at:** ten vehicles from the teacher run (not the frozen set) with the
 teacher's mask at 224 px, in `data/vehicles/mask/checks/task8f/sheet/`: `outputs-200px.png`,
 `outputs-400px.png`, and `edges-4x.png` with the roof edge enlarged. I see no difference between
-the PNG, `method 0` and the default method.
+the PNG, `method 0` and the default method. Reviewed by Felix (2026-12-23): fine.
 
 **Verification:** standard checks. A budget on the Mac before and after, and a sheet of ten
 cutouts for Felix to look at: today's PNG, `method 0` and the default method, on light and
