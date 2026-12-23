@@ -1150,13 +1150,61 @@ here. A PNG is slightly quicker to make than the WebP, but about 4 times as larg
 visitor.
 
 **Acceptance criteria:**
-- [ ] The output is a WebP with transparency that fits the requested size, with one side,
+- [x] The output is a WebP with transparency that fits the requested size, with one side,
       both or neither given. The aspect ratio is kept to within a pixel, and nothing is
       enlarged.
-- [ ] Only vehicles labelled `left` are mirrored, and the scored alpha never is.
-- [ ] Orientation, usability and the scored alpha are identical to before on the frozen
+- [x] Only vehicles labelled `left` are mirrored, and the scored alpha never is.
+- [x] Orientation, usability and the scored alpha are identical to before on the frozen
       set's 140 images.
-- [ ] A red car on a blue background has no blue fringe in the decoded WebP, shrunk or not.
+- [x] A red car on a blue background has no blue fringe in the decoded WebP, shrunk or not.
+
+Implemented. `mask_model.fit` shrinks to the requested size, `encode_webp` writes the WebP, and
+`Prediction.webp` replaces `png`. The budget report has `output` (format, quality, method,
+`max_side_px`) instead of `max_cutout_px`. Choices to review:
+- **Not in the plan: colours under alpha 0 are set to black** when a cutout isn't shrunk.
+  WebP's lossy colours carried them into the visible edge: on the red car, blue reached 71 of
+  255 where the source has 0. Shrunk cutouts don't have the problem, because Pillow's resize
+  already clears them. It costs about 0.1 ms. What's left is a faint grey on almost
+  transparent pixels.
+- **Without a requested size,** the output is still limited to 16383 px, WebP's maximum. A
+  requested side below 1 px is refused.
+- **The scored report** (`evaluate_items`) also renders at 400 px, so its p95 means the same
+  as the budget's.
+- **Opaque cutouts:** libwebp leaves out the alpha channel if every pixel is opaque.
+- **Mirroring flips text** on plates and doors too, as in the renderer.
+
+Tests: 35 cases failed before the change, all pass after. Checked by hand, then reverted; each
+fails a test: hidden colours kept, colours not premultiplied, small images enlarged, the height
+ignored, a side rounded to 0, no WebP limit, `right` or `unknown` mirrored, the scored alpha
+mirrored, the default method, the report at full size.
+
+**The frozen set is missing on this Mac.** `data/vehicles/background/` is gone; `data/vehicles/`
+last changed on 2026-12-23 at 10:25. No copy turned up in the home directory, and there's no
+Time Machine backup. For the checks below its 140 images were rebuilt in a scratch folder from
+the source snapshot, each matched by the SHA-256 prefix in its name and by its dimensions. The
+references and the manifest were not rebuilt.
+
+**Before and after on those 140 images** (`w32e`, ONNX Runtime CPU; once with the model's mask,
+once with random smooth masks): orientation, usability and alpha identical for 140 of 140.
+Every output has the same dimensions as the PNG before; 30 are shrunk, at most 0.49 px off the
+exact ratio. 44 are labelled `left`. All outputs together: 11.9 MiB as PNG, 3.1 MiB as WebP.
+
+**Budget on the Mac,** alternating before/after, twice each (`onnx-cpu` and `torch-cpu`,
+4 threads, all designs, 400 px; `data/vehicles/mask/checks/task8f/`). On battery with other
+apps open, so not an official measurement. Median of the 24 calls per image, in ms:
+
+| | encode p50 / p95 / max | all but forward p50 / p95 / max |
+|---|---:|---:|
+| before (PNG) | 0.9 / 4.1 / 15.8 | 2.6 / 10.3 / 102.7 |
+| after (WebP) | 2.4 / 6.9 / 17.7 | 4.0 / 12.6 / 100.5 |
+
+So the WebP costs 2.8 ms more at p95 here, in line with the 4 ms assumed for the VM in Task 8g.
+At 200 px (`w16`, `onnx-cpu`, one run) encode is 2.1 / 3.0 / 11.2.
+
+**For Felix to look at:** ten vehicles from the teacher run (not the frozen set) with the
+teacher's mask at 224 px, in `data/vehicles/mask/checks/task8f/sheet/`: `outputs-200px.png`,
+`outputs-400px.png`, and `edges-4x.png` with the roof edge enlarged. I see no difference between
+the PNG, `method 0` and the default method.
 
 **Verification:** standard checks. A budget on the Mac before and after, and a sheet of ten
 cutouts for Felix to look at: today's PNG, `method 0` and the default method, on light and
@@ -1190,7 +1238,8 @@ encoding, decoding.
 
 **Verification:** as in Task 8d.
 
-**Dependencies:** Task 8f
+**Dependencies:** Task 8f, and the frozen set back on this Mac (missing, see Task 8f): the
+playbook copies its manifest and images to the VM.
 
 **Files:** `infra/mask-budget/ansible/budget.yml` if it needs the size; the results go into
 this file.
