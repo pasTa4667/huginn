@@ -1178,11 +1178,13 @@ fails a test: hidden colours kept, colours not premultiplied, small images enlar
 ignored, a side rounded to 0, no WebP limit, `right` or `unknown` mirrored, the scored alpha
 mirrored, the default method, the report at full size.
 
-**The frozen set is missing on this Mac.** `data/vehicles/background/` is gone; `data/vehicles/`
-last changed on 2026-12-23 at 10:25. No copy turned up in the home directory, and there's no
-Time Machine backup. For the checks below its 140 images were rebuilt in a scratch folder from
-the source snapshot, each matched by the SHA-256 prefix in its name and by its dimensions. The
-references and the manifest were not rebuilt.
+**The frozen set was deleted from this Mac and is restored** (2026-12-23). A disk clean-up
+removed `data/vehicles/background/`. For the checks below its 140 images were taken from the
+source snapshot, matched by SHA-256 prefix and dimensions. Afterwards the sampled and the frozen
+set were rebuilt with the same seed, teacher, ids and timestamps. The hashes recorded in the
+teacher run and the session logs all match: sample list, sample manifest, `references.json`,
+`review.csv` and the frozen manifest (`80fb1f34…`), which covers every image and reference. The
+background benchmark reports in `data/vehicles/background/reports/` were not rebuilt.
 
 **Before and after on those 140 images** (`w32e`, ONNX Runtime CPU; once with the model's mask,
 once with random smooth masks): orientation, usability and alpha identical for 140 of 140.
@@ -1238,8 +1240,7 @@ encoding, decoding.
 
 **Verification:** as in Task 8d.
 
-**Dependencies:** Task 8f, and the frozen set back on this Mac (missing, see Task 8f): the
-playbook copies its manifest and images to the VM.
+**Dependencies:** Task 8f
 
 **Files:** `infra/mask-budget/ansible/budget.yml` if it needs the size; the results go into
 this file.
