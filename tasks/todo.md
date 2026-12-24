@@ -1420,7 +1420,17 @@ rows pass the freeze's validation. Two notes:
   (`dca38773…` a spray can, `35802a9a…` a charging station, `4fefa446…` a leaf badge). They stay
   in. The search misses objects that touch the car's mask.
 
-**Pending:** the freeze.
+**Frozen** (2026-12-24, commit `97f2488`, clean):
+`datasets/20261224T134300.580483Z-589ccb66313341569af10c17d85a1e08`
+
+| | images | groups | `train_excluded` | real alpha |
+|---|---:|---:|---:|---:|
+| train | 7,145 | 6,389 | 0 | 678 |
+| validation | 1,253 | 1,045 | 293 | 118 |
+
+37 images are left out: 5 rejected, 11 frozen look-alikes, 21 without a vehicle. In the sample, 5
+of 200 were rejected (2.5%). Checked separately: every checksum, no group in both splits, no
+`train_excluded` image in train.
 
 **Verification:** standard checks.
 
@@ -1439,11 +1449,18 @@ four backgrounds: off-white gradients, yellow banners, baked-in checkerboards an
 white. The alpha is the exact label. Only images with the label source `real_alpha` are used
 (Task 9): the other clean alphas include a ground shadow.
 
+**Ground shadows** (decided by Felix 2026-12-24): some composites on every background get a dark
+shadow under the car, solid black at the tyres and fading outwards. The label stays the car's
+alpha, so the model sees exactly where a black tyre ends on a black shadow. The teacher's masks
+often keep a little shadow there (Task 10). The final test can't show an improvement, because its
+references come from the same teacher; the validation composites can (Task 14).
+
 Train variants use train sources only, and validation gets held-out variants. Seeded,
 with sheets.
 
 **Acceptance criteria:**
 - [ ] Each label lines up with its composited image pixel for pixel.
+- [ ] A ground shadow changes the image but never the label, and is recorded per composite.
 - [ ] No source crosses between train and validation.
 - [ ] The same seed gives the same bytes.
 
@@ -1460,7 +1477,7 @@ with sheets.
 
 - [ ] The teacher run is complete; check counts and the sample's rejection rate are
       reviewed.
-- [ ] The agent review is done and every row checked by you. The dataset is frozen.
+- [x] The agent review is done and every row checked by you. The dataset is frozen.
 - [ ] The composite sheets look right.
 - [ ] Training inputs approved (`--approve-checkpoint-b`).
 
