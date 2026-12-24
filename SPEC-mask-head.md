@@ -51,7 +51,8 @@ Done when:
    frozen set's references) labels every eligible image once, offline. The decoder
    learns the teacher's soft alpha.
    - Sources with a clean real alpha (`Source.clean_alpha`) use that alpha as the label
-     instead.
+     instead, if it shows only the body: at most 0.5% leakage beyond 3 px of the teacher's
+     mask. Most of these alphas include a ground shadow (Task 9).
    - They are also composited onto synthetic backgrounds: off-white gradients, yellow
      banners, baked-in checkerboards. Only the body is composited, so the harder
      backgrounds get exact labels.
@@ -92,7 +93,9 @@ Done when:
    - for training only, images in the orientation and usability test splits. They may go
      to validation. This keeps unfreezing possible later without contaminating those
      tests.
-5. **Splits:** train/validation 85/15, seeded, grouped by near-duplicate. The frozen set
+5. **Splits:** train/validation 85/15, seeded, grouped by near-duplicate: dHash within 4, and
+   the teacher's masks share an outline (IoU ≥ 0.95). dHash alone chains different cars in
+   the same pose into one group of 4,360 images (Task 9). The frozen set
    is the test: used once, after explicit approval, reserved in a ledger before
    inference, as for the orientation and usability tests. Retesting after a failure
    needs a newly frozen set.

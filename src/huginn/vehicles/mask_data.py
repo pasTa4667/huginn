@@ -17,6 +17,9 @@ recorded for the split step. The snapshot, the frozen set and the run are only r
 
 ``run_teacher`` labels every eligible image with the teacher, exactly as the frozen
 references were made, in one or more sessions (see its docstring).
+
+``prepare_review`` turns a finished run into a review batch: label choice, automatic
+checks, train/validation splits, sheets and a blank review.csv.
 """
 
 import dataclasses
@@ -31,17 +34,29 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import background
 from .background import decode_full
-from .background_eval import _new_id, iou, load_frozen_set
+from .background_eval import (
+    EDGE_BAND,
+    MAX_LEAKAGE,
+    MIN_GROUP_IOU,
+    _new_id,
+    _write_csv,
+    background_leakage,
+    iou,
+    load_frozen_set,
+    write_sheets,
+)
 from .dataset import _dhash, _snapshot_bytes
 from .images import decode_image
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 from .usability_data import _orientation_splits, _snapshot_inventory
+from .usability_synthetic import Source
 
 NEAR_DUPLICATE = 4  # dHash-v1 Hamming distance, normal or mirrored
 REASONS = ("undecodable", "frozen", "frozen_near_duplicate")
@@ -109,8 +124,15 @@ def tested_images(usability_run: str | Path) -> dict[str, list[str]]:
     }
 
 
-def near_duplicate_groups(names: list[str], hashes: list[tuple[int, int]]) -> list[list[str]]:
-    """Union of all near-duplicate pairs (normal vs normal or mirrored); groups of 2+, sorted."""
+def near_duplicate_groups(
+    names: list[str],
+    hashes: list[tuple[int, int]],
+    same: Callable[[int, int], bool] | None = None,
+) -> list[list[str]]:
+    """Union of all near-duplicate pairs (normal vs normal or mirrored); groups of 2+, sorted.
+
+    ``same(i, j)``, if given, must also hold for a pair to count.
+    """
     normal = np.array([h[0] for h in hashes], dtype=np.uint64)
     mirrored = np.array([h[1] for h in hashes], dtype=np.uint64)
     parent = list(range(len(names)))
@@ -126,8 +148,9 @@ def near_duplicate_groups(names: list[str], hashes: list[tuple[int, int]]) -> li
             np.bitwise_count(normal[i] ^ normal[i + 1 :]),
             np.bitwise_count(normal[i] ^ mirrored[i + 1 :]),
         )
-        for j in np.flatnonzero(distance <= NEAR_DUPLICATE):
-            parent[find(i + 1 + int(j))] = find(i)
+        for j in i + 1 + np.flatnonzero(distance <= NEAR_DUPLICATE):
+            if same is None or same(i, int(j)):
+                parent[find(int(j))] = find(i)
     members: dict[int, list[str]] = {}
     for i, name in enumerate(names):
         members.setdefault(find(i), []).append(name)
@@ -541,6 +564,273 @@ def load_teacher_run(path: str | Path) -> tuple[dict, list[dict], dict]:
     for row in labels:
         _checked(path / "masks", row["mask"], row["mask_sha256"])
     return manifest, labels, _read(path / "eligibility.json")
+
+
+# --- review batch: rules --------------------------------------------------------------
+
+VEHICLE = 128  # alpha at least this is vehicle, as in ``background_eval.iou``
+FULL_FRAME = 0.95  # share of the image
+MANY_BORDERS = 3
+CHECKS = ("empty", "full_frame", "borders")
+OUTLINE_SIZE = (112, 112)  # half the model's padded input
+VALIDATION_SHARE = 0.15
+SPLITS = ("train", "validation")
+
+
+def mask_checks(alpha: Image.Image) -> dict:
+    """Coverage, touched image borders and the automatic checks a label mask fails."""
+    vehicle = np.asarray(alpha) >= VEHICLE
+    coverage = float(vehicle.mean())
+    edges = (vehicle[0], vehicle[-1], vehicle[:, 0], vehicle[:, -1])
+    borders = sum(bool(edge.any()) for edge in edges)
+    failed = (coverage == 0, coverage >= FULL_FRAME, borders >= MANY_BORDERS)
+    return {
+        "coverage": coverage,
+        "borders": borders,
+        "checks": [name for name, hit in zip(CHECKS, failed, strict=True) if hit],
+    }
+
+
+def choose_label(image: Image.Image, mask: Image.Image) -> tuple[Image.Image, str]:
+    """The label alpha and where it comes from: ``real_alpha`` or ``teacher``.
+
+    A clean cutout's own alpha is exact, but many carry a ground shadow in it. So it is
+    used only if it stays within the leakage bar around the teacher's body mask. The
+    teacher's mask never exceeds the original alpha, so it keeps those edges as well.
+    """
+    alpha = image.getchannel("A")
+    if (
+        Source("", "", image).clean_alpha
+        and background_leakage(alpha, mask, EDGE_BAND) <= MAX_LEAKAGE
+    ):
+        return alpha, "real_alpha"
+    return mask, "teacher"
+
+
+def outline(mask: Image.Image) -> np.ndarray:
+    """The mask in the model's padded square frame, reduced, to compare outlines."""
+    return np.asarray(ImageOps.pad(mask, OUTLINE_SIZE, method=Image.Resampling.BOX, color=0))
+
+
+def same_outline(a: np.ndarray, b: np.ndarray) -> bool:
+    """The two vehicles have one outline, normal or mirrored: IoU as for a passing mask."""
+    return max(iou(a, b), iou(a, b[:, ::-1])) >= MIN_GROUP_IOU
+
+
+def assign_splits(rows: list[dict], seed: int) -> dict[str, str]:
+    """SHA-256 → ``train`` or ``validation``, whole groups only.
+
+    A group with a ``train_excluded`` image goes to validation. Seeded further groups
+    follow while they fit into validation's share; the rest is train.
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["group"], []).append(row)
+    validation = {
+        name for name, group in groups.items() if any(row["train_excluded"] for row in group)
+    }
+    size = sum(len(groups[name]) for name in validation)
+    free = sorted(groups.keys() - validation)
+    random.Random(seed).shuffle(free)
+    for name in free:
+        if size + len(groups[name]) <= round(VALIDATION_SHARE * len(rows)):
+            validation.add(name)
+            size += len(groups[name])
+    return {row["sha256"]: SPLITS[row["group"] in validation] for row in rows}
+
+
+# --- review batch: prepare ------------------------------------------------------------
+
+LABELING_ROOT = "data/vehicles/mask/labeling"
+REVIEW_GUIDE = Path(__file__).resolve().parents[3] / "docs" / "vehicle-mask-review-guide.md"
+SAMPLE = 200
+MAX_FLAGGED = 300  # above this, a seeded part of the flagged masks is reviewed
+REVIEW_FIELDS = (
+    "row",
+    "name",
+    "sha256",
+    "label_source",
+    "checks",
+    "status",
+    "reason",
+    "agent_status",
+    "agent_reason",
+    "annotator",
+    "checked_by",
+    "checked_at",
+)
+
+
+def label_path(batch: Path, manifest: dict, row: dict) -> Path:
+    """A label's mask file: real alphas are in the batch, teacher masks stay in their run."""
+    root = batch if row["label_source"] == "real_alpha" else Path(manifest["teacher_run"])
+    return root / "masks" / row["mask"]
+
+
+def _batch_counts(rows: list[dict]) -> dict:
+    flagged = [row for row in rows if row["checks"]]
+    splits = {}
+    for split in SPLITS:
+        part = [row for row in rows if row["split"] == split]
+        splits[split] = {
+            "images": len(part),
+            "groups": len({row["group"] for row in part}),
+            "train_excluded": sum(row["train_excluded"] for row in part),
+            "real_alpha": sum(row["label_source"] == "real_alpha" for row in part),
+            "flagged": sum(bool(row["checks"]) for row in part),
+        }
+    sources = [row["label_source"] for row in rows]
+    return {
+        "images": len(rows),
+        "label_sources": {name: sources.count(name) for name in ("real_alpha", "teacher")},
+        "checks": {name: sum(name in row["checks"] for row in rows) for name in CHECKS},
+        "splits": splits,
+        "review": {
+            "rows": sum(row["row"] is not None for row in rows),
+            "sampled": sum(row["sampled"] for row in rows),
+            "flagged": len(flagged),
+            "flagged_reviewed": sum(row["row"] is not None for row in flagged),
+        },
+    }
+
+
+def prepare_review(
+    teacher_run: str | Path,
+    *,
+    sample: int = SAMPLE,
+    seed: int = 42,
+    output_root: str | Path = LABELING_ROOT,
+) -> Path:
+    """Turn a finished teacher run into a review batch; the run is only read.
+
+    Publishes ``labels.json`` (every image: label source, mask, checks, group, split and
+    its review row, if any), ``masks/`` (real alphas only, see ``label_path``), numbered
+    ``sheets/``, a blank ``review.csv``, the review guide and a manifest. The review holds
+    every flagged mask (at most ``MAX_FLAGGED``) and a seeded sample of all images.
+
+    Groups are the run's near-duplicates that also share an outline. The recorded dHash
+    groups are only good enough to keep images away from the frozen set: different cars
+    in the same pose chain into one group of thousands.
+    """
+    run, root = _safe_absolute(teacher_run), _safe_absolute(output_root)
+    teacher, labels, eligibility = load_teacher_run(run)
+    snapshot = _safe_absolute(teacher["snapshot"])
+    for other in (run, snapshot):
+        if root == other or root in other.parents or other in root.parents:
+            raise ValueError(f"input and output trees overlap: {other}")
+    _checked(snapshot, "manifest.json", teacher["snapshot_manifest_sha256"])
+    _, unique = _snapshot_inventory(snapshot)
+    masks = {row["sha256"]: row for row in labels}
+
+    created, batch_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".prepare-", dir=root) as temporary:
+        staged = Path(temporary) / "batch"
+        (staged / "masks").mkdir(parents=True)
+        rows, hashes, outlines = [], [], []
+        for source in eligibility["eligible"]:
+            sha = source["sha256"]
+            raw = _snapshot_bytes(snapshot, unique[sha])
+            with Image.open(run / "masks" / masks[sha]["mask"]) as stored:
+                mask = stored.convert("L")
+            label, label_source = choose_label(decode_full(raw), mask)
+            file, checksum = masks[sha]["mask"], masks[sha]["mask_sha256"]
+            if label_source == "real_alpha":
+                label.save(staged / "masks" / file)
+                checksum = _sha256(staged / "masks" / file)
+            rows.append(
+                {
+                    **{key: source[key] for key in ("name", "sha256", "path", "width", "height")},
+                    "label_source": label_source,
+                    "mask": file,
+                    "mask_sha256": checksum,
+                    **mask_checks(label),
+                    "train_excluded": source["train_excluded"],
+                }
+            )
+            hashes.append(_hashes(decode_image(raw)))
+            outlines.append(outline(mask))
+        groups = near_duplicate_groups(
+            [row["sha256"] for row in rows],
+            hashes,
+            lambda i, j: same_outline(outlines[i], outlines[j]),
+        )
+        group_of = {sha: group[0] for group in groups for sha in group}
+        for row in rows:
+            row["group"] = group_of.get(row["sha256"], row["sha256"])
+        splits = assign_splits(rows, seed)
+
+        chosen = random.Random(seed)
+        sampled = chosen.sample(rows, min(sample, len(rows)))
+        flagged = [row for row in rows if row["checks"]]
+        if len(flagged) > MAX_FLAGGED:
+            flagged = chosen.sample(flagged, MAX_FLAGGED)
+        names = {row["name"] for row in sampled}
+        pool = flagged + [row for row in sampled if row not in flagged]
+        numbers = {row["name"]: number for number, row in enumerate(pool, start=1)}
+        for row in rows:
+            row["split"] = splits[row["sha256"]]
+            row["sampled"] = row["name"] in names
+            row["row"] = numbers.get(row["name"])
+
+        manifest = {
+            "format_version": 1,
+            "kind": "mask-review-batch",
+            "batch_id": batch_id,
+            "created_at": created.isoformat(),
+            "teacher_run": str(run),
+            "teacher_manifest_sha256": _sha256(run / "manifest.json"),
+            "snapshot": str(snapshot),
+            "snapshot_manifest_sha256": teacher["snapshot_manifest_sha256"],
+            "seed": seed,
+            "rules": {
+                "checks": (
+                    f"vehicle is alpha >= {VEHICLE}; empty: none; full_frame: >= "
+                    f"{FULL_FRAME:.0%} of the image; borders: touches {MANY_BORDERS} or more"
+                ),
+                "label": (
+                    f"the clean cutout's own alpha if at most {MAX_LEAKAGE:.1%} of the "
+                    f"background beyond {EDGE_BAND} px of the teacher's mask is visible in "
+                    "it, else the teacher's mask"
+                ),
+                "groups": (
+                    f"dHash-v1 within {NEAR_DUPLICATE} and teacher masks in the padded "
+                    f"frame with IoU >= {MIN_GROUP_IOU}, normal or mirrored; union of pairs"
+                ),
+                "splits": (
+                    "groups with a train_excluded image are validation; seeded groups fill "
+                    f"it up to {VALIDATION_SHARE:.0%}; the rest is train"
+                ),
+            },
+            "counts": _batch_counts(rows),
+            **_code_provenance(),
+        }
+        items = []
+        for row in pool:
+            with Image.open(label_path(staged, manifest, row)) as stored:
+                alpha = stored.convert("L")
+            text = (
+                f"{row['row']}  {row['name']}  {row['width']}x{row['height']}  "
+                f"{row['label_source']}  {' '.join(row['checks'])}"
+            )
+            image = decode_full(_snapshot_bytes(snapshot, unique[row["sha256"]]))
+            items.append((text, image, alpha))
+        write_sheets(items, staged / "sheets")
+        context = REVIEW_FIELDS[: REVIEW_FIELDS.index("status")]
+        _write_csv(
+            staged / "review.csv",
+            REVIEW_FIELDS,
+            [{**{k: row[k] for k in context}, "checks": " ".join(row["checks"])} for row in pool],
+        )
+        guide = REVIEW_GUIDE.read_bytes()
+        (staged / "review-guide.md").write_bytes(guide)
+        (staged / "labels.json").write_bytes(_json_bytes(rows))
+        manifest["guide_sha256"] = hashlib.sha256(guide).hexdigest()
+        manifest["file_sha256"] = {"labels.json": _sha256(staged / "labels.json")}
+        (staged / "manifest.json").write_bytes(_json_bytes(manifest))
+        destination = root / batch_id
+        _publish(staged, destination)
+    return destination
 
 
 # --- CoreML EP check ----------------------------------------------------------------

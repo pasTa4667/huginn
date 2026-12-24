@@ -1,6 +1,7 @@
 """Offline contracts for the vehicle mask head: designs, combined model, timed path."""
 
 import copy
+import csv
 import hashlib
 import io
 import json
@@ -1143,6 +1144,376 @@ def test_a_new_run_needs_all_its_inputs(teacher_inputs):
     snapshot, frozen, _, _, root = teacher_inputs
     with pytest.raises(ValueError, match="new teacher run needs"):
         mask_data.run_teacher(snapshot, frozen, output_root=root, remover=_Teacher())
+
+
+# --- review batch ------------------------------------------------------------------------
+
+
+def _car(colour=(180, 20, 20), size=(300, 160), *, roof=40, shadow=False) -> Image.Image:
+    """A cutout with a cabin narrower than the body, as a real one; ``roof`` moves the cabin."""
+    image = Image.new("RGBA", size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    if shadow:  # a baked-in ground shadow, as many supplier cutouts have
+        draw.rectangle((30, 126, 290, 145), fill=(0, 0, 0, 150))
+    draw.rectangle((40, 70, 260, 125), fill=(*colour, 255))
+    draw.rectangle((40 + roof, 30, 140 + roof, 70), fill=(*colour, 255))
+    return image
+
+
+def _alpha(*boxes, size=(100, 100), value=255) -> Image.Image:
+    alpha = Image.new("L", size, 0)
+    for box in boxes:
+        ImageDraw.Draw(alpha).rectangle(box, fill=value)
+    return alpha
+
+
+@pytest.mark.parametrize(
+    ("alpha", "checks"),
+    [
+        (_alpha(), ["empty"]),
+        (_alpha((10, 10, 80, 80), value=127), ["empty"]),  # nothing at least half opaque
+        (_alpha((0, 0, 99, 99)), ["full_frame", "borders"]),
+        (_alpha((0, 5, 99, 99)), ["full_frame", "borders"]),  # exactly 95%
+        (_alpha((1, 1, 98, 98)), ["full_frame"]),  # 96%, no border
+        (_alpha((1, 5, 98, 98)), []),  # 92%
+        (_alpha((0, 40, 99, 99)), ["borders"]),  # left, right and bottom
+        (_alpha((0, 40, 0, 40), (99, 40, 99, 40), (50, 99, 50, 99)), ["borders"]),
+        (_alpha((0, 40, 99, 80)), []),  # a tight crop: left and right only
+        (_alpha((20, 30, 70, 60)), []),
+        (_alpha((40, 40, 42, 42)), []),  # a small car on a large canvas is fine
+    ],
+)
+def test_checks_flag_empty_full_frame_and_border_touching_masks_only(alpha, checks):
+    from huginn.vehicles import mask_data
+
+    assert mask_data.mask_checks(alpha)["checks"] == checks
+
+
+def test_checks_report_coverage_and_borders():
+    from huginn.vehicles import mask_data
+
+    result = mask_data.mask_checks(_alpha((0, 50, 49, 99)))
+    assert result == {"coverage": 0.25, "borders": 2, "checks": []}
+
+
+@pytest.mark.parametrize(
+    ("image", "source"),
+    [
+        (_car(), "real_alpha"),
+        (_car(shadow=True), "teacher"),  # body only: a shadow in the alpha isn't the vehicle
+        (Image.alpha_composite(Image.new("RGBA", (300, 160), "white"), _car()), "teacher"),
+    ],
+)
+def test_a_real_alpha_is_the_label_only_if_it_is_the_body(image, source):
+    from huginn.vehicles import mask_data
+
+    mask = _car().getchannel("A").filter(ImageFilter.GaussianBlur(1))
+    label, name = mask_data.choose_label(image, mask)
+    assert name == source
+    expected = image.getchannel("A") if source == "real_alpha" else mask
+    assert label.mode == "L" and label.tobytes() == expected.tobytes()
+
+
+def test_the_same_outline_in_another_colour_size_or_direction_is_one_group():
+    from huginn.vehicles import mask_data
+
+    masks = {
+        "car": _car().getchannel("A"),
+        "larger": _car().getchannel("A").resize((600, 320)),
+        "mirrored": ImageOps.mirror(_car().getchannel("A")),
+        "other": _car(roof=0).getchannel("A"),  # the same pose, another body
+        "other mirrored": ImageOps.mirror(_car(roof=0).getchannel("A")),
+    }
+    outlines = {name: mask_data.outline(mask) for name, mask in masks.items()}
+    same = {name: mask_data.same_outline(outlines["car"], o) for name, o in outlines.items()}
+    assert same == {
+        "car": True,
+        "larger": True,
+        "mirrored": True,
+        "other": False,
+        "other mirrored": False,
+    }
+
+
+def test_pairs_with_different_outlines_do_not_chain_into_one_group():
+    from huginn.vehicles import mask_data
+
+    names, hashes = ["a", "b", "c"], [(0, 1 << 63), (0b11, 1 << 62), (0b1111, 1 << 61)]
+    assert mask_data.near_duplicate_groups(names, hashes) == [["a", "b", "c"]]
+    asked = []
+
+    def same(i, j):
+        asked.append((i, j))
+        return (i, j) == (1, 2)
+
+    assert mask_data.near_duplicate_groups(names, hashes, same) == [["b", "c"]]
+    assert asked == [(0, 1), (0, 2), (1, 2)]
+
+
+def _split_rows(groups: dict[str, int], tested=()) -> list[dict]:
+    return [
+        {"sha256": f"{group}-{i}", "group": group, "train_excluded": f"{group}-{i}" in tested}
+        for group, count in groups.items()
+        for i in range(count)
+    ]
+
+
+def test_splits_are_85_15_with_whole_groups_and_no_tested_image_in_train():
+    from huginn.vehicles import mask_data
+
+    groups = {f"g{i:03}": 1 + i % 4 for i in range(400)}
+    rows = _split_rows(groups, tested={"g003-2", "g010-0", "g011-1"})
+    splits = mask_data.assign_splits(rows, seed=42)
+    assert set(splits) == {row["sha256"] for row in rows}
+    by_group = {}
+    for row in rows:
+        by_group.setdefault(row["group"], set()).add(splits[row["sha256"]])
+    assert all(len(names) == 1 for names in by_group.values())
+    assert [by_group[g] for g in ("g003", "g010", "g011")] == [{"validation"}] * 3
+    assert list(splits.values()).count("validation") == 150  # of 1,000
+    assert mask_data.assign_splits(rows[::-1], seed=42) == splits
+    assert mask_data.assign_splits(rows, seed=43) != splits
+
+
+def test_tested_groups_go_to_validation_even_beyond_its_share():
+    from huginn.vehicles import mask_data
+
+    rows = _split_rows({"tested": 6, "a": 2, "b": 2}, tested={"tested-0"})
+    splits = mask_data.assign_splits(rows, seed=42)
+    assert {s for s, split in splits.items() if split == "validation"} == {
+        f"tested-{i}" for i in range(6)
+    }
+
+
+def test_a_group_too_large_for_the_rest_of_validation_is_skipped_not_split():
+    from huginn.vehicles import mask_data
+
+    rows = _split_rows({"large": 50, **{f"g{i:02}": 1 for i in range(50)}})
+    splits = mask_data.assign_splits(rows, seed=42)
+    assert {splits[f"large-{i}"] for i in range(50)} == {"train"}
+    assert list(splits.values()).count("validation") == 15
+
+
+def _tree(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): _sha(p) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _publish_teacher_run(tmp_path, items) -> tuple[Path, dict[str, str]]:
+    """A finished teacher run by hand; ``items`` is name → (image, teacher mask, tested)."""
+    from huginn.vehicles import source
+
+    originals = tmp_path / "originals"
+    originals.mkdir()
+    for name, (image, _, _) in items.items():
+        (originals / name).write_bytes(_bytes(image))
+    snapshot = source.import_snapshot(originals, output_root=tmp_path / "sources")
+    sha = {name: _sha(originals / name) for name in items}
+    run = tmp_path / "teacher" / "run"
+    (run / "masks").mkdir(parents=True)
+    eligible, labels = [], []
+    for name, (image, mask, tested) in sorted(items.items(), key=lambda item: sha[item[0]]):
+        file = f"{sha[name]}.png"
+        mask.save(run / "masks" / file)
+        base = {"name": f"{sha[name][:16]}.png", "sha256": sha[name]}
+        size = {"width": image.width, "height": image.height}
+        eligible.append({**base, "path": name, **size, "train_excluded": tested, "group": "old"})
+        labels.append({**base, "mask": file, "mask_sha256": _sha(run / "masks" / file)})
+    _write_json(run / "eligibility.json", {"eligible": eligible})
+    _write_json(run / "labels.json", labels)
+    _write_json(
+        run / "manifest.json",
+        {
+            "kind": "mask-teacher",
+            "teacher_id": "run",
+            "snapshot": str(snapshot),
+            "snapshot_manifest_sha256": _sha(snapshot / "manifest.json"),
+            "file_sha256": {n: _sha(run / n) for n in ("eligibility.json", "labels.json")},
+        },
+    )
+    return run, sha
+
+
+def _on_white(image: Image.Image) -> Image.Image:
+    return Image.alpha_composite(Image.new("RGBA", image.size, "white"), image).convert("RGB")
+
+
+@pytest.fixture
+def review_run(tmp_path):
+    """Cars whose labels are the real alpha, the teacher's mask, or fail a check."""
+    body = _car().getchannel("A")
+    items = {
+        "cutout.png": (_car(), body.filter(ImageFilter.GaussianBlur(1)), False),
+        "shadow.png": (_car((1, 90, 1), shadow=True), body, False),
+        "photo.png": (_on_white(_car((9, 9, 200))), body, True),
+        "same-outline.png": (_on_white(_car((90, 9, 150))), body, False),
+        "empty.png": (_pattern(1), Image.new("L", (300, 160), 0), False),
+        "full.png": (_pattern(2), Image.new("L", (300, 160), 255), False),
+    }
+    for seed in range(3, 17):  # unrelated images with a plain mask each
+        mask = _alpha((20 + seed, 30, 200 + seed, 60 + 5 * seed), size=(300, 160))
+        items[f"pattern-{seed}.png"] = (_pattern(seed), mask, False)
+    return _publish_teacher_run(tmp_path, items)
+
+
+def _prepare(run, tmp_path, **kwargs):
+    from huginn.vehicles import mask_data
+
+    batch = mask_data.prepare_review(run, output_root=tmp_path / "labeling", **kwargs)
+    labels = json.loads((batch / "labels.json").read_text())
+    with (batch / "review.csv").open(newline="") as stream:
+        review = list(csv.DictReader(stream))
+    return batch, labels, review, json.loads((batch / "manifest.json").read_text())
+
+
+def test_the_batch_has_one_label_per_image_with_its_split_and_checks(review_run, tmp_path):
+    run, sha = review_run
+    batch, labels, _, manifest = _prepare(run, tmp_path, sample=4)
+    rows = {row["sha256"]: row for row in labels}
+    assert len(labels) == len(rows) == 20 and set(rows) == set(sha.values())
+    assert rows[sha["empty.png"]]["checks"] == ["empty"]
+    assert rows[sha["full.png"]]["checks"] == ["full_frame", "borders"]
+    assert sum(bool(row["checks"]) for row in labels) == 2
+    # the four cars differ in colour only: one group, and one of them is in a test split
+    cars = [rows[sha[n]] for n in ("cutout.png", "shadow.png", "photo.png", "same-outline.png")]
+    assert {row["group"] for row in cars} == {min(row["sha256"] for row in cars)}
+    assert {row["split"] for row in cars} == {"validation"}
+    assert manifest["kind"] == "mask-review-batch" and manifest["teacher_run"] == str(run)
+    assert manifest["counts"]["checks"] == {"empty": 1, "full_frame": 1, "borders": 1}
+    assert manifest["counts"]["label_sources"] == {"real_alpha": 1, "teacher": 19}
+    splits = manifest["counts"]["splits"]
+    assert splits["validation"]["images"] == 4 and splits["train"]["images"] == 16
+    assert splits["validation"]["train_excluded"] == 1 and splits["train"]["train_excluded"] == 0
+    assert manifest["file_sha256"] == {"labels.json": _sha(batch / "labels.json")}
+
+
+def test_only_real_alphas_are_stored_in_the_batch(review_run, tmp_path):
+    from huginn.vehicles import mask_data
+
+    run, sha = review_run
+    batch, labels, _, manifest = _prepare(run, tmp_path, sample=4)
+    assert [p.name for p in (batch / "masks").iterdir()] == [f"{sha['cutout.png']}.png"]
+    for row in labels:
+        path = mask_data.label_path(batch, manifest, row)
+        assert path.parent.parent == (batch if row["label_source"] == "real_alpha" else run)
+        assert _sha(path) == row["mask_sha256"]
+    with Image.open(batch / "masks" / f"{sha['cutout.png']}.png") as stored:
+        assert stored.tobytes() == _car().getchannel("A").tobytes()
+
+
+def test_the_review_holds_the_seeded_sample_and_every_flagged_mask(review_run, tmp_path):
+    run, sha = review_run
+    batch, labels, review, manifest = _prepare(run, tmp_path, sample=8)
+    flagged = {sha["empty.png"], sha["full.png"]}
+    sampled = {row["sha256"] for row in labels if row["sampled"]}
+    assert len(sampled) == 8
+    assert {row["sha256"] for row in review} == sampled | flagged
+    assert [int(row["row"]) for row in review] == list(range(1, len(review) + 1))
+    assert {row["sha256"] for row in review[:2]} == flagged  # the likeliest rejects first
+    assert {r["sha256"]: str(r["row"]) for r in labels if r["row"]} == {
+        r["sha256"]: r["row"] for r in review
+    }
+    context = {"row", "name", "sha256", "label_source", "checks"}
+    assert all(not value for row in review for key, value in row.items() if key not in context)
+    assert manifest["counts"]["review"] == {
+        "rows": len(review),
+        "sampled": 8,
+        "flagged": 2,
+        "flagged_reviewed": 2,
+    }
+    again = _prepare(run, tmp_path, sample=8)
+    assert again[0] != batch and again[1:3] == (labels, review)
+    assert _prepare(run, tmp_path, sample=8, seed=7)[2] != review
+
+
+def test_above_the_limit_a_seeded_part_of_the_flagged_masks_is_reviewed(
+    review_run, tmp_path, monkeypatch
+):
+    from huginn.vehicles import mask_data
+
+    monkeypatch.setattr(mask_data, "MAX_FLAGGED", 1)
+    _, labels, review, manifest = _prepare(review_run[0], tmp_path, sample=0)
+    assert len(review) == 1 and review[0]["checks"]
+    assert sum(bool(row["checks"]) for row in labels) == 2
+    counts = manifest["counts"]["review"]
+    assert (counts["flagged"], counts["flagged_reviewed"]) == (2, 1)
+
+
+def test_sheets_show_the_label_that_will_be_used(review_run, tmp_path, monkeypatch):
+    from huginn.vehicles import background_eval, mask_data
+
+    shown = []
+
+    def write_sheets(items, directory):
+        shown.extend(items)
+        background_eval.write_sheets(items, directory)
+
+    monkeypatch.setattr(mask_data, "write_sheets", write_sheets)
+    batch, labels, review, manifest = _prepare(review_run[0], tmp_path, sample=20)
+    assert len(list((batch / "sheets").glob("*.jpg"))) == 3  # 20 rows, 8 per sheet
+    rows = {row["name"]: row for row in labels}
+    for (text, original, alpha), entry in zip(shown, review, strict=True):
+        assert text.split()[:2] == [entry["row"], entry["name"]]
+        assert entry["label_source"] in text and entry["checks"] in text
+        row = rows[entry["name"]]
+        assert original.size == alpha.size == (row["width"], row["height"])
+        with Image.open(mask_data.label_path(batch, manifest, row)) as label:
+            assert alpha.tobytes() == label.tobytes()
+
+
+def test_a_failed_batch_publishes_nothing_and_the_teacher_run_never_changes(
+    review_run, tmp_path, monkeypatch
+):
+    from huginn.vehicles import mask_data
+
+    run = review_run[0]
+    before = _tree(tmp_path / "teacher"), _tree(tmp_path / "sources")
+    batch, *_ = _prepare(run, tmp_path, sample=4)
+    published = _tree(tmp_path / "labeling")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mask_data, "write_sheets", fail)
+    with pytest.raises(OSError, match="disk full"):
+        _prepare(run, tmp_path, sample=4)
+    assert _tree(tmp_path / "labeling") == published
+    assert [p.name for p in (tmp_path / "labeling").iterdir()] == [batch.name]
+    assert (_tree(tmp_path / "teacher"), _tree(tmp_path / "sources")) == before
+
+
+def test_a_batch_inside_the_teacher_run_or_from_changed_inputs_is_refused(review_run, tmp_path):
+    from huginn.vehicles import mask_data
+
+    run = review_run[0]
+    with pytest.raises(ValueError, match="overlap"):
+        mask_data.prepare_review(run, output_root=run / "labeling")
+    snapshot = Path(json.loads((run / "manifest.json").read_text())["snapshot"])
+    manifest = json.loads((snapshot / "manifest.json").read_text())
+    _write_json(snapshot / "manifest.json", {**manifest, "note": "changed"})
+    with pytest.raises(ValueError, match="checksum"):
+        mask_data.prepare_review(run, output_root=tmp_path / "labeling")
+
+
+def test_prepare_command_reads_a_run_as_the_teacher_publishes_it(teacher_inputs, tmp_path, capsys):
+    from huginn.cli import main
+
+    sha = teacher_inputs[3]
+    run = _teach(teacher_inputs).path
+    root = tmp_path / "labeling"
+    assert main(["vehicles", "mask", "prepare", str(run), "--output-root", str(root)]) == 0
+    (batch,) = root.iterdir()
+    rows = {row["sha256"]: row for row in json.loads((batch / "labels.json").read_text())}
+    assert set(rows) == {sha[name] for name in ELIGIBLE}
+    assert rows[sha["pair-a.png"]]["group"] == rows[sha["pair-b.jpg"]]["group"]
+    assert rows[sha["usability-test.png"]]["split"] == "validation"
+    assert rows[sha["orientation-test.png"]]["split"] == "validation"
+    guide = Path(__file__).parents[1] / "docs" / "vehicle-mask-review-guide.md"
+    assert (batch / "review-guide.md").read_bytes() == guide.read_bytes()
+    out = capsys.readouterr().out
+    assert str(batch) in out and "train" in out and "Stop" in out
+    unfinished = _teach(teacher_inputs, limit=1).path
+    assert main(["vehicles", "mask", "prepare", str(unfinished), "--output-root", str(root)]) == 1
+    assert "not a finished teacher run" in capsys.readouterr().err
 
 
 # --- exports and runtimes ---------------------------------------------------------------

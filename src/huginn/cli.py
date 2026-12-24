@@ -612,6 +612,26 @@ def _mask_teacher(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mask_prepare(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.mask_data import prepare_review
+
+    try:
+        batch = prepare_review(args.teacher_run, seed=args.seed, output_root=args.output_root)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles mask prepare: {exc}", file=sys.stderr)
+        return 1
+    counts = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))["counts"]
+    print(f"review batch: {batch}")
+    print(f"labels: {json.dumps(counts['label_sources'])}; checks: {json.dumps(counts['checks'])}")
+    for split, part in counts["splits"].items():
+        print(f"{split}: {part['images'] / counts['images']:.1%} {json.dumps(part)}")
+    print(f"review: {json.dumps(counts['review'])}")
+    print(f"Stop: review {batch / 'sheets'} and fill {batch / 'review.csv'} (see the guide).")
+    return 0
+
+
 def _mask_teacher_check(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
@@ -691,7 +711,7 @@ def _mask_budget(args: argparse.Namespace) -> int:
 
 def _add_mask_commands(vehicles) -> None:
     mask = vehicles.add_parser(
-        "mask", help="vehicle mask head: teacher labels, latency budget (local only)"
+        "mask", help="vehicle mask head: teacher labels, review, latency budget (local only)"
     ).add_subparsers(dest="mask_command", required=True)
     budget = mask.add_parser(
         "budget",
@@ -734,6 +754,19 @@ def _add_mask_commands(vehicles) -> None:
     teacher.add_argument("--limit", type=int, help="end the session after this many images")
     teacher.add_argument("--output-root", default="data/vehicles/mask/teacher")
     teacher.set_defaults(func=_mask_teacher)
+    prepare = mask.add_parser(
+        "prepare",
+        help="turn a finished teacher run into a review batch: checks, splits, sheets",
+        description=(
+            "Every image gets a label (its clean real alpha or the teacher's mask), the "
+            "automatic checks and a split. The review holds a seeded 200 plus every flagged "
+            "mask. The teacher run is never modified."
+        ),
+    )
+    prepare.add_argument("teacher_run", help="finished teacher run directory")
+    prepare.add_argument("--seed", type=int, default=42)
+    prepare.add_argument("--output-root", default="data/vehicles/mask/labeling")
+    prepare.set_defaults(func=_mask_prepare)
     check = mask.add_parser(
         "teacher-check",
         help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",

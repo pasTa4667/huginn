@@ -576,6 +576,30 @@ An unfinished run lives in `data/vehicles/mask/teacher/.unfinished/<id>/`
 revisions) and is published as `data/vehicles/mask/teacher/<id>/`. Only published runs
 are read by the next steps.
 
+## Vehicle mask head: review batch
+
+```sh
+uv run huginn vehicles mask prepare data/vehicles/mask/teacher/<teacher-id>
+```
+
+It publishes `data/vehicles/mask/labeling/<batch-id>/` in about a minute and never changes
+the teacher run:
+
+- **`labels.json`:** one row per image with its label source, mask, checks, group, split and
+  review row.
+- **Label:** a clean cutout's own alpha, if it shows only the vehicle; otherwise the
+  teacher's mask. Many supplier cutouts carry a ground shadow in their alpha, so the alpha
+  must stay within the leakage bar (0.5% beyond 3 px) around the teacher's mask. The real
+  alphas used are in `masks/`; the teacher's masks stay in the teacher run.
+- **Checks** flag labels that are empty, cover 95% of the image or more, or touch three or
+  more image borders.
+- **Splits:** 85/15 train/validation by group. A group holds near-duplicates (dHash within 4)
+  whose masks also share an outline (IoU of 0.95 or more), normal or mirrored. Groups with an
+  image from the orientation or usability test split go to validation.
+- **Review:** every flagged mask (above 300, a seeded 300) and a seeded 200 of all images, as
+  numbered `sheets/` and a blank `review.csv`. The rules are in the
+  [review guide](docs/vehicle-mask-review-guide.md).
+
 ## Vehicle mask head: latency budget
 
 Before any training, the frozen encoder and heads from a usability run, with each
