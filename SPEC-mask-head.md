@@ -52,7 +52,7 @@ Done when:
    learns the teacher's soft alpha.
    - Sources with a clean real alpha (`Source.clean_alpha`) use that alpha as the label
      instead, if it shows only the body: at most 0.5% leakage beyond 3 px of the teacher's
-     mask. Most of these alphas include a ground shadow (Task 9).
+     mask. Many of these alphas include a ground shadow (Task 9).
    - They are also composited onto synthetic backgrounds: off-white gradients, yellow
      banners, baked-in checkerboards. Only the body is composited, so the harder
      backgrounds get exact labels.

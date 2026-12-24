@@ -1289,10 +1289,44 @@ teacher run into a review batch.
   - a blank `review.csv` and a copy of the new review guide.
 
 **Acceptance criteria:**
-- [ ] The checks flag the synthetic empty, full-frame and border-touching masks, and
+- [x] The checks flag the synthetic empty, full-frame and border-touching masks, and
       nothing else.
-- [ ] Groups never cross splits, and `train_excluded` images are never in train.
-- [ ] The batch is published atomically, and the teacher run stays unchanged.
+- [x] Groups never cross splits, and `train_excluded` images are never in train.
+- [x] The batch is published atomically, and the teacher run stays unchanged.
+
+Implemented. `mask_data.prepare_review(teacher_run, *, sample=200, seed=42, output_root)`;
+the rules are `mask_checks`, `choose_label`, `same_outline` and `assign_splits`. Vehicle means
+alpha ≥ 128. The images behind the two changes below are in `data/vehicles/mask/checks/task9/`.
+
+**Two rules differ from the plan,** because the real data broke them (the spec is updated):
+- **A clean real alpha is the label only if it shows just the body:** at most 0.5% leakage
+  beyond 3 px of the teacher's mask, the existing bar. Of 2,616 clean real alphas only 800
+  pass; in the sample I looked at, the others carry a ground shadow, which the mask must
+  not contain. Those images keep the teacher's mask.
+- **Split groups also need the same outline:** dHash within 4 and teacher masks with
+  IoU ≥ 0.95, normal or mirrored. The dHash groups recorded in Task 5 chain different cars in
+  the same pose: one group has 4,360 images, but only 0.2% of its pairs are within 4. Whole
+  groups of that size would have put at least 55% of all images into validation.
+
+**Real run** (2026-12-24, 66 s, commit `e3f3994`, clean):
+`labeling/20261224T121444.295947Z-2f734d9305e3488881fa19612f0e9bc1`
+
+| | images | groups | `train_excluded` | real alpha | flagged |
+|---|---:|---:|---:|---:|---:|
+| train | 7,170 (85.0%) | 6,411 | 0 | 682 | 0 |
+| validation | 1,265 (15.0%) | 1,054 | 298 | 118 | 1 |
+
+- **Checks:** none empty, none full-frame, one touching three borders (a tightly cropped real
+  alpha that looks right). So the review has 201 rows on 26 sheets.
+- **Checked separately:** every checksum in the teacher run and the batch; no group in both
+  splits; the largest group has 12 images.
+- **The 41 masks under 10% coverage** (Task 5): 40 are good masks of small cars, so there is
+  no check for them. The other one is a "Photograph coming soon" placeholder.
+- **Left over:** 27 validation images (2%) have a near-identical outline (IoU ≥ 0.98) in train
+  that dHash doesn't find.
+
+Tests: 28 new cases, written first. 15 rules broken by hand, then reverted; two weren't caught
+at first (a symmetric test car, and a teacher mask equal to the alpha), and are now.
 
 **Verification:** standard checks. Manual check: counts per check and per split on the
 real run.
@@ -1319,6 +1353,15 @@ publishes the dataset:
 
 Rejected masks are excluded, never edited.
 
+**To decide before the freeze** (found in Task 9). The review shows only 201 images, so it
+won't catch these:
+- **Frozen look-alikes:** 8 images show the same car as a frozen test image on another
+  background, which dHash misses; 4 frozen images have one in train
+  (`checks/task9/frozen-lookalikes.json`; the ninth pair there is two different cars).
+  Proposal: exclude all nine.
+- **No vehicle:** 21 images are marked `no_vehicle` in the human-checked usability dataset, so
+  their masks cut out text or a silhouette. Proposal: exclude them.
+
 **Acceptance criteria:**
 - [ ] Freezing refuses unchecked rows, unknown names, and edited labels or CSV context.
 - [ ] Rejected rows are not in the dataset, and the rejection rate is recorded.
@@ -1338,7 +1381,8 @@ Rejected masks are excluded, never edited.
 **Description:** `huginn vehicles mask synthesize <dataset> --per-background N`
 composites clean real-alpha cutouts (body only, `usability_synthetic.Source`) onto
 four backgrounds: off-white gradients, yellow banners, baked-in checkerboards and plain
-white. The alpha is the exact label.
+white. The alpha is the exact label. Only images with the label source `real_alpha` are used
+(Task 9): the other clean alphas include a ground shadow.
 
 Train variants use train sources only, and validation gets held-out variants. Seeded,
 with sheets.
