@@ -1410,8 +1410,17 @@ accepted, 5 rejected, all from the sample (2.5%). Images in `data/vehicles/mask/
 Closest calls that I accepted: 3 and 125 (a little shadow at the front wheel), 134 (one window
 half see-through), 194 (coarse pixels, a 174 px source).
 
-**Pending (Felix):** check every row of `review.csv`, set `checked_by` and `checked_at`, then
-run the freeze.
+**Reviewed by Felix (2026-12-24):** all 201 rows checked, the five rejections confirmed, nothing
+changed. Row 12 (white outline) is borderline but fine. The checks are in `review.csv`, and all
+rows pass the freeze's validation. Two notes:
+- **Shadow kept at the wheels** in several accepted masks, less than in 88 (104, 114, 125): a
+  black tyre on a black shadow. No automatic check can find it: in 125 the supplier's own alpha
+  is fully opaque there too (`checks/task10/wheel-shadows.jpg`).
+- **Objects next to the car,** as in 144, are rare: I found three more in all 8,435 labels
+  (`dca38773…` a spray can, `35802a9a…` a charging station, `4fefa446…` a leaf badge). They stay
+  in. The search misses objects that touch the car's mask.
+
+**Pending:** the freeze.
 
 **Verification:** standard checks.
 
