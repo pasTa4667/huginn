@@ -1366,11 +1366,52 @@ shows only 201 images, so it won't catch these:
   the mask head learns nothing from them.
 
 **Acceptance criteria:**
-- [ ] Freezing refuses unchecked rows, unknown names, and edited labels or CSV context.
-- [ ] Rejected rows are not in the dataset, and the rejection rate is recorded.
-- [ ] Frozen look-alikes and `no_vehicle` images are not in the dataset, and are listed with
+- [x] Freezing refuses unchecked rows, unknown names, and edited labels or CSV context.
+- [x] Rejected rows are not in the dataset, and the rejection rate is recorded.
+- [x] Frozen look-alikes and `no_vehicle` images are not in the dataset, and are listed with
       their reason.
-- [ ] Nothing is published without `--approve-review`.
+- [x] Nothing is published without `--approve-review`.
+
+Implemented. `mask_data.apply_agent_review(batch, decisions)` and
+`mask_data.freeze_dataset(batch, *, approve_review, output_root)`; CLI: `vehicles mask freeze
+<batch> --approve-review`. Choices to review:
+- **The look-alike rule finds eleven images, not nine.** Task 9 compared the soft masks only.
+  That missed two VW Golfs in train that are the same picture as a frozen test image: the
+  reference has see-through windows, theirs are opaque (soft IoU 0.965, but 0.974 at
+  alpha ≥ 0.5). Now the higher of the two IoUs counts, at 224 px. At 112 px, the size used for
+  the split groups, two of the nine would have been missed. I looked at the 28 pairs from 0.958
+  up to 0.97: different cars, or the same model in another picture.
+- **`excluded.json`** lists every image left out with all its reasons (`rejected`,
+  `frozen_look_alike`, `no_vehicle`), its review result and the frozen image it matches.
+- **Rejection rate:** over the seeded sample only. Flagged masks are reviewed too, but would
+  distort the estimate for the labels nobody looked at.
+- **The images aren't copied,** only the label masks; the manifest records the snapshot.
+- **Shared code:** the `checked_by`/`checked_at` check moved into `usability_data.check_human`,
+  which both freezes use.
+
+Tests: 42 new cases, written first. 22 rules broken by hand, then reverted; two weren't caught
+at first (thresholded IoU, look-alikes by the teacher's mask), and are now.
+
+**Dry run on a copy of the real batch,** every row accepted (12 s): 8,403 of 8,435 images stay,
+7,150 train and 1,253 validation. 21 have no vehicle, 11 are look-alikes. No group is in both
+splits, and no near-duplicate of an excluded image is left.
+
+**Agent's first pass** (2026-12-24, all 26 sheets, and every cutout again on magenta): 196
+accepted, 5 rejected, all from the sample (2.5%). Images in `data/vehicles/mask/checks/task10/`:
+
+| row | reason | what |
+|---:|---|---|
+| 19 | `missing_part` | the white roof faded away by up to 3 px |
+| 88 | `shadow` | a dark piece of the wet ground behind the front wheel |
+| 115 | `edge` | saw-tooth outline, already in the supplier's cutout |
+| 144 | `background` | a spray can next to the car |
+| 182 | `missing_part` | the rear half of the black sill is cut away |
+
+Closest calls that I accepted: 3 and 125 (a little shadow at the front wheel), 134 (one window
+half see-through), 194 (coarse pixels, a 174 px source).
+
+**Pending (Felix):** check every row of `review.csv`, set `checked_by` and `checked_at`, then
+run the freeze.
 
 **Verification:** standard checks.
 
