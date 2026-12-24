@@ -56,13 +56,15 @@ final test, once ─────────────────────
   - `mask_runtime.py`: exports, runtime sessions, budget;
   - `mask_data.py`: eligibility, teacher run, checks, splits, review, freeze;
   - `mask_synthetic.py`: composites.
-- **Decoder designs for the budget** (a starting point; Checkpoint A can change it):
+- **Quality first, then speed** (decided 2026-12-24; spec, Resolved question 12). 100 ms at
+  p95 is the bar; 30 ms and then 15 ms are goals. Speed work resumes after Checkpoint C.
+- **Decoder designs for the budget:**
   - FPN-lite: 1×1 laterals from layer1–4 to width W, then top-down upsample-and-add;
   - a 3×3 conv at 56×56, then upsampling to 224 through one light conv;
   - optional edge path: a small conv stem on the 224 input, joined before the last
     conv;
   - W ∈ {16, 32, 64}, with and without the edge path: six designs, named `w16`,
-    `w16e`, `w32`, … At most three get trained.
+    `w16e`, `w32`, … Checkpoint A chose `w64e` and `w32` for training.
 - **Targets and loss.** The label alpha is mapped into the 224 padded frame with the
   same geometry as the input; the padding's target is 0. The loss is BCE on the soft
   alpha plus a soft-IoU term.
@@ -89,7 +91,7 @@ final test, once ─────────────────────
   - AWS `c7a.2xlarge` in Frankfurt: guaranteed Zen 4, and each vCPU is a physical core.
     If the account's quota stays below 8 vCPUs, `c7a.xlarge` with 4: the deciding 4-thread
     numbers remain, the 8-thread ones are dropped, and a design that lands just above
-    30 ms is repeated on a larger VM before it's rejected.
+    the bar is repeated on a larger VM before it's rejected.
     Hetzner's dedicated plan reported Zen 3 in third-party tests, and its Zen 4 plan shares
     the CPU, which would distort the p95.
   - The VM deletes itself after 3 hours if it's forgotten.
@@ -120,10 +122,10 @@ final test, once ─────────────────────
 |---|---|---|
 | 1. First slice on synthetic data | 1–3 | 1: one pass → cutout → scored report |
 | 2. Labels | 4–5 | the first teacher session has run |
-| 3. Latency budget | 6, 6b, 7, 8, 8b–8g | A: up to three designs and the runtime chosen |
+| 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: designs and runtime chosen (done 2026-12-24) |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
-| 5. Train, export, validate | 12–14 | C: one run and its runtime selected |
-| 6. Final test | 15 | D: the test has run once; outcome recorded |
+| 5. Train, export, validate | 12–14 | C: one run and its runtime selected; what speed work comes before the test |
+| 6. Latency of the trained model, final test | 8g, 15 | D: the test has run once; outcome recorded |
 
 ## Working agreement per task
 
@@ -143,8 +145,9 @@ final test, once ─────────────────────
 | Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
 | The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
 | CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
-| No design fits 30 ms | High: happened (Task 8d, best 39 ms) | Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f) and measured again (8g); then faster parts or a different bar; `vision` later |
-| The renderer in `ac-mono` changes before it's merged | Med | Size, mirroring and format are parameters of one function; agree on the open points below before integrating |
+| No design reaches the 30 ms goal | Med: happened (Task 8d, best 39 ms) | It doesn't block training: the bar is 100 ms. Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f). The trained model is measured in 8g, then faster parts and `vision` |
+| Speed work after the once-only test changes the mask | High: the test result would no longer apply | Checkpoint C decides which speed work comes before the test |
+| What PHP needs from us changes before integrating | Med | Size, mirroring and format are parameters of one function; agree on the open points below before integrating |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |
 | The cloud VM's CPU differs from production's EPYC 9554 (model, clock, neighbours) | Med | The report records the CPU model and flags and warns off Zen 4. Use a non-burstable instance type. Two runs, a third if they differ by more than 10%. Confirm once on production hardware before integrating |
 | A new AWS account can't launch 8 vCPUs (quota, Free plan) | Med: could wait days | Checked first, in Task 8b. Then: request 8; if refused, 4 (`c7a.xlarge`); if that's refused too, Hetzner's CPX42 (Zen 4, shared CPU) |
@@ -155,15 +158,15 @@ final test, once ─────────────────────
 
 ## Open Questions
 
-None blocking. Checkpoint A decides which designs get trained.
+None blocking. Checkpoint C decides whether speed work that can change the mask comes before
+the final test.
 
-To agree with the renderer's author (Yauheni, ACCORE-429) before integrating:
-- **Background:** we return transparency, for light and dark mode. The renderer always
-  flattens on white today.
-- **Small images:** we never enlarge. The renderer enlarges to the requested size.
-- **Fixed boxes:** for a size like `300x200` the renderer centres the car on a canvas of
-  exactly that size. We return only the car, fitted into the box.
-- **Animated images:** the renderer uses the first frame. Our decoder refuses them.
+To agree with Yauheni before integrating, against the `ac-mono` code as it is then:
+- **Background:** we return transparency, for light and dark mode.
+- **Small images:** we never enlarge.
+- **Fixed boxes:** for a size like `300x200` we return only the car, fitted into the box, not
+  a canvas of exactly that size.
+- **Animated images:** our decoder refuses them.
 - **Size:** the widest list layout shows the car 224 px wide, so a sharp image there needs
   about 450 px. We measure at 400.
 

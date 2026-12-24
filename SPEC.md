@@ -17,8 +17,10 @@ list are in git at `28a91b7`.
 For every supplier image, produce the orientation, the usability decision and the finished
 image of the vehicle: cut out, in the requested size, as WebP:
 
-- **p95 between 15 and 30 ms.** 30 ms is the bar and 15 ms the stretch; after that,
-  as fast as we can get.
+- **Quality and speed both count, quality first** (2026-12-24). The mask passes its quality
+  bars, then we work on speed again.
+- **Speed: as fast as we can get.** 30 ms at p95 is the first goal and 15 ms the next.
+  100 ms is the bar: a slower model doesn't go to production.
 - Today the pieces take 10.6 ms (classification) and 217 ms (background removal) at
   the median, 316 ms end to end at p95.
 
@@ -36,6 +38,11 @@ Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
 
   Each stage is reported separately: decode, preprocess, model, mask post-processing
   and encode.
+
+  Once PHP calls us over HTTP, two more limits apply, on 4 cores. No module owns that
+  service yet:
+  - p95 ≤ 100 ms from PHP's request to our response;
+  - 20 images at once, as from an offer list with nothing cached, are done within 500 ms.
 - **Mask quality.** The bars that selected `u2net-aspect`, on the same frozen set:
   - IoU ≥ 0.97 overall, and ≥ 0.95 in every category and tag;
   - mean leakage ≤ 0.5% beyond 3 px of the vehicle.
@@ -78,7 +85,7 @@ Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
 |---|---|---|
 | `kernels` (exists) | Compute kernels and measurement tooling. Matmul is done; the ops `vision` needs are added here under the `vision` spec | — |
 | `mask-head` (new) | Python/PyTorch. A segmentation decoder on the frozen orientation encoder:<br>• latency budget per design on off-the-shelf runtimes<br>• teacher pseudo-labels<br>• training<br>• quality on the frozen set<br>• export | — |
-| `vision` | Rust. The full model, from image bytes to orientation, usability and the finished WebP. Our own implementations are measured against libraries and runtimes, and the fastest wins; this module owns the push from 30 ms towards 15 ms | `kernels`, `mask-head` |
+| `vision` | Rust. The full model, from image bytes to orientation, usability and the finished WebP. Our own implementations are measured against libraries and runtimes, and the fastest wins; this module owns the speed goals: 30 ms, then 15 ms, then as fast as we can get | `kernels`, `mask-head` |
 | `huginn-core` (exists) | PyO3 bindings, adds `huginn_core.vision` | `vision` |
 
 Both new modules work on **one model**: the shared ResNet18 encoder with three heads
@@ -117,7 +124,8 @@ trains the third head, and `vision` runs the whole model fast.
     100–120 GFLOP/s per core, close to an M3 P-core;
   - VNNI makes int8 up to about 4× faster than f32 in theory, which makes quantisation
     worth trying in `vision`.
-- **No x86 numbers exist yet.** Every baseline above is from the M3 Pro.
+- **Every baseline above is from the M3 Pro.** The x86 numbers are in
+  [tasks/todo.md](tasks/todo.md), Task 8d.
 - **Left over from `kernels`, for `vision`:**
   - On the model-like shapes, the kernels trail `matrixmultiply` by 15–30%. The cause is
     per-call allocation and packing, plus edge tiles.

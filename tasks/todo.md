@@ -1219,43 +1219,54 @@ dark.
 
 **Scope:** Medium
 
-## Task 8g: Repeat the budget on the VM
+## Task 8g: Measure the trained model on the VM
 
-**Description:** The same measurement as Task 8d, with the finished WebP, on a VM created with
-`infra/mask-budget/` (about $1; the AWS key is set to active for it). Two full runs at 400 px,
-which decide, and one at 200 px.
+**Deferred to after Checkpoint C** (2026-12-24): quality comes first, and another run with
+untrained decoders wouldn't change a decision.
 
-**Expected:** at 400 px probably not within 30 ms. `w16` projects to roughly 35 ms at p95:
-Task 8e's 31 ms with the PNG, plus about 4 ms for the WebP. A rough estimate from the Mac.
+**Description:** The same measurement as Task 8d, with the finished WebP and the run selected at
+Checkpoint C, on a VM created with `infra/mask-budget/` (about $1; the AWS key is set to active
+for it). Two full runs at 400 px, which decide, and one at 200 px. It gives Task 15 its
+latency verdict and is the starting point for the speed work.
+
+- **The budget command** only builds untrained decoders today. It needs to load a trained
+  run's export.
+- **The rule:** p95 ≤ 100 ms at 4 threads is the bar. 30 ms and 15 ms are goals, marked as
+  before.
+
+**Expected:** within the bar, not within 30 ms. At p95, `w32` projects to about 37 ms and
+`w64e` to about 41 ms: Task 8e's projection with the PNG, plus about 4 ms for the WebP. A rough
+estimate from the Mac.
 
 **Acceptance criteria:**
-- [ ] Two full budget reports from the VM at 400 px (a third if they differ by more than 10%)
-      and one at 200 px, next to Task 8d's numbers.
-- [ ] The designs within 30 ms at 4 threads are listed for Checkpoint A.
+- [ ] Two full reports from the VM at 400 px (a third if they differ by more than 10%) and one
+      at 200 px, next to Task 8d's numbers.
+- [ ] The time per stage is recorded here, to choose what to make faster first. Largest parts
+      for `w16`, estimated in Task 8e: the forward pass, the two resizes, the encoding.
 - [ ] After `destroy`, nothing is left on AWS, and the key is inactive again.
 
-**If it isn't enough,** Checkpoint A chooses between faster parts and a different bar. The
-parts, by their estimated share for `w16` (Task 8e): the forward pass, the two resizes, the
-encoding, decoding.
+**Verification:** standard checks; then as in Task 8d.
 
-**Verification:** as in Task 8d.
+**Dependencies:** Task 8f, Checkpoint C
 
-**Dependencies:** Task 8f
+**Files:** `src/huginn/vehicles/mask_runtime.py`, `src/huginn/cli.py`,
+`tests/test_vehicle_mask.py`, `infra/mask-budget/ansible/{setup,budget}.yml`, `README.md`; the
+results go into this file.
 
-**Files:** `infra/mask-budget/ansible/budget.yml` if it needs the size; the results go into
-this file.
+**Scope:** Medium
 
-**Scope:** Small
+### Checkpoint A: Latency budget (done 2026-12-24)
 
-### Checkpoint A: Latency budget
-
-- [ ] No design was within 30 ms (Task 8d). Task 8f makes the output the finished WebP and 8g
-      measures again; if that isn't enough, faster parts or a different bar.
-- [ ] Budget reports reviewed. The x86 numbers at 4 threads decide; the M3 Pro numbers
-      are for comparison.
-- [ ] Up to three designs to train, and the runtime for the latency checks, chosen and
-      recorded here.
-- [ ] The teacher run is progressing (sessions, never during a measurement).
+- [x] **The bar is 100 ms at p95, and quality comes before speed** (spec, Resolved question 12).
+      30 ms and 15 ms stay as goals. No design was within 30 ms (Task 8d).
+- [x] **All six designs are within the bar.** At 4 threads on the VM they measured 39–45 ms with
+      the PNG at full size (Task 8d), and project to 35–41 ms with the WebP at 400 px.
+- [x] **Designs to train: `w64e` first, then `w32`.** `w64e` is the largest and has the edge
+      path, so it has the best chance at clean edges. `w32` projects about 4 ms faster. If both
+      pass the quality bars, the faster one wins.
+- [x] **Runtime for the latency checks:** ONNX Runtime CPU at 4 threads, the fastest at 4
+      threads for every design in Task 8d.
+- [x] The teacher run is finished (Task 5).
 
 ---
 
@@ -1425,7 +1436,12 @@ teacher's or the real alpha, and held-out composites form a separate group. It r
 the same metrics, groups, bars, worst-image sheets and per-stage latency as the final
 test, plus orientation and usability agreement with PyTorch.
 
+**The latency bar becomes 100 ms.** `decide_mask` still fails a run above 30 ms (`MAX_P95_MS`).
+30 ms and 15 ms stay as marks in the reports.
+
 **Acceptance criteria:**
+- [ ] A p95 between 30 and 100 ms passes and is reported as missing the goal; above 100 ms
+      fails.
 - [ ] It runs on every runtime from Task 6 and on PyTorch.
 - [ ] Composites are reported as their own group, never mixed into the bars for real
       images.
@@ -1445,7 +1461,11 @@ the chosen runtime.
 
 - [ ] Validation reports reviewed for every trained design.
 - [ ] One run and its runtime selected, its exports verified, and the choice recorded
-      here.
+      here. If several pass the quality bars, the fastest wins.
+- [ ] If none passes: the edge path or other quality work first, no speed work.
+- [ ] If one passes: speed is next, starting with Task 8g. Decide whether speed work that can
+      change the mask (int8, input size, decoder) comes before Task 15, because the test runs
+      only once.
 - [ ] Checkpoint C approved.
 
 ---
@@ -1459,13 +1479,13 @@ the chosen runtime.
 entry, before any inference. It then scores against the set's reviewed references
 through the timed path and reports:
 - pass or fail per bar;
-- p95 against 30 ms, with per-stage times;
+- p95 against the 100 ms bar and the 30 and 15 ms goals, with per-stage times;
 - worst-image sheets;
 - `u2net-aspect`'s recorded results, side by side.
 
 Quality is scored on the Mac, with the selected export on ONNX Runtime CPU. The latency
-verdict comes from running the same export on the x86 target with Task 8's image
-(images only, no scoring), and the report includes both.
+verdict comes from Task 8g, which measures the same export on the x86 target (images only,
+no scoring), and the report includes both.
 
 **Acceptance criteria:**
 - [ ] A second attempt fails before inference, even after an interrupted first one.
@@ -1475,7 +1495,7 @@ verdict comes from running the same export on the x86 target with Task 8's image
 **Verification:** standard checks. After explicit approval, run it once and review the
 worst-image sheets on light and dark.
 
-**Dependencies:** Task 14
+**Dependencies:** Tasks 14, 8g
 
 **Files:** `src/huginn/vehicles/mask_model.py`, `src/huginn/cli.py`,
 `tests/test_vehicle_mask.py`, `README.md`
