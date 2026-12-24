@@ -632,6 +632,28 @@ def _mask_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mask_freeze(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.mask_data import freeze_dataset
+
+    try:
+        dataset = freeze_dataset(
+            args.batch, approve_review=args.approve_review, output_root=args.output_root
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles mask freeze: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+    counts, sample = manifest["counts"], manifest["sample"]
+    print(f"mask dataset: {dataset}")
+    for split, part in counts["splits"].items():
+        print(f"{split}: {json.dumps(part)}")
+    print(f"excluded: {json.dumps(counts['excluded'])}")
+    print(f"sample: {sample['rejected']} of {sample['rows']} rejected")
+    return 0
+
+
 def _mask_teacher_check(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
@@ -767,6 +789,23 @@ def _add_mask_commands(vehicles) -> None:
     prepare.add_argument("--seed", type=int, default=42)
     prepare.add_argument("--output-root", default="data/vehicles/mask/labeling")
     prepare.set_defaults(func=_mask_prepare)
+    freeze = mask.add_parser(
+        "freeze",
+        help="validate a human-checked review and publish the mask dataset",
+        description=(
+            "Every review row must be checked. Rejected masks, look-alikes of frozen test "
+            "images and images marked no_vehicle in the usability dataset are left out and "
+            "listed with their reasons. The batch is never modified."
+        ),
+    )
+    freeze.add_argument("batch", help="review batch directory")
+    freeze.add_argument(
+        "--approve-review",
+        action="store_true",
+        help="attest that a human checked every row of review.csv",
+    )
+    freeze.add_argument("--output-root", default="data/vehicles/mask/datasets")
+    freeze.set_defaults(func=_mask_freeze)
     check = mask.add_parser(
         "teacher-check",
         help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",

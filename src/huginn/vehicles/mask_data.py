@@ -20,16 +20,23 @@ references were made, in one or more sessions (see its docstring).
 
 ``prepare_review`` turns a finished run into a review batch: label choice, automatic
 checks, train/validation splits, sheets and a blank review.csv.
+
+``apply_agent_review`` writes the agent's first pass into it. Once a human has checked
+every row, ``freeze_dataset`` publishes the label masks without the rejected ones, the
+look-alikes of frozen test images and the images without a vehicle.
 """
 
+import csv
 import dataclasses
 import fcntl
 import hashlib
 import json
 import os
 import random
+import shutil
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -55,7 +62,7 @@ from .background_eval import (
 from .dataset import _dhash, _snapshot_bytes
 from .images import decode_image
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
-from .usability_data import _orientation_splits, _snapshot_inventory
+from .usability_data import _orientation_splits, _snapshot_inventory, check_human
 from .usability_synthetic import Source
 
 NEAR_DUPLICATE = 4  # dHash-v1 Hamming distance, normal or mirrored
@@ -89,9 +96,8 @@ def _read(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def tested_images(usability_run: str | Path) -> dict[str, list[str]]:
-    """SHA-256 → the test splits it is in (orientation, usability), via the run's manifest."""
-    run = _safe_absolute(usability_run)
+def _usability_examples(run: Path) -> tuple[dict, list[dict]]:
+    """A usability run's manifest and the examples of the dataset it was trained on."""
     manifest = _read(run / "manifest.json")
     if manifest.get("kind") != "usability-run":
         raise ValueError(f"not a usability run: {run}")
@@ -101,7 +107,12 @@ def tested_images(usability_run: str | Path) -> dict[str, list[str]]:
     )
     if dataset_manifest.get("kind") != "usability-dataset":
         raise ValueError(f"not a usability dataset: {dataset}")
-    examples = _read(_checked(dataset, "examples.json", dataset_manifest["examples_sha256"]))
+    return manifest, _read(_checked(dataset, "examples.json", dataset_manifest["examples_sha256"]))
+
+
+def tested_images(usability_run: str | Path) -> dict[str, list[str]]:
+    """SHA-256 → the test splits it is in (orientation, usability), via the run's manifest."""
+    manifest, examples = _usability_examples(_safe_absolute(usability_run))
     orientation_run = _safe_absolute(manifest["orientation_run_path"])
     run_manifest = _read(
         _checked(orientation_run, "manifest.json", manifest["orientation_manifest_sha256"])
@@ -607,9 +618,9 @@ def choose_label(image: Image.Image, mask: Image.Image) -> tuple[Image.Image, st
     return mask, "teacher"
 
 
-def outline(mask: Image.Image) -> np.ndarray:
+def outline(mask: Image.Image, size: tuple[int, int] = OUTLINE_SIZE) -> np.ndarray:
     """The mask in the model's padded square frame, reduced, to compare outlines."""
-    return np.asarray(ImageOps.pad(mask, OUTLINE_SIZE, method=Image.Resampling.BOX, color=0))
+    return np.asarray(ImageOps.pad(mask, size, method=Image.Resampling.BOX, color=0))
 
 
 def same_outline(a: np.ndarray, b: np.ndarray) -> bool:
@@ -659,12 +670,23 @@ REVIEW_FIELDS = (
     "checked_by",
     "checked_at",
 )
+REVIEW_CONTEXT = REVIEW_FIELDS[: REVIEW_FIELDS.index("status")]
+
+
+def _review_context(row: dict) -> dict:
+    """The review.csv columns that identify a label; a reviewer never edits them."""
+    return {**{key: str(row[key]) for key in REVIEW_CONTEXT}, "checks": " ".join(row["checks"])}
 
 
 def label_path(batch: Path, manifest: dict, row: dict) -> Path:
     """A label's mask file: real alphas are in the batch, teacher masks stay in their run."""
     root = batch if row["label_source"] == "real_alpha" else Path(manifest["teacher_run"])
     return root / "masks" / row["mask"]
+
+
+def _open_mask(path: Path) -> Image.Image:
+    with Image.open(path) as stored:
+        return stored.convert("L")
 
 
 def _batch_counts(rows: list[dict]) -> dict:
@@ -731,8 +753,7 @@ def prepare_review(
         for source in eligibility["eligible"]:
             sha = source["sha256"]
             raw = _snapshot_bytes(snapshot, unique[sha])
-            with Image.open(run / "masks" / masks[sha]["mask"]) as stored:
-                mask = stored.convert("L")
+            mask = _open_mask(run / "masks" / masks[sha]["mask"])
             label, label_source = choose_label(decode_full(raw), mask)
             file, checksum = masks[sha]["mask"], masks[sha]["mask_sha256"]
             if label_source == "real_alpha":
@@ -807,8 +828,7 @@ def prepare_review(
         }
         items = []
         for row in pool:
-            with Image.open(label_path(staged, manifest, row)) as stored:
-                alpha = stored.convert("L")
+            alpha = _open_mask(label_path(staged, manifest, row))
             text = (
                 f"{row['row']}  {row['name']}  {row['width']}x{row['height']}  "
                 f"{row['label_source']}  {' '.join(row['checks'])}"
@@ -816,12 +836,7 @@ def prepare_review(
             image = decode_full(_snapshot_bytes(snapshot, unique[row["sha256"]]))
             items.append((text, image, alpha))
         write_sheets(items, staged / "sheets")
-        context = REVIEW_FIELDS[: REVIEW_FIELDS.index("status")]
-        _write_csv(
-            staged / "review.csv",
-            REVIEW_FIELDS,
-            [{**{k: row[k] for k in context}, "checks": " ".join(row["checks"])} for row in pool],
-        )
+        _write_csv(staged / "review.csv", REVIEW_FIELDS, map(_review_context, pool))
         guide = REVIEW_GUIDE.read_bytes()
         (staged / "review-guide.md").write_bytes(guide)
         (staged / "labels.json").write_bytes(_json_bytes(rows))
@@ -829,6 +844,253 @@ def prepare_review(
         manifest["file_sha256"] = {"labels.json": _sha256(staged / "labels.json")}
         (staged / "manifest.json").write_bytes(_json_bytes(manifest))
         destination = root / batch_id
+        _publish(staged, destination)
+    return destination
+
+
+# --- agent review ---------------------------------------------------------------------
+
+STATUSES = ("accepted", "rejected")
+REJECT_REASONS = ("missing_part", "shadow", "background", "edge", "no_vehicle")
+
+
+def read_review(batch: Path) -> list[dict]:
+    with (batch / "review.csv").open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream, restval="")
+        if tuple(reader.fieldnames or ()) != REVIEW_FIELDS:
+            raise ValueError(f"review.csv must have the columns {', '.join(REVIEW_FIELDS)}")
+        return list(reader)
+
+
+def check_decision(status: str, reason: str) -> None:
+    """One review decision is consistent: a known status, and a known reason iff rejected."""
+    if status not in STATUSES:
+        raise ValueError(f"unknown status {status!r}")
+    if status == "rejected" and reason not in REJECT_REASONS:
+        raise ValueError(f"rejected needs one of the reasons {', '.join(REJECT_REASONS)}")
+    if status == "accepted" and reason:
+        raise ValueError("accepted cannot have a reason")
+
+
+def apply_agent_review(batch: str | Path, decisions: dict[str, dict]) -> dict:
+    """Write the agent's first pass into review.csv and return its counts.
+
+    ``decisions`` maps every row name to ``{"status", "reason"}``. ``checked_by`` and
+    ``checked_at`` are never touched, and a batch with any checked row is refused.
+    """
+    batch = _safe_absolute(batch)
+    rows = read_review(batch)
+    names = {row["name"] for row in rows}
+    if decisions.keys() - names:
+        raise ValueError(f"unknown names: {sorted(decisions.keys() - names)[:5]}")
+    if names - decisions.keys():
+        raise ValueError(f"{len(names - decisions.keys())} rows have no agent decision")
+    if any(row["checked_by"] or row["checked_at"] for row in rows):
+        raise ValueError("review already has human-checked rows; agent review refused")
+    for row in rows:
+        decision = {"reason": "", **decisions[row["name"]]}
+        if decision.keys() != {"status", "reason"}:
+            raise ValueError(f"{row['name']}: agent decisions may only set status and reason")
+        try:
+            check_decision(**decision)
+        except ValueError as exc:
+            raise ValueError(f"{row['name']}: {exc}") from None
+        agent = {f"agent_{key}": value for key, value in decision.items()}
+        row |= {**decision, **agent, "annotator": "agent"}
+    staged = batch / ".review.csv.tmp"
+    staged.unlink(missing_ok=True)
+    _write_csv(staged, REVIEW_FIELDS, rows)
+    staged.replace(batch / "review.csv")
+    return _rejections(rows)
+
+
+def _rejections(rows: list[dict]) -> dict:
+    reasons = Counter(row["reason"] for row in rows if row["status"] == "rejected")
+    return {
+        "rows": len(rows),
+        "rejected": reasons.total(),
+        "reasons": dict(sorted(reasons.items())),
+    }
+
+
+# --- freeze ---------------------------------------------------------------------------
+
+DATASET_ROOT = "data/vehicles/mask/datasets"
+LOOK_ALIKE_IOU = 0.97
+LOOK_ALIKE_SIZE = (224, 224)  # the model's padded input
+EXCLUSIONS = ("rejected", "frozen_look_alike", "no_vehicle")
+
+
+def frozen_look_alikes(
+    masks: Iterable[tuple[str, Image.Image]], references: Iterable[tuple[str, Image.Image]]
+) -> dict[str, dict]:
+    """Mask name → the frozen reference with its outline, for masks that have one.
+
+    Two IoUs are taken in the padded frame, normal and mirrored, and the higher counts: on
+    the soft alphas, and on the vehicle (alpha >= 0.5). See-through windows in only one of
+    the two masks lower the first, soft edges the second.
+    """
+    names, frozen = zip(*((n, outline(m, LOOK_ALIKE_SIZE)) for n, m in references), strict=True)
+    frozen = np.stack([*frozen, *(reference[:, ::-1] for reference in frozen)])
+    frozen = frozen.reshape(len(frozen), -1)
+    kinds = [(others, others.sum(1)) for others in (frozen, frozen >= VEHICLE)]
+    found = {}
+    for name, image in masks:
+        alpha = outline(image, LOOK_ALIKE_SIZE).ravel()
+        best = np.zeros(len(frozen))
+        for (others, areas), mask in zip(kinds, (alpha, alpha >= VEHICLE), strict=True):
+            area = mask.sum()
+            # The ratio of the areas bounds the IoU, and skips nearly every comparison.
+            near = np.minimum(areas, area) >= LOOK_ALIKE_IOU * np.maximum(areas, area)
+            shared = np.minimum(others[near], mask).sum(1)
+            union = np.maximum(areas[near] + area - shared, 1)
+            best[near] = np.maximum(best[near], shared / union)
+        nearest = int(best.argmax())
+        if best[nearest] >= LOOK_ALIKE_IOU:
+            found[name] = {
+                "match": names[nearest % len(names)],
+                "iou": float(best[nearest]),
+                "mirrored": nearest >= len(names),
+            }
+    return found
+
+
+def _checked_review(batch: Path, labels: list[dict]) -> list[dict]:
+    """The review's rows, if they are the batch's rows and a human has checked each one."""
+    rows = read_review(batch)
+    expected = {row["name"]: _review_context(row) for row in labels if row["row"] is not None}
+    names = [row["name"] for row in rows]
+    if len(set(names)) != len(names) or set(names) != expected.keys():
+        raise ValueError("review.csv has missing, unknown or repeated names")
+    for row in rows:
+        for key, value in expected[row["name"]].items():
+            if row[key] != value:
+                raise ValueError(f"{row['name']}: {key} was edited")
+        check_human(row)
+        try:
+            check_decision(row["status"], row["reason"])
+        except ValueError as exc:
+            raise ValueError(f"{row['name']}: {exc}") from None
+    return rows
+
+
+def freeze_dataset(
+    batch: str | Path, *, approve_review: bool = False, output_root: str | Path = DATASET_ROOT
+) -> Path:
+    """Validate a human-checked review batch and publish the mask dataset.
+
+    Publishes ``examples.json`` (every image kept: its row in the batch's labels.json and
+    its review result, if it was reviewed), ``masks/`` (their labels), ``excluded.json``
+    (the others, with their reasons), a copy of review.csv and a manifest. The images stay
+    in the snapshot. Excluded are rejected masks, look-alikes of a frozen test image (by
+    the teacher's mask, see ``frozen_look_alikes``) and images marked ``no_vehicle`` in the
+    usability dataset. The batch and the teacher run are only read.
+    """
+    if not approve_review:
+        raise ValueError("freezing needs --approve-review after the human check of every row")
+    batch, root = _safe_absolute(batch), _safe_absolute(output_root)
+    manifest = _read(batch / "manifest.json")
+    if manifest.get("kind") != "mask-review-batch":
+        raise ValueError(f"not a mask review batch: {batch}")
+    run = _safe_absolute(manifest["teacher_run"])
+    for other in (batch, run):
+        if root == other or root in other.parents or other in root.parents:
+            raise ValueError(f"input and output trees overlap: {other}")
+    labels = _read(_checked(batch, "labels.json", manifest["file_sha256"]["labels.json"]))
+    masks = {}
+    for row in labels:
+        path = label_path(batch, manifest, row)
+        masks[row["sha256"]] = _checked(path.parent, path.name, row["mask_sha256"])
+    review = _checked_review(batch, labels)
+
+    _checked(run, "manifest.json", manifest["teacher_manifest_sha256"])
+    teacher, teacher_labels, _ = load_teacher_run(run)
+    frozen_set = _safe_absolute(teacher["frozen_set"])
+    _checked(frozen_set, "manifest.json", teacher["frozen_manifest_sha256"])
+    _, items = load_frozen_set(frozen_set)
+    look_alikes = frozen_look_alikes(
+        ((row["sha256"], _open_mask(run / "masks" / row["mask"])) for row in teacher_labels),
+        ((i["name"], _open_mask(frozen_set / "references" / i["reference"])) for i in items),
+    )
+    usability_run = _safe_absolute(teacher["usability_run"])
+    _checked(usability_run, "manifest.json", teacher["usability_manifest_sha256"])
+    _, usability = _usability_examples(usability_run)
+    no_vehicle = {row["sha256"] for row in usability if "no_vehicle" in row["reasons"]}
+
+    results = {
+        row["name"]: {key: row[key] for key in REVIEW_FIELDS if key not in REVIEW_CONTEXT}
+        for row in review
+    }
+    examples, excluded = [], []
+    for row in labels:
+        entry = {**row, "review": results.get(row["name"])}
+        look_alike = look_alikes.get(row["sha256"])
+        hits = (
+            entry["review"] is not None and entry["review"]["status"] == "rejected",
+            look_alike is not None,
+            row["sha256"] in no_vehicle,
+        )
+        reasons = [name for name, hit in zip(EXCLUSIONS, hits, strict=True) if hit]
+        if reasons:
+            excluded.append({**entry, "reasons": reasons, "look_alike": look_alike})
+        else:
+            examples.append(entry)
+    sampled = {row["name"] for row in labels if row["sampled"]}
+    sample = _rejections([row for row in review if row["name"] in sampled])
+
+    created, dataset_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".freeze-", dir=root) as temporary:
+        staged = Path(temporary) / "dataset"
+        (staged / "masks").mkdir(parents=True)
+        for row in examples:
+            shutil.copyfile(masks[row["sha256"]], staged / "masks" / row["mask"])
+        (staged / "examples.json").write_bytes(_json_bytes(examples))
+        (staged / "excluded.json").write_bytes(_json_bytes(excluded))
+        shutil.copyfile(batch / "review.csv", staged / "review.csv")
+        inputs = (
+            *("snapshot", "snapshot_manifest_sha256"),
+            *("frozen_set", "frozen_manifest_sha256"),
+            *("usability_run", "usability_manifest_sha256"),
+        )
+        dataset_manifest = {
+            "format_version": 1,
+            "kind": "mask-dataset",
+            "dataset_id": dataset_id,
+            "created_at": created.isoformat(),
+            "batch": str(batch),
+            "batch_manifest_sha256": _sha256(batch / "manifest.json"),
+            "teacher_run": str(run),
+            "teacher_manifest_sha256": manifest["teacher_manifest_sha256"],
+            **{key: teacher[key] for key in inputs},
+            "rules": {
+                **manifest["rules"],
+                "rejected": "by the human check of the review",
+                "frozen_look_alike": (
+                    f"teacher mask and a frozen reference with IoU >= {LOOK_ALIKE_IOU} in the "
+                    f"{LOOK_ALIKE_SIZE[0]} px padded frame, normal or mirrored, on the soft "
+                    f"alphas or on alpha >= {VEHICLE}"
+                ),
+                "no_vehicle": "marked no_vehicle in the usability run's dataset",
+            },
+            "counts": {
+                **_batch_counts(examples),
+                "excluded": {
+                    name: sum(name in row["reasons"] for row in excluded) for name in EXCLUSIONS
+                },
+            },
+            "sample": {
+                **sample,
+                "rejection_rate": sample["rejected"] / sample["rows"] if sample["rows"] else None,
+            },
+            "file_sha256": {
+                name: _sha256(staged / name)
+                for name in ("examples.json", "excluded.json", "review.csv")
+            },
+            **_code_provenance(),
+        }
+        (staged / "manifest.json").write_bytes(_json_bytes(dataset_manifest))
+        destination = root / dataset_id
         _publish(staged, destination)
     return destination
 

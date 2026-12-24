@@ -22,6 +22,7 @@ from torchvision.models import resnet18
 from huginn.vehicles import background, mask_runtime, training, usability_model
 from huginn.vehicles import mask_model as model
 from huginn.vehicles.background import cutout, decode_full
+from huginn.vehicles.background_eval import iou as background_iou
 
 
 @pytest.fixture
@@ -1514,6 +1515,416 @@ def test_prepare_command_reads_a_run_as_the_teacher_publishes_it(teacher_inputs,
     unfinished = _teach(teacher_inputs, limit=1).path
     assert main(["vehicles", "mask", "prepare", str(unfinished), "--output-root", str(root)]) == 1
     assert "not a finished teacher run" in capsys.readouterr().err
+
+
+# --- agent review and freeze -------------------------------------------------------------
+
+
+def _add_exclusions(run: Path, twin: str, reasons: dict[str, list[str]], tmp_path) -> None:
+    """Give a run the frozen set and usability run a freeze reads its exclusions from.
+
+    The frozen image is unrelated; its reference is the mask ``twin``, mirrored and larger.
+    ``reasons`` is SHA-256 → the usability review's reasons.
+    """
+    frozen = tmp_path / "frozen"
+    (frozen / "images").mkdir(parents=True)
+    (frozen / "references").mkdir()
+    (frozen / "images/frozen.png").write_bytes(_bytes(_pattern(99, (600, 320))))
+    with Image.open(run / "masks" / f"{twin}.png") as mask:
+        ImageOps.mirror(mask.resize((600, 320))).save(frozen / "references/frozen.png")
+    item = {
+        "name": "frozen.png",
+        "sha256": _sha(frozen / "images/frozen.png"),
+        "reference": "frozen.png",
+        "reference_sha256": _sha(frozen / "references/frozen.png"),
+    }
+    _write_json(frozen / "manifest.json", {"kind": "background-eval-frozen", "items": [item]})
+
+    dataset, usability = tmp_path / "usability-dataset", tmp_path / "usability-run"
+    examples = [{"sha256": key, "reasons": value} for key, value in reasons.items()]
+    _write_json(dataset / "examples.json", examples)
+    _write_json(
+        dataset / "manifest.json",
+        {"kind": "usability-dataset", "examples_sha256": _sha(dataset / "examples.json")},
+    )
+    _write_json(
+        usability / "manifest.json",
+        {
+            "kind": "usability-run",
+            "dataset_path": str(dataset),
+            "dataset_manifest_sha256": _sha(dataset / "manifest.json"),
+        },
+    )
+    manifest = json.loads((run / "manifest.json").read_text())
+    inputs = {
+        "frozen_set": str(frozen),
+        "frozen_manifest_sha256": _sha(frozen / "manifest.json"),
+        "usability_run": str(usability),
+        "usability_manifest_sha256": _sha(usability / "manifest.json"),
+    }
+    _write_json(run / "manifest.json", {**manifest, **inputs})
+
+
+@pytest.fixture
+def dataset_run(review_run, tmp_path):
+    """``review_run`` where ``pattern-5`` has the outline of the frozen reference.
+
+    ``pattern-7`` has no vehicle; ``pattern-8`` is unusable, but has one.
+    """
+    run, sha = review_run
+    reasons = {
+        sha["pattern-7.png"]: ["no_vehicle"],
+        sha["pattern-8.png"]: ["too_small"],
+        sha["pattern-9.png"]: [],
+        "0" * 64: ["no_vehicle"],  # not in this run
+    }
+    _add_exclusions(run, sha["pattern-5.png"], reasons, tmp_path)
+    return run, sha
+
+
+def _edit_review(batch: Path, edit) -> None:
+    """Rewrite review.csv after ``edit(rows)`` changed the rows in place."""
+    path = batch / "review.csv"
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    fields = list(rows[0])
+    edit(rows)
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _check_all(rows) -> None:
+    for row in rows:
+        row |= {"checked_by": "Felix", "checked_at": "2026-12-28T10:00:00+00:00"}
+
+
+def _checked_batch(run, tmp_path, rejected=None, sample=8) -> Path:
+    """A batch after the agent's pass and the human check; ``rejected`` is name → reason."""
+    from huginn.vehicles import mask_data
+
+    batch, _, review, _ = _prepare(run, tmp_path, sample=sample)
+    decisions = {row["name"]: {"status": "accepted"} for row in review}
+    for name, reason in (rejected or {}).items():
+        decisions[name] = {"status": "rejected", "reason": reason}
+    mask_data.apply_agent_review(batch, decisions)
+    _edit_review(batch, _check_all)
+    return batch
+
+
+def _freeze(batch, tmp_path, **kwargs):
+    from huginn.vehicles import mask_data
+
+    kwargs = {"approve_review": True, "output_root": tmp_path / "datasets", **kwargs}
+    dataset = mask_data.freeze_dataset(batch, **kwargs)
+    files = ("examples.json", "excluded.json", "manifest.json")
+    return dataset, *(json.loads((dataset / name).read_text()) for name in files)
+
+
+def test_the_agent_review_fills_everything_but_the_human_check(review_run, tmp_path):
+    from huginn.vehicles import mask_data
+
+    batch, _, review, _ = _prepare(review_run[0], tmp_path, sample=4)
+    before = _tree(batch)
+    decisions = {row["name"]: {"status": "accepted"} for row in review}
+    decisions[review[0]["name"]] = {"status": "rejected", "reason": "background"}
+    counts = mask_data.apply_agent_review(batch, decisions)
+    assert counts == {"rows": len(review), "rejected": 1, "reasons": {"background": 1}}
+    filled = mask_data.read_review(batch)
+    for blank, row in zip(review, filled, strict=True):
+        status = "rejected" if row["name"] == review[0]["name"] else "accepted"
+        reason = "background" if status == "rejected" else ""
+        assert row == {
+            **blank,
+            "status": status,
+            "reason": reason,
+            "agent_status": status,
+            "agent_reason": reason,
+            "annotator": "agent",
+        }
+        assert row["checked_by"] == row["checked_at"] == ""
+    after = _tree(batch)
+    assert {name for name in after if after[name] != before.get(name)} == {"review.csv"}
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda d, first: d.update({"nope.png": {"status": "accepted"}}), "unknown names"),
+        (lambda d, first: d.pop(first), "1 rows have no agent decision"),
+        (lambda d, first: d.update({first: {"status": "fine"}}), "unknown status"),
+        (lambda d, first: d.update({first: {"status": "rejected"}}), "needs one of the reasons"),
+        (
+            lambda d, first: d.update({first: {"status": "rejected", "reason": "ugly"}}),
+            "needs one of the reasons",
+        ),
+        (
+            lambda d, first: d.update({first: {"status": "accepted", "reason": "edge"}}),
+            "accepted cannot have a reason",
+        ),
+        (
+            lambda d, first: d.update({first: {"status": "accepted", "checked_by": "Felix"}}),
+            "may only set",
+        ),
+    ],
+)
+def test_inconsistent_agent_decisions_change_nothing(review_run, tmp_path, change, message):
+    from huginn.vehicles import mask_data
+
+    batch, _, review, _ = _prepare(review_run[0], tmp_path, sample=4)
+    before = _tree(batch)
+    decisions = {row["name"]: {"status": "accepted"} for row in review}
+    change(decisions, review[0]["name"])
+    with pytest.raises(ValueError, match=message):
+        mask_data.apply_agent_review(batch, decisions)
+    assert _tree(batch) == before
+
+
+def test_the_agent_never_overwrites_a_human_check(review_run, tmp_path):
+    from huginn.vehicles import mask_data
+
+    batch, _, review, _ = _prepare(review_run[0], tmp_path, sample=4)
+    _edit_review(batch, lambda rows: rows[1].update(checked_by="Felix"))
+    with pytest.raises(ValueError, match="human-checked"):
+        mask_data.apply_agent_review(batch, {r["name"]: {"status": "accepted"} for r in review})
+
+
+def test_a_frozen_dataset_holds_every_label_but_the_excluded_ones(dataset_run, tmp_path):
+    from huginn.vehicles import mask_data
+
+    run, sha = dataset_run
+    names = {key: f"{value[:16]}.png" for key, value in sha.items()}
+    batch = _checked_batch(
+        run, tmp_path, {names["empty.png"]: "missing_part", names["full.png"]: "background"}
+    )
+    dataset, examples, excluded, manifest = _freeze(batch, tmp_path)
+    rows = {row["sha256"]: row for row in json.loads((batch / "labels.json").read_text())}
+    out = {sha[n] for n in ("empty.png", "full.png", "pattern-5.png", "pattern-7.png")}
+    assert {row["sha256"] for row in excluded} == out
+    assert {row["sha256"] for row in examples} == set(sha.values()) - out
+
+    review = {row["name"]: row for row in mask_data.read_review(batch)}
+    checked = ("status", "reason", "agent_status", "agent_reason", "annotator")
+    checked += ("checked_by", "checked_at")
+    for row in examples + excluded:
+        result = review.get(row["name"])
+        assert row["review"] == (result and {key: result[key] for key in checked})
+        assert rows[row["sha256"]].items() <= row.items()  # split, group, checks, source, …
+    assert any(row["review"] is None for row in examples)
+    assert any(row["label_source"] == "real_alpha" for row in examples)
+
+    stored = {path.name: _sha(path) for path in (dataset / "masks").iterdir()}
+    assert stored == {row["mask"]: row["mask_sha256"] for row in examples}
+    assert manifest["kind"] == "mask-dataset" and manifest["dataset_id"] == dataset.name
+    assert manifest["batch_manifest_sha256"] == _sha(batch / "manifest.json")
+    assert manifest["teacher_manifest_sha256"] == _sha(run / "manifest.json")
+    assert manifest["file_sha256"] == {
+        name: _sha(dataset / name) for name in ("examples.json", "excluded.json", "review.csv")
+    }
+    assert (dataset / "review.csv").read_bytes() == (batch / "review.csv").read_bytes()
+    assert manifest["counts"]["images"] == len(examples) == 16
+    assert sum(part["images"] for part in manifest["counts"]["splits"].values()) == 16
+
+
+def test_look_alikes_and_images_without_a_vehicle_are_listed_with_their_reason(
+    dataset_run, tmp_path
+):
+    run, sha = dataset_run
+    _, examples, excluded, manifest = _freeze(_checked_batch(run, tmp_path), tmp_path)
+    rows = {row["sha256"]: row for row in excluded}
+    assert set(rows) == {sha["pattern-5.png"], sha["pattern-7.png"]}
+    twin = rows[sha["pattern-5.png"]]
+    assert twin["reasons"] == ["frozen_look_alike"]
+    assert twin["look_alike"]["match"] == "frozen.png" and twin["look_alike"]["mirrored"]
+    assert twin["look_alike"]["iou"] >= 0.97
+    empty = rows[sha["pattern-7.png"]]
+    assert empty["reasons"] == ["no_vehicle"] and empty["look_alike"] is None
+    assert sha["pattern-8.png"] in {row["sha256"] for row in examples}  # unusable, but a vehicle
+    counts = manifest["counts"]["excluded"]
+    assert counts == {"rejected": 0, "frozen_look_alike": 1, "no_vehicle": 1}
+
+
+def test_look_alikes_are_found_by_the_teacher_mask_even_if_the_label_is_a_real_alpha(tmp_path):
+    cut_out = _car()
+    ImageDraw.Draw(cut_out).rectangle((85, 35, 135, 65), fill=(0, 0, 0, 0))  # empty windows
+    items = {"windows.png": (cut_out, _car().getchannel("A"), False)}
+    run, sha = _publish_teacher_run(tmp_path, items)
+    _add_exclusions(run, sha["windows.png"], {}, tmp_path)
+    _, examples, (row,), _ = _freeze(_checked_batch(run, tmp_path, sample=1), tmp_path)
+    assert not examples and row["label_source"] == "real_alpha"
+    assert row["reasons"] == ["frozen_look_alike"]
+
+
+def test_an_image_excluded_twice_keeps_both_reasons(dataset_run, tmp_path):
+    run, sha = dataset_run
+    name = f"{sha['pattern-7.png'][:16]}.png"
+    batch = _checked_batch(run, tmp_path, {name: "no_vehicle"}, sample=20)
+    _, _, excluded, manifest = _freeze(batch, tmp_path)
+    (row,) = (row for row in excluded if row["name"] == name)
+    assert row["reasons"] == ["rejected", "no_vehicle"]
+    assert row["review"]["reason"] == "no_vehicle"
+    assert manifest["counts"]["excluded"]["rejected"] == 1
+
+
+def test_the_rejection_rate_counts_the_sample_not_the_flagged_masks(dataset_run, tmp_path):
+    run, sha = dataset_run
+    _, labels, review, _ = _prepare(run, tmp_path, sample=8)
+    sampled = [row["name"] for row in labels if row["sampled"] and not row["checks"]]
+    flagged = [row["name"] for row in labels if row["checks"] and not row["sampled"]]
+    assert flagged and len(review) == 8 + len(flagged)
+    rejected = {sampled[0]: "shadow", sampled[1]: "edge", flagged[0]: "background"}
+    _, _, _, manifest = _freeze(_checked_batch(run, tmp_path, rejected), tmp_path)
+    assert manifest["counts"]["excluded"]["rejected"] == 3
+    assert manifest["sample"] == {
+        "rows": 8,
+        "rejected": 2,
+        "rejection_rate": 0.25,
+        "reasons": {"edge": 1, "shadow": 1},
+    }
+
+
+def _set(**values):
+    return lambda rows: rows[0].update(values)
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (_set(checked_by=" "), "not checked"),
+        (_set(checked_at=""), "not checked"),
+        (_set(checked_at="yesterday"), "ISO"),
+        (_set(checked_at="2026-12-28T10:00:00+01:00"), "UTC"),
+        (_set(status=""), "unknown status"),
+        (_set(status="rejected"), "needs one of the reasons"),
+        (_set(reason="shadow"), "accepted cannot have a reason"),
+        (_set(name="nope.png"), "names"),
+        (lambda rows: rows.pop(), "names"),
+        (lambda rows: rows.append(rows[0]), "names"),
+        (_set(sha256="0" * 64), "sha256 was edited"),
+        (_set(row="99"), "row was edited"),
+        (_set(label_source="other"), "label_source was edited"),
+        (_set(checks="edited"), "checks was edited"),
+    ],
+)
+def test_an_unchecked_or_edited_review_is_refused(dataset_run, tmp_path, edit, message):
+    batch = _checked_batch(dataset_run[0], tmp_path)
+    _edit_review(batch, edit)
+    with pytest.raises(ValueError, match=message):
+        _freeze(batch, tmp_path)
+    assert not (tmp_path / "datasets").exists()
+
+
+def test_changed_labels_or_inputs_are_refused(dataset_run, tmp_path):
+    run, sha = dataset_run
+    batch = _checked_batch(run, tmp_path)
+    changed = Image.new("L", (300, 160), 255)
+    paths = [
+        batch / "labels.json",
+        batch / "masks" / f"{sha['cutout.png']}.png",
+        run / "masks" / f"{sha['pattern-9.png']}.png",
+        run / "manifest.json",
+        tmp_path / "frozen/manifest.json",
+        tmp_path / "frozen/references/frozen.png",
+        tmp_path / "usability-run/manifest.json",
+        tmp_path / "usability-dataset/examples.json",
+    ]
+    for path in paths:
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n" if path.suffix == ".json" else _bytes(changed))
+        with pytest.raises(ValueError, match="checksum mismatch"):
+            _freeze(batch, tmp_path)
+        path.write_bytes(original)
+    assert not (tmp_path / "datasets").exists()
+    _freeze(batch, tmp_path)
+
+
+def test_nothing_is_published_without_approval_or_after_a_failure(
+    dataset_run, tmp_path, monkeypatch
+):
+    from huginn.vehicles import mask_data
+
+    batch = _checked_batch(dataset_run[0], tmp_path)
+    before = _tree(tmp_path)
+    with pytest.raises(ValueError, match="--approve-review"):
+        mask_data.freeze_dataset(batch, output_root=tmp_path / "datasets")
+    assert _tree(tmp_path) == before
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mask_data, "_publish", fail)
+        with pytest.raises(OSError, match="disk full"):
+            _freeze(batch, tmp_path)
+    assert _tree(tmp_path) == before and list((tmp_path / "datasets").iterdir()) == []
+    first, second = _freeze(batch, tmp_path), _freeze(batch, tmp_path)
+    assert first[0] != second[0] and first[1:3] == second[1:3]
+    assert {k: v for k, v in _tree(tmp_path).items() if not k.startswith("datasets/")} == before
+
+
+def test_a_dataset_inside_its_batch_is_refused(dataset_run, tmp_path):
+    batch = _checked_batch(dataset_run[0], tmp_path)
+    with pytest.raises(ValueError, match="overlap"):
+        _freeze(batch, tmp_path, output_root=batch / "datasets")
+
+
+def _outline_mask(rows: int, *, windows=255, blur=0, size=224) -> Image.Image:
+    """A body of ``rows`` × 100 px with a window area of the given alpha, off-centre."""
+    mask = _alpha((20, 60, 119, 59 + rows), size=(224, 224))
+    ImageDraw.Draw(mask).rectangle((40, 70, 99, 89), fill=windows)
+    return mask.filter(ImageFilter.GaussianBlur(blur)).resize((size, size))
+
+
+@pytest.mark.parametrize(
+    ("mask", "found"),
+    [
+        (_outline_mask(100), True),
+        (_outline_mask(97), True),  # exactly 0.97
+        (_outline_mask(96), False),
+        (ImageOps.mirror(_outline_mask(100)), True),
+        (_outline_mask(100, size=448), True),
+        (_outline_mask(100, windows=130), True),  # see-through windows: only the outline agrees
+        (_alpha((20, 60, 119, 159), size=(224, 224), value=127), False),  # nothing half opaque
+        (_alpha((100, 60, 199, 159), size=(224, 224)), False),  # as large, but elsewhere
+        (Image.new("L", (224, 224), 0), False),
+    ],
+)
+def test_look_alikes_share_a_frozen_outline(mask, found):
+    from huginn.vehicles import mask_data
+
+    references = [("other", _alpha((0, 0, 50, 50), size=(224, 224))), ("car", _outline_mask(100))]
+    twins = mask_data.frozen_look_alikes([("image", mask)], references)
+    assert set(twins) == ({"image"} if found else set())
+    if found:
+        assert twins["image"]["match"] == "car"
+
+
+def test_soft_edges_count_as_the_same_outline():
+    """Edges that are soft in both masks: the halves above 0.5 differ, the alphas hardly do."""
+    from huginn.vehicles import mask_data
+
+    size = (224, 224)
+    one, other = _alpha((20, 60, 119, 159), size=size), _alpha((20, 60, 119, 159), size=size)
+    ImageDraw.Draw(one).rectangle((20, 160, 119, 165), fill=124)
+    ImageDraw.Draw(other).rectangle((20, 160, 119, 165), fill=131)
+    assert background_iou(one, other) < 0.97
+    assert set(mask_data.frozen_look_alikes([("image", one)], [("car", other)])) == {"image"}
+
+
+def test_freeze_command_needs_the_approval_and_reports_the_exclusions(
+    dataset_run, tmp_path, capsys
+):
+    from huginn.cli import main
+
+    batch, root = _checked_batch(dataset_run[0], tmp_path), tmp_path / "datasets"
+    command = ["vehicles", "mask", "freeze", str(batch), "--output-root", str(root)]
+    assert main(command) == 1
+    assert "--approve-review" in capsys.readouterr().err and not root.exists()
+    assert main([*command, "--approve-review"]) == 0
+    (dataset,) = root.iterdir()
+    out = capsys.readouterr().out
+    assert str(dataset) in out and "0 of 8" in out and '"frozen_look_alike": 1' in out
 
 
 # --- exports and runtimes ---------------------------------------------------------------

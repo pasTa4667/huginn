@@ -535,8 +535,8 @@ SPLITS = tuple(SPLIT_FRACTIONS)
 MINIMUMS = {"usable": 1500, "unusable": 40, "unusable_per_eval_split": 8}  # SPEC; warn only
 
 
-def _check_row(row: dict) -> None:
-    """One human-checked review row: checker, UTC time and a consistent decision."""
+def check_human(row: dict) -> None:
+    """A review row names its human checker and the UTC time of the check."""
     name = row["name"]
     if not row["checked_by"].strip() or not row["checked_at"].strip():
         raise ValueError(f"{name}: not checked (checked_by and checked_at are required)")
@@ -547,6 +547,12 @@ def _check_row(row: dict) -> None:
     offset = checked.utcoffset()
     if offset is None or offset.total_seconds() != 0:
         raise ValueError(f"{name}: checked_at must be UTC")
+
+
+def _check_row(row: dict) -> None:
+    """One human-checked review row: checker, UTC time and a consistent decision."""
+    check_human(row)
+    name = row["name"]
     try:
         check_decision(row["label"], row["reasons"].split(), row["note"])
     except ValueError as exc:

@@ -600,6 +600,27 @@ the teacher run:
   numbered `sheets/` and a blank `review.csv`. The rules are in the
   [review guide](docs/vehicle-mask-review-guide.md).
 
+An agent fills in a first pass (`mask_data.apply_agent_review`, which never touches
+`checked_by`). Then a person checks every row and freezes the dataset:
+
+```sh
+uv run huginn vehicles mask freeze data/vehicles/mask/labeling/<batch-id> --approve-review
+```
+
+It refuses unchecked rows, edited context columns and changed labels or inputs, and publishes
+`data/vehicles/mask/datasets/<dataset-id>/`:
+
+- **`examples.json`:** the images kept, each with its row from `labels.json` and its review
+  result, if it was reviewed. `masks/` holds their labels; the images stay in the snapshot.
+- **`excluded.json`:** the images left out, with their reasons:
+  - `rejected`: the review rejected the mask;
+  - `frozen_look_alike`: the teacher's mask has the outline of a frozen test image (IoU of 0.97
+    or more at 224 px, normal or mirrored), so it's probably the same picture on another
+    background;
+  - `no_vehicle`: marked so in the usability dataset.
+- **`manifest.json`:** the inputs' checksums, counts per split and reason, and the share of the
+  seeded sample that was rejected.
+
 ## Vehicle mask head: latency budget
 
 Before any training, the frozen encoder and heads from a usability run, with each
