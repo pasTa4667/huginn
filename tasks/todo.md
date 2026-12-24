@@ -1353,18 +1353,23 @@ publishes the dataset:
 
 Rejected masks are excluded, never edited.
 
-**To decide before the freeze** (found in Task 9). The review shows only 201 images, so it
-won't catch these:
+**Also excluded from the dataset** (found in Task 9, decided by Felix 2026-12-24). The review
+shows only 201 images, so it won't catch these:
 - **Frozen look-alikes:** 8 images show the same car as a frozen test image on another
   background, which dHash misses; 4 frozen images have one in train
-  (`checks/task9/frozen-lookalikes.json`; the ninth pair there is two different cars).
-  Proposal: exclude all nine.
+  (`checks/task9/frozen-lookalikes.json`; the ninth pair there is two different cars). All
+  nine are excluded, because they are too close to leaking test data. Rule: the teacher's mask
+  and a frozen reference have IoU ≥ 0.97 in the padded frame, normal or mirrored, at any dHash
+  distance.
 - **No vehicle:** 21 images are marked `no_vehicle` in the human-checked usability dataset, so
-  their masks cut out text or a silhouette. Proposal: exclude them.
+  their masks cut out text or a silhouette. All are excluded: they matter for usability, and
+  the mask head learns nothing from them.
 
 **Acceptance criteria:**
 - [ ] Freezing refuses unchecked rows, unknown names, and edited labels or CSV context.
 - [ ] Rejected rows are not in the dataset, and the rejection rate is recorded.
+- [ ] Frozen look-alikes and `no_vehicle` images are not in the dataset, and are listed with
+      their reason.
 - [ ] Nothing is published without `--approve-review`.
 
 **Verification:** standard checks.

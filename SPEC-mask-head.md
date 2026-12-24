@@ -90,6 +90,9 @@ Done when:
    `20261201T092816.068320Z-…`, about 9,000. Excluded:
    - the frozen set's 140 images and their near-duplicates (dHash-v1, normal or
      mirrored, Hamming ≤ 4, as in `dataset.py`);
+   - at the freeze (decided 2026-12-24): images whose mask has a frozen reference's outline
+     (IoU ≥ 0.97), which dHash misses on another background, and images marked `no_vehicle`
+     in the usability dataset;
    - for training only, images in the orientation and usability test splits. They may go
      to validation. This keeps unfreezing possible later without contaminating those
      tests.
