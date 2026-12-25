@@ -24,6 +24,9 @@ import hashlib
 import io
 import json
 import math
+import os
+import random
+import shutil
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -64,7 +67,7 @@ from .background_eval import (
     worst,
     write_sheets,
 )
-from .mask_data import SPLITS, _checked, _read, load_mask_dataset
+from .mask_data import SPLITS, UNFINISHED, _checked, _read, load_mask_dataset
 from .mask_synthetic import load_composites
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 from .training import CLASS_ORDER, CONFIG, decide
@@ -587,6 +590,7 @@ def publish_report(
 RUNS_ROOT = "data/vehicles/mask/runs"
 EPOCHS = 20
 SMOKE_STEPS = 2
+PREVIEW = {"real": 5, "composites": 3}  # validation images on every epoch's sheet
 SETTINGS = {
     "seed": 42,
     "device": "cpu",
@@ -657,14 +661,26 @@ def _mask_logits(model: VehicleModel, x: torch.Tensor) -> torch.Tensor:
 
 
 @torch.inference_mode()
-def validation_loss(model: VehicleModel, frames: Frames) -> float:
-    """Mean ``mask_loss`` over all images."""
+def validation_scores(model: VehicleModel, frames: Frames) -> tuple[float, float]:
+    """Mean ``mask_loss`` and mean IoU at alpha 0.5 over all images, in the 224 frame."""
     model.eval()
-    total = 0.0
+    loss = overlap = 0.0
     for index in torch.arange(len(frames)).split(SETTINGS["batch_size"]):
         x, target = frames.batch(index)
-        total += mask_loss(_mask_logits(model, x), target).sum().item()
-    return total / len(frames)
+        logits = _mask_logits(model, x)
+        loss += mask_loss(logits, target).sum().item()
+        found, wanted = logits >= 0, target >= 0.5
+        shared = (found & wanted).sum((1, 2, 3))
+        overlap += (shared / (found | wanted).sum((1, 2, 3)).clamp(min=1)).sum().item()
+    return loss / len(frames), overlap / len(frames)
+
+
+def best_epoch(history: list[dict]) -> dict | None:
+    """The earliest epoch with the lowest loss on real validation images; the bars are on
+    real images, so composites don't choose. None for a smoke run, which has no validation."""
+    if history[0]["validation_loss"] is None:
+        return None
+    return min(history, key=lambda entry: entry["validation_loss"])
 
 
 def fit_decoder(
@@ -673,13 +689,15 @@ def fit_decoder(
     validation: tuple[Frames, Frames] | None,
     steps: int,
     *,
-    log: Callable[[str], None] = print,
-) -> tuple[list[dict], dict | None]:
-    """Train ``model.mask`` in place for ``steps`` updates; the history and the best epoch.
+    after_epoch: Callable[[list[dict]], None],
+    should_stop: Callable[[], str | None] = lambda: None,
+) -> tuple[list[dict], str | None]:
+    """Train ``model.mask`` in place for ``steps`` updates; the history and why it stopped.
 
-    ``validation`` holds real images and composites. Both losses are recorded, but only the
-    real images choose the epoch: the bars are on real images. The decoder ends with the
-    weights of the earliest best epoch. Without ``validation`` nothing is chosen.
+    ``validation`` holds real images and composites, both scored after every epoch.
+    ``after_epoch`` then gets the history so far, and must keep the decoder if it wants it:
+    the model just trains on. ``should_stop`` is asked before every batch. A stop drops the
+    unfinished epoch.
     """
     generator = torch.Generator().manual_seed(SETTINGS["seed"])
     optimizer = torch.optim.AdamW(
@@ -688,15 +706,16 @@ def fit_decoder(
         weight_decay=SETTINGS["weight_decay"],
     )
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps)
-    history, best, kept, step = [], None, None, 0
+    history, step = [], 0
     while step < steps:
-        start = perf_counter()
         model.train()
         order = torch.randperm(len(train), generator=generator)
         flips = torch.rand(len(train), generator=generator) < SETTINGS["flip"]
         batches = order.split(SETTINGS["batch_size"])[: steps - step]
         total = 0.0
         for index in batches:
+            if reason := should_stop():
+                return history, reason
             x, target = train.batch(index, flips[index])
             loss = mask_loss(_mask_logits(model, x), target).mean()
             if not torch.isfinite(loss):
@@ -708,26 +727,42 @@ def fit_decoder(
             total += loss.item() * len(index)
         step += len(batches)
         real, composites = (
-            (validation_loss(model, frames) for frames in validation)
+            (validation_scores(model, frames) for frames in validation)
             if validation
-            else (None, None)
+            else ((None, None), (None, None))
         )
-        entry = {
-            "epoch": len(history) + 1,
-            "steps": len(batches),
-            "learning_rate": schedule.get_last_lr()[0],  # after the epoch
-            "train_loss": total / sum(map(len, batches)),
-            "validation_loss": real,
-            "composite_loss": composites,
-        }
-        history.append(entry)
-        if validation and (best is None or real < best["validation_loss"]):
-            best, kept = entry, copy.deepcopy(model.mask.state_dict())
-        seconds = round(perf_counter() - start, 1)
-        log(json.dumps({**entry, "seconds": seconds}, allow_nan=False))
-    if kept is not None:
-        model.mask.load_state_dict(kept)
-    return history, best
+        history.append(
+            {
+                "epoch": len(history) + 1,
+                "steps": len(batches),
+                "learning_rate": schedule.get_last_lr()[0],  # after the epoch
+                "train_loss": total / sum(map(len, batches)),
+                "validation_loss": real[0],
+                "iou": real[1],
+                "composite_loss": composites[0],
+                "composite_iou": composites[1],
+            }
+        )
+        after_epoch(history)
+    return history, None
+
+
+def _replace(target: Path, write: Callable[[Path], None]) -> None:
+    """Write next to ``target``, then rename: a crash never leaves half a file."""
+    staged = target.with_name(f".{target.name}.partial")
+    write(staged)
+    os.replace(staged, target)
+
+
+def _write_preview(model: VehicleModel, preview: list[Item], directory: Path) -> None:
+    """A sheet of the current masks through the timed path, each with its IoU."""
+    forward = torch_forward(model)
+    shown = []
+    for number, item in enumerate(preview, start=1):
+        alpha = predict(item.raw, forward, usability_threshold=0.5).alpha  # answers unused
+        text = f"{number}  {item.name}  IoU {iou(alpha, item.reference):.3f}"
+        shown.append((text, decode_full(item.raw), alpha))
+    write_sheets(shown, directory)
 
 
 def _frozen_fingerprint(model: VehicleModel, x: torch.Tensor) -> str:
@@ -755,15 +790,22 @@ def train_mask(
     epochs: int = EPOCHS,
     smoke_steps: int | None = None,
     output_root: str | Path = RUNS_ROOT,
+    should_stop: Callable[[], str | None] = lambda: None,
     log: Callable[[str], None] = print,
 ) -> Path:
     """Train ``design``'s decoder on the CPU and publish it; every input is only read.
 
     Trains on the train split's images and composites, with random mirroring. The run holds
-    ``decoder.pt``, ``history.json`` and a manifest that names every input by checksum; the
-    frozen encoder and heads stay in their own runs. The run fails if any of their weights or
-    answers changed. ``smoke_steps`` makes two updates without validation, to check the
-    machinery: nothing is selected, and ``load_mask_run`` refuses the result.
+    ``decoder.pt``, ``history.json``, a manifest that names every input by checksum, and
+    ``sheets/epoch-NN/``: the same few validation images after every epoch. The frozen encoder
+    and heads stay in their own runs. The run fails if any of their weights or answers changed.
+
+    Until it's published, a run lives in ``<output_root>/.unfinished/<id>/``, which has the best
+    decoder so far after every epoch. Once ``should_stop`` returns a reason, that decoder is
+    published right away. A crash leaves the directory behind, without a manifest.
+
+    ``smoke_steps`` makes two updates without validation, to check the machinery: nothing is
+    selected, and ``load_mask_run`` refuses the result.
     """
     if not approve_checkpoint_b:
         raise ValueError("training needs --approve-checkpoint-b after the dataset's review")
@@ -803,60 +845,84 @@ def train_mask(
     log(f"{design}: {json.dumps(counts)}, loaded in {perf_counter() - started:.0f} s")
     probe = train.batch(torch.arange(min(8, len(train))))[0]
     before = _frozen_fingerprint(model, probe)
-    steps = smoke_steps or epochs * math.ceil(len(train) / SETTINGS["batch_size"])
-    history, best = fit_decoder(model, train, validation, steps, log=log)
-    if _frozen_fingerprint(model, probe) != before:
-        raise ValueError("a frozen part changed during training")
+    chooser, preview = random.Random(SETTINGS["seed"]), []
+    for kind, chosen in parts["validation"].items():
+        # An image that is already cut out looks right with any mask: its own alpha bounds it.
+        telling = [pair for pair in chosen if pair[1].get("label_source") != "real_alpha"]
+        for source, row in chooser.sample(telling, min(PREVIEW[kind], len(telling))):
+            name = row["name"] if kind == "real" else row["id"]
+            preview.append(Item(name, source.image(row), source.label(row)))
 
     created, run_id = _new_id()
-    root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".train-", dir=root) as temporary:
-        staged = Path(temporary) / "run"
-        staged.mkdir()
-        torch.save(model.mask.state_dict(), staged / "decoder.pt")
-        _json(staged / "history.json", history)
-        manifest = {
-            "format_version": 1,
-            "kind": "mask-run",
-            "run_id": run_id,
-            "created_at": created.isoformat(),
-            "status": "smoke" if smoke_steps else "selected",
-            "checkpoint_b_approved": True,
-            "design": design,
-            "dataset": str(data.path),
-            "dataset_id": data.manifest["dataset_id"],
-            "dataset_manifest_sha256": _sha256(data.path / "manifest.json"),
-            "synthetic": str(composites.path),
-            "synthetic_id": composites.manifest["synthetic_id"],
-            "synthetic_manifest_sha256": _sha256(composites.path / "manifest.json"),
-            "usability_run": str(run),
-            "usability_run_id": usability_manifest["run_id"],
-            "usability_manifest_sha256": data.manifest["usability_manifest_sha256"],
-            "orientation_run": config["orientation_run_path"],
-            "orientation_run_id": config["orientation_run_id"],
-            "orientation_manifest_sha256": usability_manifest["orientation_manifest_sha256"],
-            "orientation_model_sha256": config["orientation_model_sha256"],
-            "selection": "earliest epoch with the lowest loss on real validation images",
-            "selected_epoch": best and best["epoch"],
-            "selected_validation_loss": best and best["validation_loss"],
-            "steps": steps,
-            "settings": {**SETTINGS, "epochs": len(history)},
-            "counts": counts,
-            "seconds": round(perf_counter() - started, 1),
-            "environment": {
-                **environment(),
-                "torch": torch.__version__,
-                "threads": torch.get_num_threads(),
-            },
-            "file_sha256": {
-                name: _sha256(staged / name) for name in ("decoder.pt", "history.json")
-            },
-            **provenance,
-        }
-        _json(staged / "manifest.json", manifest)
-        destination = root / run_id
-        _publish(staged, destination)
-    return destination
+    work = root / UNFINISHED / run_id
+    work.mkdir(parents=True)
+    epoch_started = perf_counter()
+
+    def after_epoch(history: list[dict]) -> None:
+        nonlocal epoch_started
+        entry, best = history[-1], best_epoch(history)
+        if best is None or best is entry:
+            _replace(work / "decoder.pt", lambda path: torch.save(model.mask.state_dict(), path))
+        _replace(work / "history.json", lambda path: _json(path, history))
+        if preview:
+            _write_preview(model, preview, work / "sheets" / f"epoch-{entry['epoch']:02}")
+        now = perf_counter()
+        line = {"best_epoch": best and best["epoch"], "seconds": round(now - epoch_started, 1)}
+        epoch_started = now
+        log(json.dumps({**entry, **line}, allow_nan=False))
+
+    steps = smoke_steps or epochs * math.ceil(len(train) / SETTINGS["batch_size"])
+    history, stopped = fit_decoder(
+        model, train, validation, steps, after_epoch=after_epoch, should_stop=should_stop
+    )
+    if not history or _frozen_fingerprint(model, probe) != before:
+        shutil.rmtree(work)
+        if not history:
+            raise ValueError("stopped before the first epoch was finished; nothing to keep")
+        raise ValueError("a frozen part changed during training")
+
+    best = best_epoch(history)
+    manifest = {
+        "format_version": 1,
+        "kind": "mask-run",
+        "run_id": run_id,
+        "created_at": created.isoformat(),
+        "status": "smoke" if smoke_steps else "selected",
+        "checkpoint_b_approved": True,
+        "design": design,
+        "dataset": str(data.path),
+        "dataset_id": data.manifest["dataset_id"],
+        "dataset_manifest_sha256": _sha256(data.path / "manifest.json"),
+        "synthetic": str(composites.path),
+        "synthetic_id": composites.manifest["synthetic_id"],
+        "synthetic_manifest_sha256": _sha256(composites.path / "manifest.json"),
+        "usability_run": str(run),
+        "usability_run_id": usability_manifest["run_id"],
+        "usability_manifest_sha256": data.manifest["usability_manifest_sha256"],
+        "orientation_run": config["orientation_run_path"],
+        "orientation_run_id": config["orientation_run_id"],
+        "orientation_manifest_sha256": usability_manifest["orientation_manifest_sha256"],
+        "orientation_model_sha256": config["orientation_model_sha256"],
+        "selection": "earliest epoch with the lowest loss on real validation images",
+        "selected_epoch": best and best["epoch"],
+        "selected_validation_loss": best and best["validation_loss"],
+        "epochs": {"planned": None if smoke_steps else epochs, "done": len(history)},
+        "stopped": stopped,
+        "steps": sum(entry["steps"] for entry in history),
+        "settings": SETTINGS,
+        "counts": counts,
+        "seconds": round(perf_counter() - started, 1),
+        "environment": {
+            **environment(),
+            "torch": torch.__version__,
+            "threads": torch.get_num_threads(),
+        },
+        "file_sha256": {name: _sha256(work / name) for name in ("decoder.pt", "history.json")},
+        **provenance,
+    }
+    _json(work / "manifest.json", manifest)
+    _publish(work, root / run_id)
+    return root / run_id
 
 
 def load_mask_run(run: str | Path) -> tuple[dict, VehicleModel, float]:

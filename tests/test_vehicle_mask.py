@@ -1150,8 +1150,11 @@ def test_session_stops_after_a_signal_or_the_hours(capsys):
     stop = cli._SessionStop(hours=None, clock=lambda: now[0])
     stop.request(2, None)
     assert stop() == "signal"
+    assert "after the current image" in capsys.readouterr().err
     with pytest.raises(KeyboardInterrupt):
         stop.request(2, None)
+    cli._SessionStop(hours=None, what="batch").request(2, None)
+    assert "after the current batch" in capsys.readouterr().err
 
 
 def test_a_new_run_needs_all_its_inputs(teacher_inputs):
@@ -2254,22 +2257,26 @@ def test_the_loss_is_bce_plus_one_minus_soft_iou_per_image():
     assert loss[1].item() == pytest.approx(0, abs=1e-6)
 
 
-def test_the_validation_loss_is_the_mean_over_all_images_in_eval_mode(heads):
+def test_validation_scores_are_means_over_all_images_in_eval_mode(heads):
     encoder, head = heads
     torch.manual_seed(4)
     vehicle = model.VehicleModel(encoder, head, model.decoder("w16e")).train()
     before = copy.deepcopy(vehicle.mask.state_dict())
     pairs = [(_bytes(_pattern(i)), _alpha((5 * i, 9, 200, 90), size=(300, 160))) for i in range(35)]
     frames = model.load_frames(pairs, len(pairs))  # one full batch and a short one
-    loss = model.validation_loss(vehicle, frames)
+    loss, mean_iou = model.validation_scores(vehicle, frames)
     assert all(torch.equal(v, before[k]) for k, v in vehicle.mask.state_dict().items())
     vehicle.eval()
-    singles = []
+    losses, ious = [], []
     with torch.inference_mode():
         for i in range(len(frames)):
             x, target = frames.batch(torch.tensor([i]))
-            singles.append(model.mask_loss(vehicle(x, _inputs(1)[1])[2], target).item())
-    assert loss == pytest.approx(np.mean(singles), rel=1e-5)
+            logits = vehicle(x, _inputs(1)[1])[2]
+            losses.append(model.mask_loss(logits, target).item())
+            alpha = np.rint(torch.sigmoid(logits)[0, 0].numpy() * 255)
+            ious.append(background_iou(alpha, frames.targets[i, 0].numpy()))
+    assert loss == pytest.approx(np.mean(losses), rel=1e-5)
+    assert mean_iou == pytest.approx(np.mean(ious), abs=1e-6) and 0 < mean_iou < 1
 
 
 @pytest.fixture
@@ -2331,7 +2338,10 @@ def test_training_publishes_a_decoder_and_leaves_everything_else_alone(
     run, history, manifest = _train(training_inputs, tmp_path, epochs=3)
     assert {name: _tree(path) for name, path in training_inputs.items()} == before
 
-    assert {path.name for path in run.iterdir()} == {"decoder.pt", "history.json", "manifest.json"}
+    files = {"decoder.pt", "history.json", "manifest.json", "sheets"}
+    assert {path.name for path in run.iterdir()} == files
+    sheets = [str(path.relative_to(run / "sheets")) for path in sorted(run.rglob("*.jpg"))]
+    assert sheets == [f"epoch-0{epoch}/001.jpg" for epoch in (1, 2, 3)]
     assert manifest["file_sha256"] == {n: _sha(run / n) for n in ("decoder.pt", "history.json")}
     assert (manifest["kind"], manifest["status"]) == ("mask-run", "selected")
     assert (manifest["run_id"], manifest["design"]) == (run.name, "w16")
@@ -2353,6 +2363,8 @@ def test_training_publishes_a_decoder_and_leaves_everything_else_alone(
     rates = [entry["learning_rate"] for entry in history]
     assert 2e-3 > rates[0] > rates[1] > rates[2] == pytest.approx(0, abs=1e-9)
     assert manifest["steps"] == sum(entry["steps"] for entry in history) > 0
+    assert (manifest["epochs"], manifest["stopped"]) == ({"planned": 3, "done": 3}, None)
+    assert all(0 <= entry[key] <= 1 for entry in history for key in ("iou", "composite_iou"))
     best = min(history, key=lambda entry: entry["validation_loss"])
     assert manifest["selected_epoch"] == best["epoch"]
     assert manifest["selected_validation_loss"] == best["validation_loss"]
@@ -2373,14 +2385,14 @@ def test_the_earliest_best_epoch_on_real_validation_images_is_kept(
 ):
     states, losses = [], []
 
-    def loss(vehicle, frames):
+    def scores(vehicle, frames):
         """Real images first in every epoch, then composites, whose loss must not count."""
         if len(losses) % 2 == 0:
             states.append(copy.deepcopy(vehicle.mask.state_dict()))
         losses.append([0.5, 0.1, 0.3, 0.9, 0.3, 0.8, 0.4, 0.05][len(losses)])
-        return losses[-1]
+        return losses[-1], 0.9
 
-    monkeypatch.setattr(model, "validation_loss", loss)
+    monkeypatch.setattr(model, "validation_scores", scores)
     run, history, manifest = _train(training_inputs, tmp_path, epochs=4)
     assert [entry["validation_loss"] for entry in history] == [0.5, 0.3, 0.3, 0.4]
     assert [entry["composite_loss"] for entry in history] == [0.1, 0.9, 0.8, 0.05]
@@ -2405,7 +2417,7 @@ def test_about_half_of_the_training_images_are_mirrored_and_no_validation_image(
         return batch(frames, index, flip)
 
     monkeypatch.setattr(model.Frames, "batch", spy)
-    model.fit_decoder(vehicle, train, (validation, validation), 2, log=lambda _: None)
+    model.fit_decoder(vehicle, train, (validation, validation), 2, after_epoch=lambda _: None)
     assert len(flips[40]) == 40 and 10 < sum(flips[40]) < 30
     assert set(flips[3]) == {None}
 
@@ -2415,6 +2427,86 @@ def test_the_same_seed_trains_the_same_decoder(training_inputs, tmp_path):
     assert first[1] == second[1] and first[0] != second[0]
     states = [torch.load(run / "decoder.pt", weights_only=True) for run in (first[0], second[0])]
     assert all(torch.equal(value, states[1][key]) for key, value in states[0].items())
+
+
+def _stop_after(checks: int):
+    """Asks to stop at the check after ``checks`` others; there is one per batch."""
+    left = [checks]
+
+    def should_stop():
+        left[0] -= 1
+        return "signal" if left[0] < 0 else None
+
+    return should_stop
+
+
+def test_a_stopped_training_publishes_its_best_epoch_so_far(training_inputs, tmp_path):
+    _, whole, planned = _train(training_inputs, tmp_path, epochs=4)
+    batches = whole[0]["steps"]
+    # Stopped at the start of epoch 3: the two finished epochs are those of the whole run.
+    run, history, manifest = _train(
+        training_inputs, tmp_path, epochs=4, should_stop=_stop_after(2 * batches)
+    )
+    assert history == whole[:2]
+    assert (manifest["epochs"], manifest["stopped"]) == ({"planned": 4, "done": 2}, "signal")
+    assert manifest["steps"] == 2 * batches and planned["steps"] == 4 * batches
+    best = min(history, key=lambda entry: entry["validation_loss"])
+    assert manifest["selected_epoch"] == best["epoch"]
+    assert model.load_mask_run(run)[0] == manifest
+
+    with pytest.raises(ValueError, match="before the first epoch"):
+        _train(training_inputs, tmp_path, epochs=4, should_stop=_stop_after(0))
+    assert not list((tmp_path / "runs/.unfinished").iterdir())
+
+
+def test_the_best_decoder_is_on_disk_after_every_epoch(training_inputs, tmp_path, monkeypatch):
+    values, epochs, saved = iter([0.5, 0.1, 0.3, 0.1, 0.4, 0.1]), [], []
+    monkeypatch.setattr(model, "validation_scores", lambda *_: (next(values), 0.9))
+
+    def log(line):
+        if not line.startswith("{"):
+            return
+        (work,) = (tmp_path / "runs/.unfinished").iterdir()
+        epochs.append(json.loads(line))
+        saved.append(_sha(work / "decoder.pt"))
+        assert len(json.loads((work / "history.json").read_text())) == len(epochs)
+        assert (work / f"sheets/epoch-0{len(epochs)}/001.jpg").is_file()
+        if len(epochs) == 3:
+            raise OSError("the power is gone")
+
+    with pytest.raises(OSError, match="the power is gone"):
+        _train(training_inputs, tmp_path, epochs=4, log=log)
+    assert [entry["best_epoch"] for entry in epochs] == [1, 2, 2]
+    assert saved[0] != saved[1] == saved[2]
+    (work,) = (tmp_path / "runs/.unfinished").iterdir()
+    assert _sha(work / "decoder.pt") == saved[1]  # what a crash leaves behind
+    with pytest.raises(FileNotFoundError):
+        model.load_mask_run(work)  # not a run: the frozen parts were never checked
+
+
+def test_every_epochs_sheet_shows_the_same_validation_images(
+    training_inputs, tmp_path, monkeypatch
+):
+    shown = []
+    monkeypatch.setattr(model, "write_sheets", lambda items, directory: shown.append(items))
+    _train(training_inputs, tmp_path, epochs=2)
+    names = [[text.split()[1] for text, _, _ in items] for items in shown]
+    assert len(names) == 2 and names[0] == names[1]
+    examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
+    items = json.loads((training_inputs["synthetic"] / "items.json").read_text())
+    real = {
+        row["name"]
+        for row in examples
+        # an image that is already cut out would look right with any mask
+        if row["split"] == "validation" and row["label_source"] != "real_alpha"
+    }
+    assert real
+    composites = {item["id"] for item in items if item["split"] == "validation"}
+    assert len(set(names[0]) & real) == min(5, len(real))
+    assert len(set(names[0]) & composites) == 3
+    assert set(names[0]) <= real | composites
+    for _, image, alpha in shown[0]:
+        assert image.size == alpha.size  # at the source size, as people will see it
 
 
 @pytest.mark.parametrize("part", ["encoder", "usability"])
@@ -2429,7 +2521,7 @@ def test_a_changed_frozen_part_fails_the_run(training_inputs, tmp_path, monkeypa
     monkeypatch.setattr(model, "fit_decoder", touch)
     with pytest.raises(ValueError, match="frozen part changed"):
         _train(training_inputs, tmp_path, epochs=1)
-    assert not list((tmp_path / "runs").glob("*"))
+    assert not [path for path in (tmp_path / "runs").rglob("*") if path.name != ".unfinished"]
 
 
 def test_a_smoke_run_makes_two_updates_and_can_never_be_used(training_inputs, tmp_path):
@@ -2501,10 +2593,29 @@ def test_train_command_needs_the_approval_and_reports_the_epoch(training_inputs,
     assert "--approve-checkpoint-b" in capsys.readouterr().err and not root.exists()
     assert main([*command, "--approve-checkpoint-b", "--epochs", "1"]) == 0
     out = capsys.readouterr().out
-    (run,) = root.iterdir()
+    (run,) = root.glob("2*")
     assert str(run) in out and "selected epoch 1 of 1" in out and '"train_loss"' in out
     assert main([*command, "--approve-checkpoint-b", "--smoke-steps", "2"]) == 0
     assert "smoke run" in capsys.readouterr().out
+
+
+def test_train_command_reports_a_stopped_run(training_inputs, tmp_path, capsys, monkeypatch):
+    from huginn import cli
+
+    asked = []
+
+    class Stop(cli._SessionStop):
+        def __call__(self):
+            asked.append(self.what)
+            return "signal" if len(asked) > 1 else None
+
+    monkeypatch.setattr(cli, "_SessionStop", Stop)
+    command = ["vehicles", "mask", "train", str(training_inputs["dataset"])]
+    command += ["--synthetic", str(training_inputs["synthetic"]), "--design", "w16"]
+    command += ["--usability-run", str(training_inputs["usability_run"]), "--approve-checkpoint-b"]
+    assert cli.main([*command, "--epochs", "3", "--output-root", str(tmp_path / "runs")]) == 0
+    assert "selected epoch 1 of 1 (stopped, 3 were planned)" in capsys.readouterr().out
+    assert asked == ["batch", "batch"]
 
 
 # --- exports and runtimes ---------------------------------------------------------------

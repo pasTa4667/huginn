@@ -652,7 +652,8 @@ uv run huginn vehicles mask train data/vehicles/mask/datasets/<dataset-id> \
   --design w64e --approve-checkpoint-b [--epochs 20]
 ```
 
-It trains one design's decoder on the CPU and takes hours, so plug the Mac in; it can't resume.
+It trains one design's decoder on the CPU and takes hours, so plug the Mac in. You can stop it at
+any time and keep the best epoch, but not continue it later.
 The encoder and both existing heads stay frozen: the run fails if one of their weights or
 answers changes by a single bit.
 
@@ -663,8 +664,17 @@ answers changes by a single bit.
   The same seed gives the same decoder on the same machine and thread count.
 - **Selection:** the earliest epoch with the lowest loss on real validation images. The loss on
   validation composites is recorded next to it, but doesn't choose.
-- **Output:** `data/vehicles/mask/runs/<run-id>/` with `decoder.pt`, `history.json` and
-  `manifest.json`, which names the dataset, composites, usability run and orientation run by
+- **Watching it:** every epoch prints a line with the training loss and, for real validation
+  images and for composites, the loss and the IoU in the 224 frame. `sheets/epoch-NN/` shows the
+  same eight validation images with the current masks. Overfitting means that the training loss
+  falls while the validation loss rises for several epochs; the best epoch is kept either way.
+- **Stopping:** Ctrl-C (or SIGTERM) ends it after the current batch and publishes the best epoch
+  so far as a normal run; `stopped` in the manifest says so. The learning rate is planned for all
+  epochs, so a stopped run misses the calm last ones. A second Ctrl-C aborts without publishing.
+- **While it runs,** everything is in `data/vehicles/mask/runs/.unfinished/<run-id>/`. A crash
+  leaves it there without a manifest, so nothing else can load it.
+- **Output:** `data/vehicles/mask/runs/<run-id>/` with `decoder.pt`, `history.json`, the
+  sheets and `manifest.json`, which names the dataset, composites, usability run and orientation run by
   checksum.
 - **Smoke run:** `--smoke-steps 2` makes two updates to check the machinery. The result can't
   be evaluated or exported.

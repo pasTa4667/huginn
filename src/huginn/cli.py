@@ -555,17 +555,19 @@ def _keep_awake():
 
 
 class _SessionStop:
-    """Ends a session before the next image: after Ctrl-C/SIGTERM, or once ``hours`` pass."""
+    """Ends a session before the next image (or ``what`` else it works on one by one): after
+    Ctrl-C/SIGTERM, or once ``hours`` pass."""
 
-    def __init__(self, hours: float | None, clock=time.time):
-        self.clock, self.reason = clock, None
+    def __init__(self, hours: float | None, clock=time.time, what: str = "image"):
+        self.clock, self.what, self.reason = clock, what, None
         self.deadline = None if hours is None else clock() + hours * 3600
 
     def request(self, signum, frame) -> None:
         if self.reason == "signal":
             raise KeyboardInterrupt
         self.reason = "signal"
-        print("stopping after the current image; again to abort it", file=sys.stderr, flush=True)
+        message = f"stopping after the current {self.what}; again to abort it"
+        print(message, file=sys.stderr, flush=True)
 
     def __call__(self) -> str | None:
         if self.reason is None and self.deadline is not None and self.clock() >= self.deadline:
@@ -682,10 +684,14 @@ def _mask_synthesize(args: argparse.Namespace) -> int:
 
 def _mask_train(args: argparse.Namespace) -> int:
     import json
+    import signal
     from functools import partial
 
     from huginn.vehicles.mask_model import train_mask
 
+    stop = _SessionStop(hours=None, what="batch")
+    signal.signal(signal.SIGINT, stop.request)
+    signal.signal(signal.SIGTERM, stop.request)
     try:
         with _keep_awake():
             run = train_mask(
@@ -697,20 +703,24 @@ def _mask_train(args: argparse.Namespace) -> int:
                 epochs=args.epochs,
                 smoke_steps=args.smoke_steps,
                 output_root=args.output_root,
+                should_stop=stop,
                 log=partial(print, flush=True),
             )
     except (OSError, ValueError, KeyError) as exc:
         print(f"vehicles mask train: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("aborted; nothing published", file=sys.stderr)
+        return 130
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     if manifest["status"] == "smoke":
         print(f"smoke run, not usable for anything else: {run}")
         return 0
+    epochs = manifest["epochs"]
+    note = f" (stopped, {epochs['planned']} were planned)" if manifest["stopped"] else ""
     print(f"mask run: {run}")
-    print(
-        f"selected epoch {manifest['selected_epoch']} of {manifest['settings']['epochs']}, "
-        f"validation loss {manifest['selected_validation_loss']:.5f}"
-    )
+    print(f"selected epoch {manifest['selected_epoch']} of {epochs['done']}{note}")
+    print(f"validation loss {manifest['selected_validation_loss']:.5f}")
     return 0
 
 
@@ -886,7 +896,8 @@ def _add_mask_commands(vehicles) -> None:
         help="train one design's decoder on a mask dataset and its composites (CPU)",
         description=(
             "Only the decoder is trained; the encoder and both existing heads stay as they "
-            "are. Keeps the epoch with the lowest loss on real validation images. Takes hours."
+            "are. Keeps the epoch with the lowest loss on real validation images. Takes hours; "
+            "Ctrl-C ends it and publishes the best epoch so far."
         ),
     )
     train.add_argument("dataset", help="frozen mask dataset directory")
