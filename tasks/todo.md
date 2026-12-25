@@ -1459,10 +1459,46 @@ Train variants use train sources only, and validation gets held-out variants. Se
 with sheets.
 
 **Acceptance criteria:**
-- [ ] Each label lines up with its composited image pixel for pixel.
-- [ ] A ground shadow changes the image but never the label, and is recorded per composite.
-- [ ] No source crosses between train and validation.
-- [ ] The same seed gives the same bytes.
+- [x] Each label lines up with its composited image pixel for pixel.
+- [x] A ground shadow changes the image but never the label, and is recorded per composite.
+- [x] No source crosses between train and validation.
+- [x] The same seed gives the same bytes.
+
+Implemented. `mask_synthetic.synthesize(dataset, *, per_background=500,
+validation_per_background=100, seed=42, output_root)`; one composite is
+`composite(rng, car, background, variant, *, shadow)`. Choices to review:
+- **The car is moved, never scaled,** so the label is the dataset's mask, byte for byte. Each
+  composite gets its own margins around the car, with room for the shadow.
+- **The shadow follows the tyres:** its line is the outline's lower hull, from the lowest point
+  outwards until it climbs steeply to a bumper. So it's slanted in three-quarter views. Solid
+  black on that line, then a blur; three widths in train, two others in validation.
+- **Every second composite has a shadow,** on all four backgrounds.
+- **Yellow** is the whole canvas with a slanted text badge, as in the real images.
+- **Held-out for validation:** colours, texts, fonts, patterns, shadow widths. Plain white has
+  nothing to hold out except the shadow.
+- **Stored as PNG.** Real images on these backgrounds are often JPEGs with compression noise,
+  which the composites lack. 4,190 of the 7,145 real training images are JPEGs.
+
+Tests: 33 new cases, written first. 18 rules broken by hand, then reverted; two weren't caught at
+first (train variants in validation, an unchecked snapshot), and are now.
+
+**Real run** (2026-12-25, 14 s, commit `06fc0b1`, clean, 161 MB):
+`synthetic/20261225T093531.836134Z-530b7cfec9be47cdb7ddfa5a7e5c08f8`
+
+| | composites | per background | with a shadow | cutouts used |
+|---|---:|---:|---:|---:|
+| train | 2,000 | 500 | 1,000 | 677 of 678 |
+| validation | 400 | 100 | 200 | 118 of 118 |
+
+- **Checked separately:** every checksum; every label against the dataset's mask, pixel for
+  pixel; no source and no near-duplicate group in both splits.
+- **Looked at** (`checks/task11/`): 96 random composites, and those with the narrowest or the
+  lightest shadow. The lightest are very small, blurry sources, where the tyre itself is grey.
+- **Leftovers in a few real alphas:** the supplier's cutout keeps a few px of its old background,
+  for example a light patch behind the Clio's rear tyre (`ebcf9d75…`, validation) and one at the
+  Kia's bumper (`8351988c…`, train). In 11 of the 796, more than 0.2% of the car is over 2 px
+  outside the teacher's mask; the worst has 1.2%. That count misses the Clio, because the teacher
+  kept the patch too. They stay in: the dataset is frozen, and they are tiny.
 
 **Verification:** standard checks. Manual check: the composite sheets.
 
