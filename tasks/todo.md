@@ -1574,8 +1574,21 @@ mirroring, a constant learning rate), and are now.
 refused by `load_mask_run`.
 
 **Training started** on 2026-12-25 at 11:52, `w64e` and then `w32`, on mains power from a pinned
-worktree (`../huginn-train`, commit `12c3927`). Log and script: `checks/task12/`. `w64e` takes
-9 min per epoch, so about 3 h.
+worktree (`../huginn-train`). Log and script: `checks/task12/`. `w64e` takes 9 min per epoch, so
+about 3 h.
+
+**Watching and stopping, epoch by epoch** (asked for by Felix, 2026-12-25, commit `d3bad3a`).
+After every epoch the best decoder, the history and a sheet with the same eight validation images
+are on disk, and the log also has the IoU in the 224 frame. A stop signal ends the training after
+the current batch and publishes the best epoch so far.
+- `w64e` started before this (commit `12c3927`), so it has no sheets or IoU, and stopping it loses
+  everything. `w32` starts with it: the worktree was switched over in between.
+- **The training itself is unchanged:** old and new code gave the same decoder, byte for byte, and
+  the same losses on 100 real images over three epochs.
+- The sheet leaves out images that are already cut out: their own alpha bounds the mask, so even
+  an untrained decoder scored IoU 1.0.
+- Tests: 4 new cases, others extended. 13 rules broken by hand, all caught. A real stop signal on
+  a slice of the real data ended it within about a second.
 
 **Verification:** standard checks; then train each design chosen at Checkpoint A.
 
