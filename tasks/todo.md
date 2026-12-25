@@ -1573,9 +1573,9 @@ mirroring, a constant learning rate), and are now.
 **Smoke runs on the real data** (2026-12-25, clean): both designs make their two updates and are
 refused by `load_mask_run`.
 
-**Training not started yet:** the Mac was on battery at 6%, and a run can't resume. Measured on
-battery, per image: 51 ms for `w64e`, 27 ms for `w32`. With 9,145 images per epoch plus
-validation, that is about 3 h for `w64e` and 1.5 h for `w32`. Commands: README, "training".
+**Training started** on 2026-12-25 at 11:52, `w64e` and then `w32`, on mains power from a pinned
+worktree (`../huginn-train`, commit `12c3927`). Log and script: `checks/task12/`. `w64e` takes
+9 min per epoch, so about 3 h.
 
 **Verification:** standard checks; then train each design chosen at Checkpoint A.
 
