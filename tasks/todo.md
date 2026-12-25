@@ -1545,7 +1545,7 @@ checksummed manifest with the dataset, usability-run and orientation-run hashes.
       training, and the orientation logits are bit-identical.
 - [x] Smoke runs can't be evaluated or exported.
 - [x] On CPU, the same seed gives the same history (two short runs).
-- [ ] `w64e` and `w32` are trained.
+- [x] `w64e` and `w32` are trained.
 
 Implemented (commit `cf5b657`). `mask_model.train_mask(dataset, synthetic, usability_run, *,
 design, approve_checkpoint_b, epochs=20, smoke_steps, output_root)`; the way back is
@@ -1589,6 +1589,36 @@ the current batch and publishes the best epoch so far.
   an untrained decoder scored IoU 1.0.
 - Tests: 4 new cases, others extended. 13 rules broken by hand, all caught. A real stop signal on
   a slice of the real data ended it within about a second.
+
+**Trained** (2026-12-25): `w64e` 11:52–14:48, `w32` 14:48–16:24, both all 20 epochs, clean code.
+Both reload with their logged loss, and their orientation logits are bit-identical to the
+encoder's on 64 validation images. Runs in `runs/`:
+
+| | run | best epoch | loss, real | loss, composites | IoU at 224, real | IoU at 224, composites |
+|---|---|---:|---:|---:|---:|---:|
+| `w64e` | `20261225T134844.070070Z-…` | 19 | 0.0489 | 0.0434 | 0.9828 | 0.9786 |
+| `w32` | `20261225T134919.510417Z-…` | 20 | 0.0568 | 0.0486 | 0.9774 | 0.9748 |
+
+No overfitting: the validation losses level off and never turn upwards.
+
+**First look at the source size** (validation, PyTorch, the background metrics; not Task 14's
+report). Images and numbers in `checks/task12/`:
+
+| | bar | `w64e` | `w32` |
+|---|---:|---:|---:|
+| IoU, 1,253 real images | 0.97 | 0.9851 | 0.9805 |
+| lowest category IoU (`other`, 110 images) | 0.95 | 0.9712 | 0.9647 |
+| leakage beyond 3 px | 0.5% | 0.37% | 0.43% |
+| the same, weighted like the frozen set | 0.5% | **0.58%** | **0.67%** |
+| composites: IoU with / without a shadow | – | 0.973 / 0.984 | 0.969 / 0.980 |
+
+- **Risk for the final test: photo and studio backgrounds.** `other` leaks 1.7% (`w64e`) and 1.9%
+  (`w32`). It is 9% of validation but 25% of the frozen set (35 of 140), hence the weighted row,
+  a rough projection. Ten images cause 71% of `w64e`'s leakage there, nearly all of them photos or
+  grey studios. The composites have no such backgrounds.
+- **Inconsistent labels:** in the three worst images the teacher kept only one of two cars. The
+  models keep both, which is what the review guide asks for.
+- **Halos:** white cars on white have a soft light edge on dark, stronger with `w32`.
 
 **Verification:** standard checks; then train each design chosen at Checkpoint A.
 
