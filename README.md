@@ -621,6 +621,28 @@ It refuses unchecked rows, edited context columns and changed labels or inputs, 
 - **`manifest.json`:** the inputs' checksums, counts per split and reason, and the share of the
   seeded sample that was rejected.
 
+## Vehicle mask head: composites
+
+```sh
+uv run huginn vehicles mask synthesize data/vehicles/mask/datasets/<dataset-id> \
+  [--per-background 500] [--validation-per-background 100]
+```
+
+It puts the dataset's real cutouts (label source `real_alpha`) on four hard backgrounds:
+off-white gradients, yellow banners, baked-in checkerboards and plain white. The car's pixels
+are moved but never scaled, so its alpha is the exact label.
+
+- **Ground shadow:** every second composite gets one, solid black from tyre to tyre and fading
+  outwards. It's never part of the label.
+- **Splits:** each split uses only its own images. Validation also has its own colours, texts,
+  fonts, patterns and shadow fades (`VARIANTS` in `mask_synthetic.py`), except on plain white.
+- **Output:** `data/vehicles/mask/synthetic/<synthetic-id>/` with `items.json` (split,
+  background, source image, position, shadow), `images/`, `labels/`, `manifest.json` and
+  `sheets/<split>/<background>/`: the first 16 composites, each with its cutout on dark and on
+  light. The same seed gives the same images and labels.
+
+Look at the sheets before training.
+
 ## Vehicle mask head: latency budget
 
 Before any training, the frozen encoder and heads from a usability run, with each

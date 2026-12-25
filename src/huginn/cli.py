@@ -654,6 +654,32 @@ def _mask_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mask_synthesize(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.mask_synthetic import synthesize
+
+    try:
+        synthetic = synthesize(
+            args.dataset,
+            per_background=args.per_background,
+            validation_per_background=args.validation_per_background,
+            seed=args.seed,
+            output_root=args.output_root,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles mask synthesize: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((synthetic / "manifest.json").read_text(encoding="utf-8"))
+    print(f"mask composites: {synthetic}")
+    for split, parts in manifest["counts"].items():
+        images, shadows = (sum(p[key] for p in parts.values()) for key in ("images", "shadow"))
+        cars = manifest["sources"][split]
+        print(f"{split}: {images} composites, {shadows} with a shadow, from {cars} cutouts")
+    print(f"Stop: look at {synthetic / 'sheets'} before training.")
+    return 0
+
+
 def _mask_teacher_check(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
@@ -733,7 +759,7 @@ def _mask_budget(args: argparse.Namespace) -> int:
 
 def _add_mask_commands(vehicles) -> None:
     mask = vehicles.add_parser(
-        "mask", help="vehicle mask head: teacher labels, review, latency budget (local only)"
+        "mask", help="vehicle mask head: labels, review, composites, latency budget (local only)"
     ).add_subparsers(dest="mask_command", required=True)
     budget = mask.add_parser(
         "budget",
@@ -806,6 +832,21 @@ def _add_mask_commands(vehicles) -> None:
     )
     freeze.add_argument("--output-root", default="data/vehicles/mask/datasets")
     freeze.set_defaults(func=_mask_freeze)
+    synthesize = mask.add_parser(
+        "synthesize",
+        help="composite the dataset's real cutouts onto hard backgrounds, with exact labels",
+        description=(
+            "Backgrounds: off-white gradients, yellow banners, baked-in checkerboards and "
+            "plain white. Every second composite gets a ground shadow, which is never part of "
+            "the label. Each split uses only its own images. The dataset is never modified."
+        ),
+    )
+    synthesize.add_argument("dataset", help="frozen mask dataset directory")
+    synthesize.add_argument("--per-background", type=int, default=500, help="train composites")
+    synthesize.add_argument("--validation-per-background", type=int, default=100)
+    synthesize.add_argument("--seed", type=int, default=42)
+    synthesize.add_argument("--output-root", default="data/vehicles/mask/synthetic")
+    synthesize.set_defaults(func=_mask_synthesize)
     check = mask.add_parser(
         "teacher-check",
         help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",

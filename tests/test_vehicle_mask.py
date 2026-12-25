@@ -1927,6 +1927,270 @@ def test_freeze_command_needs_the_approval_and_reports_the_exclusions(
     assert str(dataset) in out and "0 of 8" in out and '"frozen_look_alike": 1' in out
 
 
+# --- composites on hard backgrounds --------------------------------------------------------
+
+RED = (255, 0, 0)
+BACKGROUNDS = ("off_white", "yellow_banner", "checkerboard", "white")
+
+
+def _soft_car(rear_lift=0) -> Image.Image:
+    """A red cutout with two tyres, soft edges and a half see-through window.
+
+    The left tyre stands ``rear_lift`` px higher, as in a three-quarter view. The body
+    overhangs both tyres well above the ground.
+    """
+    alpha = _alpha((40, 60, 260, 100), (90, 30, 200, 60), size=(300, 160))
+    draw = ImageDraw.Draw(alpha)
+    draw.rectangle((110, 38, 180, 55), fill=100)
+    draw.ellipse((80, 80 - rear_lift, 120, 120 - rear_lift), fill=255)
+    draw.ellipse((190, 80, 230, 120), fill=255)
+    car = Image.new("RGBA", alpha.size, RED)
+    car.putalpha(alpha.filter(ImageFilter.GaussianBlur(1)))
+    return car
+
+
+def _composite(background="white", *, shadow=False, car=None, variant="train", seed=1):
+    import random
+
+    from huginn.vehicles import mask_synthetic
+
+    return mask_synthetic.composite(
+        random.Random(seed),
+        car or _soft_car(),
+        background,
+        mask_synthetic.VARIANTS[variant],
+        shadow=shadow,
+    )
+
+
+def test_the_label_is_the_alpha_the_car_was_composited_with():
+    image, label, params = _composite("white")
+    assert image.mode == "RGB" and label.mode == "L" and image.size == label.size
+    assert params["size"] == list(image.size) and params["shadow"] is None
+    # Red on white: green is 255 minus the alpha, soft edges and the window included.
+    alpha = 255 - np.asarray(image)[:, :, 1].astype(int)
+    assert np.abs(alpha - np.asarray(label)).max() <= 1
+    original = _soft_car().getchannel("A")
+    assert label.crop(params["box"]).tobytes() == original.crop(original.getbbox()).tobytes()
+    assert label.getbbox() == tuple(params["box"])
+
+
+@pytest.mark.parametrize("variant", ["train", "validation"])
+@pytest.mark.parametrize("shadow", [False, True])
+@pytest.mark.parametrize("background", BACKGROUNDS)
+def test_the_car_is_where_its_label_says_on_every_background(background, shadow, variant):
+    for seed in range(4):
+        image, label, params = _composite(background, shadow=shadow, variant=variant, seed=seed)
+        pixels, alpha = np.asarray(image), np.asarray(label)
+        red = (pixels == RED).all(axis=2)
+        assert red[alpha == 255].all() and not red[alpha == 0].any()
+        left, top, right, bottom = params["box"]
+        assert 0 < left and 0 < top and right < image.width and bottom < image.height
+
+
+def test_backgrounds_are_what_their_names_say():
+    def outside(background, variant):
+        image, label, _ = _composite(background, variant=variant)
+        return np.asarray(image)[np.asarray(label) == 0].astype(int)
+
+    for variant in ("train", "validation"):
+        assert (outside("white", variant) == 255).all()
+        grey = outside("off_white", variant)
+        assert grey.min() >= 200 and len(np.unique(grey, axis=0)) > 5
+        yellow = outside("yellow_banner", variant)
+        canvas = (yellow[:, 0] > 200) & (yellow[:, 1] > 150) & (yellow[:, 2] < 110)
+        assert 0.7 < canvas.mean() < 1  # the rest is the badge
+        tones, counts = np.unique(outside("checkerboard", variant), axis=0, return_counts=True)
+        assert len(tones) == 2 and counts.min() > 0.4 * counts.sum() and tones.min() >= 180
+
+
+@pytest.mark.parametrize("background", BACKGROUNDS)
+@pytest.mark.parametrize("rear_lift", [0, 15])
+def test_a_shadow_darkens_the_ground_but_never_the_label(background, rear_lift):
+    car = _soft_car(rear_lift)
+    plain, label, _ = _composite(background, car=car)
+    image, same, params = _composite(background, car=car, shadow=True)
+    assert same.tobytes() == label.tobytes() and params["shadow"]
+    before, after = (np.asarray(i).astype(int) for i in (plain, image))
+    alpha = np.asarray(label)
+    changed = (before != after).any(axis=2)
+    assert changed.any() and not changed[alpha == 255].any()
+    assert (after <= before).all()
+
+    left, top, _, bottom = params["box"]
+    offset = left - car.getchannel("A").getbbox()[0]
+    for tyre in (100, 210):  # solid black right below both tyres, then fading outwards
+        column = offset + tyre
+        ground = int(np.flatnonzero(alpha[:, column] >= 128).max()) + 1
+        assert after[ground, column, 1:].max() <= 5  # red is still the tyre's soft edge
+    below = after[bottom:, offset + 210].max(axis=1) / before[bottom:, offset + 210].max(axis=1)
+    assert (np.diff(below) >= -0.02).all() and below[-1] > below[0] + 0.3
+    assert not changed[: top + (bottom - top) // 2].any()  # nothing beside the upper half
+    overhang = int(np.flatnonzero(alpha[:, left + 3]).max()) + 2
+    bumper = overhang, left + 3
+    assert after[bumper].max() > 0.4 * before[bumper].max()  # no black wedge up to it
+
+
+def test_validation_uses_held_out_variants():
+    from huginn.vehicles.mask_synthetic import VARIANTS
+
+    assert VARIANTS["train"].keys() == VARIANTS["validation"].keys()
+    for key, values in VARIANTS["train"].items():
+        assert len(set(values)) == len(values) > 1
+        assert not set(values) & set(VARIANTS["validation"][key])
+
+
+@pytest.fixture
+def mask_dataset(tmp_path):
+    """A frozen dataset: three real alphas in train, two in validation, and teacher labels."""
+    items = {}
+    for index, roof in enumerate((0, 20, 40, 60)):
+        car = _car((180, 20 * index, 20), roof=roof)
+        items[f"cutout-{index}.png"] = (car, car.getchannel("A"), index == 3)
+    tall = _car((9, 120, 60), size=(300, 200))
+    items["cutout-4.png"] = (tall, tall.getchannel("A"), True)
+    items["shadow.png"] = (_car((1, 90, 1), shadow=True), _car().getchannel("A"), False)
+    for seed in range(3, 20):
+        mask = _alpha((20 + seed, 30, 200 + seed, 60 + 5 * seed), size=(300, 160))
+        items[f"pattern-{seed}.png"] = (_pattern(seed), mask, False)
+    run, sha = _publish_teacher_run(tmp_path, items)
+    _add_exclusions(run, sha["pattern-5.png"], {"0" * 64: []}, tmp_path)
+    dataset, examples, _, _ = _freeze(_checked_batch(run, tmp_path), tmp_path)
+    real = {
+        split: {
+            row["sha256"]
+            for row in examples
+            if row["label_source"] == "real_alpha" and row["split"] == split
+        }
+        for split in ("train", "validation")
+    }
+    assert {sha["cutout-3.png"], sha["cutout-4.png"]} <= real["validation"] and real["train"]
+    return dataset, real
+
+
+def _synthesize(dataset, tmp_path, **kwargs):
+    from huginn.vehicles import mask_synthetic
+
+    options = {"per_background": 6, "validation_per_background": 4, **kwargs}
+    options = {"output_root": tmp_path / "synthetic", **options}
+    synthetic = mask_synthetic.synthesize(dataset, **options)
+    items = json.loads((synthetic / "items.json").read_text())
+    return synthetic, items, json.loads((synthetic / "manifest.json").read_text())
+
+
+def test_composites_use_only_their_splits_real_alphas(mask_dataset, tmp_path):
+    dataset, real = mask_dataset
+    synthetic, items, manifest = _synthesize(dataset, tmp_path)
+    assert len(items) == 4 * 6 + 4 * 4 and len({item["id"] for item in items}) == len(items)
+    for split, count in (("train", 6), ("validation", 4)):
+        for name in BACKGROUNDS:
+            part = [i for i in items if (i["split"], i["background"]) == (split, name)]
+            assert len(part) == count
+            assert {item["source"] for item in part} == real[split]  # all of them, no other
+            assert sum(item["params"]["shadow"] is not None for item in part) == count // 2
+    assert not real["train"] & real["validation"]
+
+    for item in items:  # each split draws from its own variants
+        allowed = manifest["variants"][item["split"]]
+        drawn, shadow = item["params"]["background"], item["params"]["shadow"]
+        for key, choices in (("colour", "yellows"), ("text", "texts"), ("cell", "cells")):
+            assert key not in drawn or drawn[key] in allowed[choices]
+        assert shadow is None or shadow["fade"] in allowed["fades"]
+        for kind in ("image", "label"):
+            assert _sha(synthetic / item[kind]) == item[f"{kind}_sha256"]
+        with Image.open(synthetic / item["image"]) as image:
+            with Image.open(synthetic / item["label"]) as label:
+                assert image.size == label.size == tuple(item["params"]["size"])
+                assert (image.mode, label.mode) == ("RGB", "L")
+                with Image.open(dataset / "masks" / f"{item['source']}.png") as mask:
+                    expected = mask.crop(mask.getbbox()).tobytes()
+                assert label.crop(item["params"]["box"]).tobytes() == expected
+
+    assert manifest["kind"] == "mask-synthetic" and manifest["synthetic_id"] == synthetic.name
+    assert manifest["dataset_manifest_sha256"] == _sha(dataset / "manifest.json")
+    assert manifest["file_sha256"] == {"items.json": _sha(synthetic / "items.json")}
+    assert manifest["counts"]["train"]["white"] == {"images": 6, "shadow": 3}
+    assert manifest["sources"] == {split: len(names) for split, names in real.items()}
+    sheets = {str(p.relative_to(synthetic / "sheets")) for p in synthetic.rglob("*.jpg")}
+    assert sheets == {f"{s}/{b}/001.jpg" for s in real for b in BACKGROUNDS}
+
+
+def test_the_same_seed_gives_the_same_bytes(mask_dataset, tmp_path):
+    dataset, _ = mask_dataset
+    before = _tree(dataset)
+    first, second, other = (_synthesize(dataset, tmp_path, seed=seed)[0] for seed in (1, 1, 2))
+    trees = [_tree(path) for path in (first, second, other)]
+    for tree in trees:
+        del tree["manifest.json"]  # its own id and time
+    assert trees[0] == trees[1] != trees[2]
+    assert _tree(dataset) == before
+
+
+def test_more_composites_keep_the_first_ones(mask_dataset, tmp_path):
+    few = _synthesize(mask_dataset[0], tmp_path, per_background=2)[1]
+    many = _synthesize(mask_dataset[0], tmp_path, per_background=7)[1]
+    assert {i["id"]: i for i in few}.items() <= {i["id"]: i for i in many}.items()
+
+
+def test_composites_from_unusable_inputs_are_refused(mask_dataset, tmp_path):
+    dataset, real = mask_dataset
+    with pytest.raises(ValueError, match="positive"):
+        _synthesize(dataset, tmp_path, validation_per_background=0)
+    with pytest.raises(ValueError, match="overlap"):
+        _synthesize(dataset, tmp_path, output_root=dataset / "synthetic")
+    mask = dataset / "masks" / f"{min(real['train'])}.png"
+    original = mask.read_bytes()
+    mask.write_bytes(_bytes(Image.new("L", (300, 160), 255)))
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        _synthesize(dataset, tmp_path)
+    mask.write_bytes(original)
+
+    examples, manifest = dataset / "examples.json", dataset / "manifest.json"
+    rows, stored = json.loads(examples.read_text()), json.loads(manifest.read_text())
+    _write_json(examples, [row for row in rows if row["sha256"] not in real["validation"]])
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        _synthesize(dataset, tmp_path)
+    checksums = {**stored["file_sha256"], "examples.json": _sha(examples)}
+    _write_json(manifest, {**stored, "file_sha256": checksums})
+    with pytest.raises(ValueError, match="no real alpha in validation"):
+        _synthesize(dataset, tmp_path)
+    _write_json(manifest, {**stored, "kind": "mask-review-batch"})
+    with pytest.raises(ValueError, match="not a mask dataset"):
+        _synthesize(dataset, tmp_path)
+    changed = {"file_sha256": checksums, "snapshot_manifest_sha256": "0" * 64}
+    _write_json(manifest, {**stored, **changed})
+    with pytest.raises(ValueError, match="checksum mismatch: .*/sources/"):
+        _synthesize(dataset, tmp_path)
+    assert not list((tmp_path / "synthetic").glob("*"))
+
+
+def test_a_failed_synthesis_publishes_nothing(mask_dataset, tmp_path, monkeypatch):
+    from huginn.vehicles import mask_synthetic
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mask_synthetic, "_publish", fail)
+    with pytest.raises(OSError, match="disk full"):
+        _synthesize(mask_dataset[0], tmp_path)
+    assert list((tmp_path / "synthetic").iterdir()) == []
+
+
+def test_synthesize_command_reports_the_composites(mask_dataset, tmp_path, capsys):
+    from huginn.cli import main
+
+    root = tmp_path / "synthetic"
+    command = ["vehicles", "mask", "synthesize", str(mask_dataset[0]), "--output-root", str(root)]
+    assert main([*command, "--per-background", "3", "--validation-per-background", "2"]) == 0
+    (synthetic,) = root.iterdir()
+    out = capsys.readouterr().out
+    assert str(synthetic) in out and "sheets" in out
+    assert "train: 12 composites, 4 with a shadow" in out
+    assert "validation: 8 composites, 4 with a shadow" in out
+    assert main([*command, "--per-background", "0"]) == 1
+    assert "vehicles mask synthesize: " in capsys.readouterr().err
+
+
 # --- exports and runtimes ---------------------------------------------------------------
 
 
