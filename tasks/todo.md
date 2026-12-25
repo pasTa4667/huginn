@@ -1509,13 +1509,13 @@ first (train variants in validation, an unchecked snapshot), and are now.
 
 **Scope:** Medium
 
-### Checkpoint B: Dataset
+### Checkpoint B: Dataset (approved by Felix, 2026-12-25)
 
-- [ ] The teacher run is complete; check counts and the sample's rejection rate are
+- [x] The teacher run is complete; check counts and the sample's rejection rate are
       reviewed.
 - [x] The agent review is done and every row checked by you. The dataset is frozen.
-- [ ] The composite sheets look right.
-- [ ] Training inputs approved (`--approve-checkpoint-b`).
+- [x] The composite sheets look right: Felix looked at all of them.
+- [x] Training inputs approved (`--approve-checkpoint-b`).
 
 ---
 
