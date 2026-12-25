@@ -1659,10 +1659,38 @@ train images above, and score it on the same 65. That it memorises them is the p
 20 minutes.
 
 **Acceptance criteria:**
-- [ ] The leakage on the 65 images is recorded here, next to today's 2.1% and 3.7%.
-- [ ] Decision: at 1% or less, more data can help and 12c–12e go ahead. Above, stop and talk:
+- [x] The leakage on the 65 images is recorded here, next to today's 2.1% and 3.7%.
+- [x] Decision: at 1% or less, more data can help and 12c–12e go ahead. Above, stop and talk:
       the options are then a larger decoder or unfreezing upper encoder layers, which changes
       orientation and usability and needs asking first (spec, Decision 3).
+
+**Result** (2026-12-25): **0.34%, so 12c–12e go ahead.** Leakage beyond 3 px at the source size,
+scored through the timed path in PyTorch. Script, log, decoder and sheets: `checks/task12b/`.
+
+| | images | today's `w64e` | fresh `w64e` |
+|---|---:|---:|---:|
+| coloured or photo backgrounds | 32 | 2.13% | 0.06% |
+| grey or dark backgrounds | 33 | 3.67% | 0.61% |
+| all | 65 | 2.91% | **0.34%** |
+| – real scenes | 32 | 3.74% | 0.16% |
+| – studios | 19 | 3.49% | 0.87% |
+| – yellow banners | 14 | 0.22% | 0.02% |
+
+IoU rises from 0.958 to 0.982. The last three rows are the same 65 images, sorted by eye. The
+fresh decoder had 300 epochs of two batches (17 min), with the usual settings except batches of
+33. Reloading the saved decoder and scoring it again gives identical numbers.
+
+- **What it shows:** the frozen features and `w64e` can represent these masks. It doesn't show that
+  they generalise: the decoder saw the same 65 images 300 times. Task 12e has to show that.
+- **Three images stay above 1%,** all studios: a black car on black (`e7640727`, 3.6%), a white van
+  on a white wall (`0860a257`, 6.2%) and a black car on a shiny floor (`4984a870`, 3.3%). So
+  studios are the harder half, and Task 12d should include cars on a background of their own
+  colour.
+- **Very large images have a floor that training can't lower.** 3 px of a 2,000 px source are a
+  third of a mask pixel. Even the label itself, sent through the 224 frame and back, leaks 2.0% on
+  `0860a257` (2339 px wide) and 1.4% on `4984a870` (2129 px); at 1,000 px or less it's 0.05% at
+  most. On average it's small (0.05% here). If the `large` tag stays bad after 12e, the spec's
+  edge refinement at source resolution is the fix, not more data.
 
 **Dependencies:** Task 12. **Scope:** Small
 
