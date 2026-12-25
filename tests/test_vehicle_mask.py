@@ -2191,6 +2191,307 @@ def test_synthesize_command_reports_the_composites(mask_dataset, tmp_path, capsy
     assert "vehicles mask synthesize: " in capsys.readouterr().err
 
 
+# --- training ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("size", [(300, 160), (160, 300), (224, 224), (640, 90)])
+def test_training_frames_are_the_classifiers_input_and_the_label_in_its_frame(size):
+    image = _scene(size, mode="RGBA")
+    label = image.getchannel("A")
+    frames = model.load_frames([(_bytes(image), label)], 1)
+    assert frames.images.dtype == frames.targets.dtype == torch.uint8
+    x, target = frames.batch(torch.tensor([0]))
+    assert torch.equal(x[0], model.classifier_input(image))
+    assert target.shape == (1, 1, 224, 224) and target.dtype == torch.float32
+
+    left, top, right, bottom = model.padding_box(size)
+    outside = target[0, 0].clone()
+    outside[top:bottom, left:right] = 0
+    assert outside.max() == 0  # the padding is background
+    logits = torch.logit(target[0, 0].clamp(1e-6, 1 - 1e-6)).numpy()
+    assert background_iou(model.mask_alpha(logits, size), label) > 0.98  # and back again
+
+
+def test_a_flip_mirrors_the_input_and_its_target_together():
+    pairs = [(_bytes(_scene((300, 160 + i), mode="RGBA")), _alpha((9, 9, 80, 90))) for i in (0, 1)]
+    pairs = [(raw, label.resize(decode_full(raw).size)) for raw, label in pairs]
+    frames = model.load_frames(pairs, 2)
+    x, y = frames.batch(torch.tensor([1, 0]))
+    flipped_x, flipped_y = frames.batch(torch.tensor([1, 0]), torch.tensor([True, False]))
+    assert torch.equal(flipped_x[0], x[0].flip(-1)) and torch.equal(flipped_x[1], x[1])
+    assert torch.equal(flipped_y[0], y[0].flip(-1)) and torch.equal(flipped_y[1], y[1])
+    assert not torch.equal(flipped_x[0], x[0]) and not torch.equal(flipped_y[0], y[0])
+    again = frames.batch(torch.tensor([1, 0]))
+    assert torch.equal(again[0], x) and torch.equal(again[1], y)  # the stored frames never change
+
+
+def test_the_loss_is_bce_plus_one_minus_soft_iou_per_image():
+    target = torch.tensor([[1.0, 0.0], [0.5, 0.0]]).view(1, 1, 2, 2)
+    p = torch.tensor([[0.8, 0.2], [0.5, 0.1]]).view(1, 1, 2, 2)
+    bce = -(np.log(0.8) + np.log(0.8) + np.log(0.5) + np.log(0.9)) / 4
+    # shared 0.8 + 0.5, covered 1 + 0.2 + 0.5 + 0.1; one pixel is added to both
+    expected = bce + 1 - (1.3 + 1) / (1.8 + 1)
+    exact = torch.where(target > 0.6, 40.0, -40.0)
+    hard = (target > 0.6).float()
+    loss = model.mask_loss(torch.cat([torch.logit(p), exact]), torch.cat([target, hard]))
+    assert loss.shape == (2,)
+    assert loss[0].item() == pytest.approx(expected, abs=1e-6)
+    assert loss[1].item() == pytest.approx(0, abs=1e-6)
+
+
+def test_the_validation_loss_is_the_mean_over_all_images_in_eval_mode(heads):
+    encoder, head = heads
+    torch.manual_seed(4)
+    vehicle = model.VehicleModel(encoder, head, model.decoder("w16e")).train()
+    before = copy.deepcopy(vehicle.mask.state_dict())
+    pairs = [(_bytes(_pattern(i)), _alpha((5 * i, 9, 200, 90), size=(300, 160))) for i in range(35)]
+    frames = model.load_frames(pairs, len(pairs))  # one full batch and a short one
+    loss = model.validation_loss(vehicle, frames)
+    assert all(torch.equal(v, before[k]) for k, v in vehicle.mask.state_dict().items())
+    vehicle.eval()
+    singles = []
+    with torch.inference_mode():
+        for i in range(len(frames)):
+            x, target = frames.batch(torch.tensor([i]))
+            singles.append(model.mask_loss(vehicle(x, _inputs(1)[1])[2], target).item())
+    assert loss == pytest.approx(np.mean(singles), rel=1e-5)
+
+
+@pytest.fixture
+def training_inputs(mask_dataset, heads, tmp_path, monkeypatch):
+    """A dataset, its composites and a usability run with random weights, as published."""
+    dataset, real = mask_dataset
+    encoder, head = heads
+    orientation, usability = tmp_path / "orientation-run", tmp_path / "usability-run"
+    orientation.mkdir(exist_ok=True)
+    torch.save(encoder.state_dict(), orientation / "model.pt")
+    _write_json(orientation / "manifest.json", {"run_id": "orientation-id"})
+    monkeypatch.setattr(training, "load_run", lambda _: (copy.deepcopy(encoder), {}))
+    torch.save(head.state_dict(), usability / "head.pt")
+    config = {
+        "architecture": {
+            "channels": 512,
+            "hidden": 128,
+            "dropout": 0.2,
+            "size_center": usability_model.SIZE_CENTER,
+        },
+        "outputs": list(usability_model.OUTPUTS),
+        "preprocessing": training.CONFIG["preprocessing"],
+        "orientation_run_path": str(orientation),
+        "orientation_run_id": "orientation-id",
+        "orientation_model_sha256": _sha(orientation / "model.pt"),
+        "threshold": 0.7,
+    }
+    _write_json(usability / "config.json", config)
+    stored = json.loads((usability / "manifest.json").read_text())
+    stored |= {
+        "run_id": "usability-id",
+        "orientation_run_path": str(orientation),
+        "orientation_manifest_sha256": _sha(orientation / "manifest.json"),
+        "file_sha256": {name: _sha(usability / name) for name in ("head.pt", "config.json")},
+    }
+    _write_json(usability / "manifest.json", stored)
+    manifest = json.loads((dataset / "manifest.json").read_text())
+    manifest["usability_manifest_sha256"] = _sha(usability / "manifest.json")
+    _write_json(dataset / "manifest.json", manifest)
+    options = {"per_background": 2, "validation_per_background": 1}
+    synthetic, _, _ = _synthesize(dataset, tmp_path, **options)
+    return {"dataset": dataset, "synthetic": synthetic, "usability_run": usability}
+
+
+def _train(inputs, tmp_path, **kwargs):
+    options = {"design": "w16", "epochs": 2, "approve_checkpoint_b": True, **kwargs}
+    options = {"output_root": tmp_path / "runs", "log": lambda _: None, **options}
+    run = model.train_mask(**{**inputs, **options})
+    history = json.loads((run / "history.json").read_text())
+    return run, history, json.loads((run / "manifest.json").read_text())
+
+
+def test_training_publishes_a_decoder_and_leaves_everything_else_alone(
+    training_inputs, heads, tmp_path
+):
+    encoder, head = heads
+    frozen = [copy.deepcopy(module.state_dict()) for module in heads]
+    before = {name: _tree(path) for name, path in training_inputs.items()}
+    run, history, manifest = _train(training_inputs, tmp_path, epochs=3)
+    assert {name: _tree(path) for name, path in training_inputs.items()} == before
+
+    assert {path.name for path in run.iterdir()} == {"decoder.pt", "history.json", "manifest.json"}
+    assert manifest["file_sha256"] == {n: _sha(run / n) for n in ("decoder.pt", "history.json")}
+    assert (manifest["kind"], manifest["status"]) == ("mask-run", "selected")
+    assert (manifest["run_id"], manifest["design"]) == (run.name, "w16")
+    for name in ("dataset", "synthetic", "usability_run"):
+        assert manifest[name] == str(training_inputs[name])
+        key = f"{name.removesuffix('_run')}_manifest_sha256"
+        assert manifest[key] == _sha(training_inputs[name] / "manifest.json")
+    assert manifest["orientation_run_id"] == "orientation-id"
+    assert manifest["orientation_model_sha256"] == _sha(tmp_path / "orientation-run/model.pt")
+    examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
+    splits = [row["split"] for row in examples]
+    assert manifest["counts"] == {
+        "train": {"real": splits.count("train"), "composites": 8},
+        "validation": {"real": splits.count("validation"), "composites": 4},
+    }
+
+    assert [entry["epoch"] for entry in history] == [1, 2, 3]
+    assert history[-1]["train_loss"] < history[0]["train_loss"]
+    rates = [entry["learning_rate"] for entry in history]
+    assert 2e-3 > rates[0] > rates[1] > rates[2] == pytest.approx(0, abs=1e-9)
+    assert manifest["steps"] == sum(entry["steps"] for entry in history) > 0
+    best = min(history, key=lambda entry: entry["validation_loss"])
+    assert manifest["selected_epoch"] == best["epoch"]
+    assert manifest["selected_validation_loss"] == best["validation_loss"]
+
+    stored, vehicle, threshold = model.load_mask_run(run)
+    assert stored == manifest and threshold == 0.7
+    for module, state in zip((vehicle.encoder, vehicle.usability), frozen, strict=True):
+        assert all(torch.equal(value, state[key]) for key, value in module.state_dict().items())
+    x, size = _inputs()
+    with torch.inference_mode():
+        orientation, usability, _ = vehicle(x, size)
+        assert torch.equal(orientation, encoder(x))
+        assert torch.equal(usability, usability_model.UsabilityModel(encoder, head)(x, size)[1])
+
+
+def test_the_earliest_best_epoch_on_real_validation_images_is_kept(
+    training_inputs, tmp_path, monkeypatch
+):
+    states, losses = [], []
+
+    def loss(vehicle, frames):
+        """Real images first in every epoch, then composites, whose loss must not count."""
+        if len(losses) % 2 == 0:
+            states.append(copy.deepcopy(vehicle.mask.state_dict()))
+        losses.append([0.5, 0.1, 0.3, 0.9, 0.3, 0.8, 0.4, 0.05][len(losses)])
+        return losses[-1]
+
+    monkeypatch.setattr(model, "validation_loss", loss)
+    run, history, manifest = _train(training_inputs, tmp_path, epochs=4)
+    assert [entry["validation_loss"] for entry in history] == [0.5, 0.3, 0.3, 0.4]
+    assert [entry["composite_loss"] for entry in history] == [0.1, 0.9, 0.8, 0.05]
+    assert manifest["selected_epoch"] == 2 and manifest["selected_validation_loss"] == 0.3
+    kept = torch.load(run / "decoder.pt", weights_only=True)
+    assert all(torch.equal(value, kept[key]) for key, value in states[1].items())
+    assert not all(torch.equal(value, kept[key]) for key, value in states[2].items())
+    # Only training batches ever touch the decoder's batch norm, not the frozen-part check.
+    seen = sum(entry["steps"] for entry in history[:2])
+    assert kept["smooth.1.num_batches_tracked"] == seen
+
+
+def test_about_half_of_the_training_images_are_mirrored_and_no_validation_image(heads, monkeypatch):
+    encoder, head = heads
+    vehicle = model.VehicleModel(encoder, head, model.decoder("w16"))
+    pairs = [(_bytes(_pattern(i)), _alpha((9, 9, 90, 90), size=(300, 160))) for i in range(40)]
+    train, validation = model.load_frames(pairs, 40), model.load_frames(pairs[:3], 3)
+    flips, batch = {len(train): [], len(validation): []}, model.Frames.batch
+
+    def spy(frames, index, flip=None):
+        flips[len(frames)].extend([None] * len(index) if flip is None else flip.tolist())
+        return batch(frames, index, flip)
+
+    monkeypatch.setattr(model.Frames, "batch", spy)
+    model.fit_decoder(vehicle, train, (validation, validation), 2, log=lambda _: None)
+    assert len(flips[40]) == 40 and 10 < sum(flips[40]) < 30
+    assert set(flips[3]) == {None}
+
+
+def test_the_same_seed_trains_the_same_decoder(training_inputs, tmp_path):
+    first, second = (_train(training_inputs, tmp_path) for _ in range(2))
+    assert first[1] == second[1] and first[0] != second[0]
+    states = [torch.load(run / "decoder.pt", weights_only=True) for run in (first[0], second[0])]
+    assert all(torch.equal(value, states[1][key]) for key, value in states[0].items())
+
+
+@pytest.mark.parametrize("part", ["encoder", "usability"])
+def test_a_changed_frozen_part_fails_the_run(training_inputs, tmp_path, monkeypatch, part):
+    fit = model.fit_decoder
+
+    def touch(vehicle, *args, **kwargs):
+        result = fit(vehicle, *args, **kwargs)
+        next(iter(getattr(vehicle, part).state_dict().values())).view(-1)[0] += 1e-6
+        return result
+
+    monkeypatch.setattr(model, "fit_decoder", touch)
+    with pytest.raises(ValueError, match="frozen part changed"):
+        _train(training_inputs, tmp_path, epochs=1)
+    assert not list((tmp_path / "runs").glob("*"))
+
+
+def test_a_smoke_run_makes_two_updates_and_can_never_be_used(training_inputs, tmp_path):
+    run, history, manifest = _train(training_inputs, tmp_path, smoke_steps=2)
+    assert manifest["status"] == "smoke" and manifest["steps"] == 2
+    assert manifest["selected_epoch"] is None and manifest["selected_validation_loss"] is None
+    assert manifest["counts"]["validation"] == {"real": 0, "composites": 0}
+    assert all(entry["validation_loss"] is None for entry in history)
+    with pytest.raises(ValueError, match="smoke run"):
+        model.load_mask_run(run)
+    with pytest.raises(ValueError, match="exactly 2 steps"):
+        _train(training_inputs, tmp_path, smoke_steps=3)
+
+
+def test_training_refuses_unapproved_or_mismatched_inputs(training_inputs, tmp_path):
+    inputs = training_inputs
+    for change, message in (
+        ({"approve_checkpoint_b": False}, "--approve-checkpoint-b"),
+        ({"design": "w48"}, "unknown mask design"),
+        ({"epochs": 0}, "epochs"),
+        ({"output_root": inputs["dataset"] / "runs"}, "overlap"),
+        ({"synthetic": inputs["dataset"]}, "not mask composites"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _train(inputs, tmp_path, **change)
+
+    def refused(path, change, message):
+        original = path.read_bytes()
+        path.write_bytes(change(original))
+        with pytest.raises(ValueError, match=message):
+            _train(inputs, tmp_path, epochs=1)
+        path.write_bytes(original)
+
+    def edited(**values):
+        return lambda raw: json.dumps({**json.loads(raw), **values}).encode()
+
+    synthetic, usability = inputs["synthetic"], inputs["usability_run"]
+    refused(synthetic / "manifest.json", edited(dataset_manifest_sha256="0"), "another dataset")
+    refused(synthetic / "items.json", lambda raw: raw + b" ", "checksum mismatch")
+    for kind in ("images", "labels"):
+        file = min((synthetic / kind).glob("train-*"))
+        refused(file, lambda raw: _bytes(Image.new("RGB", (9, 9))), "checksum mismatch")
+    refused(usability / "manifest.json", edited(run_id="other"), "another usability run")
+    assert not list((tmp_path / "runs").glob("*"))
+
+
+def test_a_changed_run_is_refused(training_inputs, tmp_path):
+    run, _, manifest = _train(training_inputs, tmp_path, epochs=1)
+    decoder = (run / "decoder.pt").read_bytes()
+    (run / "decoder.pt").write_bytes(decoder + b" ")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        model.load_mask_run(run)
+    (run / "decoder.pt").write_bytes(decoder)
+    _write_json(run / "manifest.json", {**manifest, "usability_manifest_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        model.load_mask_run(run)
+    with pytest.raises(ValueError, match="not a mask run"):
+        model.load_mask_run(training_inputs["usability_run"])
+
+
+def test_train_command_needs_the_approval_and_reports_the_epoch(training_inputs, tmp_path, capsys):
+    from huginn.cli import main
+
+    root = tmp_path / "runs"
+    command = ["vehicles", "mask", "train", str(training_inputs["dataset"])]
+    command += ["--synthetic", str(training_inputs["synthetic"]), "--output-root", str(root)]
+    command += ["--usability-run", str(training_inputs["usability_run"]), "--design", "w16"]
+    assert main(command) == 1
+    assert "--approve-checkpoint-b" in capsys.readouterr().err and not root.exists()
+    assert main([*command, "--approve-checkpoint-b", "--epochs", "1"]) == 0
+    out = capsys.readouterr().out
+    (run,) = root.iterdir()
+    assert str(run) in out and "selected epoch 1 of 1" in out and '"train_loss"' in out
+    assert main([*command, "--approve-checkpoint-b", "--smoke-steps", "2"]) == 0
+    assert "smoke run" in capsys.readouterr().out
+
+
 # --- exports and runtimes ---------------------------------------------------------------
 
 

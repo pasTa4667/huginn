@@ -643,6 +643,32 @@ are moved but never scaled, so its alpha is the exact label.
 
 Look at the sheets before training.
 
+## Vehicle mask head: training
+
+```sh
+uv run huginn vehicles mask train data/vehicles/mask/datasets/<dataset-id> \
+  --synthetic data/vehicles/mask/synthetic/<synthetic-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> \
+  --design w64e --approve-checkpoint-b [--epochs 20]
+```
+
+It trains one design's decoder on the CPU and takes hours, so plug the Mac in; it can't resume.
+The encoder and both existing heads stay frozen: the run fails if one of their weights or
+answers changes by a single bit.
+
+- **Data:** the train split's images plus the train composites, mirrored at random. Input and
+  label get the same padded 224 frame. All of it is loaded into memory first (about 2 GB).
+- **Loss:** binary cross-entropy on the soft alpha plus 1 − soft IoU, per image.
+- **Settings:** AdamW, batches of 32, learning rate 0.002 falling to 0 along a cosine, seed 42.
+  The same seed gives the same decoder on the same machine and thread count.
+- **Selection:** the earliest epoch with the lowest loss on real validation images. The loss on
+  validation composites is recorded next to it, but doesn't choose.
+- **Output:** `data/vehicles/mask/runs/<run-id>/` with `decoder.pt`, `history.json` and
+  `manifest.json`, which names the dataset, composites, usability run and orientation run by
+  checksum.
+- **Smoke run:** `--smoke-steps 2` makes two updates to check the machinery. The result can't
+  be evaluated or exported.
+
 ## Vehicle mask head: latency budget
 
 Before any training, the frozen encoder and heads from a usability run, with each

@@ -680,6 +680,40 @@ def _mask_synthesize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mask_train(args: argparse.Namespace) -> int:
+    import json
+    from functools import partial
+
+    from huginn.vehicles.mask_model import train_mask
+
+    try:
+        with _keep_awake():
+            run = train_mask(
+                args.dataset,
+                args.synthetic,
+                args.usability_run,
+                design=args.design,
+                approve_checkpoint_b=args.approve_checkpoint_b,
+                epochs=args.epochs,
+                smoke_steps=args.smoke_steps,
+                output_root=args.output_root,
+                log=partial(print, flush=True),
+            )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles mask train: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["status"] == "smoke":
+        print(f"smoke run, not usable for anything else: {run}")
+        return 0
+    print(f"mask run: {run}")
+    print(
+        f"selected epoch {manifest['selected_epoch']} of {manifest['settings']['epochs']}, "
+        f"validation loss {manifest['selected_validation_loss']:.5f}"
+    )
+    return 0
+
+
 def _mask_teacher_check(args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
@@ -759,7 +793,7 @@ def _mask_budget(args: argparse.Namespace) -> int:
 
 def _add_mask_commands(vehicles) -> None:
     mask = vehicles.add_parser(
-        "mask", help="vehicle mask head: labels, review, composites, latency budget (local only)"
+        "mask", help="vehicle mask head: labels, composites, training, latency budget (local only)"
     ).add_subparsers(dest="mask_command", required=True)
     budget = mask.add_parser(
         "budget",
@@ -847,6 +881,29 @@ def _add_mask_commands(vehicles) -> None:
     synthesize.add_argument("--seed", type=int, default=42)
     synthesize.add_argument("--output-root", default="data/vehicles/mask/synthetic")
     synthesize.set_defaults(func=_mask_synthesize)
+    train = mask.add_parser(
+        "train",
+        help="train one design's decoder on a mask dataset and its composites (CPU)",
+        description=(
+            "Only the decoder is trained; the encoder and both existing heads stay as they "
+            "are. Keeps the epoch with the lowest loss on real validation images. Takes hours."
+        ),
+    )
+    train.add_argument("dataset", help="frozen mask dataset directory")
+    train.add_argument("--synthetic", required=True, help="composites of the same dataset")
+    train.add_argument("--usability-run", required=True, help="usability run (encoder and head)")
+    train.add_argument("--design", required=True, help="decoder design, e.g. w64e")
+    train.add_argument("--epochs", type=int, default=20)
+    train.add_argument(
+        "--smoke-steps", type=int, help="2: check the machinery with two updates; not usable"
+    )
+    train.add_argument(
+        "--approve-checkpoint-b",
+        action="store_true",
+        help="attest that the dataset and the composite sheets were reviewed",
+    )
+    train.add_argument("--output-root", default="data/vehicles/mask/runs")
+    train.set_defaults(func=_mask_train)
     check = mask.add_parser(
         "teacher-check",
         help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",

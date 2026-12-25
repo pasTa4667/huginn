@@ -11,6 +11,7 @@ white is the exception: there is only one.
 """
 
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,7 +20,16 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from .background import decode_full
 from .background_eval import _new_id, write_sheets
-from .mask_data import SPLITS, VEHICLE, _json_bytes, load_mask_dataset
+from .mask_data import (
+    SPLITS,
+    VEHICLE,
+    MaskDataset,
+    _checked,
+    _json_bytes,
+    _open_mask,
+    _read,
+    load_mask_dataset,
+)
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 from .usability_synthetic import _fit_text, _gradient
 
@@ -267,3 +277,30 @@ def synthesize(
         destination = root / synthetic_id
         _publish(staged, destination)
     return destination
+
+
+@dataclass(frozen=True)
+class MaskComposites:
+    """Published composites. Every read is verified."""
+
+    path: Path
+    manifest: dict
+    items: list[dict]
+
+    def image(self, item: dict) -> bytes:
+        return _checked(self.path, item["image"], item["image_sha256"]).read_bytes()
+
+    def label(self, item: dict) -> Image.Image:
+        return _open_mask(_checked(self.path, item["label"], item["label_sha256"]))
+
+
+def load_composites(path: str | Path, dataset: MaskDataset) -> MaskComposites:
+    """Published composites, which must have been made from ``dataset``."""
+    path = _safe_absolute(path)
+    manifest = _read(path / "manifest.json")
+    if manifest.get("kind") != "mask-synthetic":
+        raise ValueError(f"not mask composites: {path}")
+    if manifest["dataset_manifest_sha256"] != _sha256(dataset.path / "manifest.json"):
+        raise ValueError(f"composites of another dataset: {path}")
+    items = _read(_checked(path, "items.json", manifest["file_sha256"]["items.json"]))
+    return MaskComposites(path, manifest, items)
