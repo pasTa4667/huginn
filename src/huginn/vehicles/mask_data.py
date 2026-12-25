@@ -1095,6 +1095,35 @@ def freeze_dataset(
     return destination
 
 
+@dataclass(frozen=True)
+class MaskDataset:
+    """A frozen mask dataset. Images come from its snapshot; every read is verified."""
+
+    path: Path
+    manifest: dict
+    examples: list[dict]
+    snapshot: Path
+    inventory: dict[str, dict]
+
+    def image(self, row: dict) -> bytes:
+        return _snapshot_bytes(self.snapshot, self.inventory[row["sha256"]])
+
+    def label(self, row: dict) -> Image.Image:
+        return _open_mask(_checked(self.path / "masks", row["mask"], row["mask_sha256"]))
+
+
+def load_mask_dataset(path: str | Path) -> MaskDataset:
+    """A published mask dataset, with its rows and its snapshot's inventory verified."""
+    path = _safe_absolute(path)
+    manifest = _read(path / "manifest.json")
+    if manifest.get("kind") != "mask-dataset":
+        raise ValueError(f"not a mask dataset: {path}")
+    examples = _read(_checked(path, "examples.json", manifest["file_sha256"]["examples.json"]))
+    snapshot = _safe_absolute(manifest["snapshot"])
+    _checked(snapshot, "manifest.json", manifest["snapshot_manifest_sha256"])
+    return MaskDataset(path, manifest, examples, snapshot, _snapshot_inventory(snapshot)[1])
+
+
 # --- CoreML EP check ----------------------------------------------------------------
 
 

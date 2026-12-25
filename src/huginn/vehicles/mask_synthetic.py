@@ -19,10 +19,8 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from .background import decode_full
 from .background_eval import _new_id, write_sheets
-from .dataset import _snapshot_bytes
-from .mask_data import SPLITS, VEHICLE, _checked, _json_bytes, _open_mask, _read
+from .mask_data import SPLITS, VEHICLE, _json_bytes, load_mask_dataset
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
-from .usability_data import _snapshot_inventory
 from .usability_synthetic import _fit_text, _gradient
 
 SYNTHETIC_ROOT = "data/vehicles/mask/synthetic"
@@ -184,25 +182,17 @@ def synthesize(
     counts = {"train": per_background, "validation": validation_per_background}
     if min(counts.values()) < 1:
         raise ValueError("the numbers of composites per background must be positive")
-    dataset, root = _safe_absolute(dataset), _safe_absolute(output_root)
-    manifest = _read(dataset / "manifest.json")
-    if manifest.get("kind") != "mask-dataset":
-        raise ValueError(f"not a mask dataset: {dataset}")
-    snapshot = _safe_absolute(manifest["snapshot"])
-    for other in (dataset, snapshot):
+    data, root = load_mask_dataset(dataset), _safe_absolute(output_root)
+    for other in (data.path, data.snapshot):
         if root == other or root in other.parents or other in root.parents:
             raise ValueError(f"input and output trees overlap: {other}")
-    examples = _read(_checked(dataset, "examples.json", manifest["file_sha256"]["examples.json"]))
-    _checked(snapshot, "manifest.json", manifest["snapshot_manifest_sha256"])
-    _, unique = _snapshot_inventory(snapshot)
     sources = {split: [] for split in SPLITS}
-    for row in sorted(examples, key=lambda row: row["sha256"]):
+    for row in sorted(data.examples, key=lambda row: row["sha256"]):
         if row["label_source"] == "real_alpha":
-            _checked(dataset / "masks", row["mask"], row["mask_sha256"])
             sources[row["split"]].append(row)
     for split in SPLITS:
         if not sources[split]:
-            raise ValueError(f"no real alpha in {split}: {dataset}")
+            raise ValueError(f"no real alpha in {split}: {data.path}")
 
     created, synthetic_id = _new_id()
     root.mkdir(parents=True, exist_ok=True)
@@ -218,8 +208,8 @@ def synthesize(
                 shown = []
                 for index in range(counts[split]):
                     row = order[index % len(order)]
-                    car = decode_full(_snapshot_bytes(snapshot, unique[row["sha256"]]))
-                    car.putalpha(_open_mask(dataset / "masks" / row["mask"]))
+                    car = decode_full(data.image(row))
+                    car.putalpha(data.label(row))
                     image, label, params = composite(
                         random.Random(f"{key}:{index}"),
                         car,
@@ -260,11 +250,11 @@ def synthesize(
                     "kind": "mask-synthetic",
                     "synthetic_id": synthetic_id,
                     "created_at": created.isoformat(),
-                    "dataset": str(dataset),
-                    "dataset_id": manifest["dataset_id"],
-                    "dataset_manifest_sha256": _sha256(dataset / "manifest.json"),
-                    "snapshot": str(snapshot),
-                    "snapshot_manifest_sha256": manifest["snapshot_manifest_sha256"],
+                    "dataset": str(data.path),
+                    "dataset_id": data.manifest["dataset_id"],
+                    "dataset_manifest_sha256": _sha256(data.path / "manifest.json"),
+                    "snapshot": str(data.snapshot),
+                    "snapshot_manifest_sha256": data.manifest["snapshot_manifest_sha256"],
                     "seed": seed,
                     "variants": VARIANTS,
                     "sources": {split: len(rows) for split, rows in sources.items()},
