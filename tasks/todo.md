@@ -1539,10 +1539,41 @@ The run directory holds the decoder weights, the design name, the history, and a
 checksummed manifest with the dataset, usability-run and orientation-run hashes.
 
 **Acceptance criteria:**
-- [ ] The encoder and existing-head weights are byte-identical before and after
+- [x] The encoder and existing-head weights are byte-identical before and after
       training, and the orientation logits are bit-identical.
-- [ ] Smoke runs can't be evaluated or exported.
-- [ ] On CPU, the same seed gives the same history (two short runs).
+- [x] Smoke runs can't be evaluated or exported.
+- [x] On CPU, the same seed gives the same history (two short runs).
+- [ ] `w64e` and `w32` are trained.
+
+Implemented (commit `cf5b657`). `mask_model.train_mask(dataset, synthetic, usability_run, *,
+design, approve_checkpoint_b, epochs=20, smoke_steps, output_root)`; the way back is
+`mask_model.load_mask_run(run)`, which Tasks 13 and 14 must use, because it refuses smoke runs.
+Choices to review:
+- **Selection uses real validation images only,** because the bars are on real images. The loss on
+  validation composites is recorded per epoch next to it.
+- **The training fails if a frozen part changed:** weights, batch-norm statistics, and both
+  heads' answers on eight images are compared before and after.
+- **It also refuses** composites of another dataset, and a usability run other than the one whose
+  test splits the dataset keeps out of train.
+- **Settings:** AdamW, batches of 32, learning rate 0.002 falling to 0 along a cosine, 20 epochs.
+  These are usual values, not tried out yet. The history shows whether the loss still falls at
+  the end; then a longer run is worth it.
+- **Label in the 224 frame:** Lanczos, as for the input. On 400 validation labels, going to 224
+  and back reaches IoU 0.9986 and 0.06% leakage beyond 3 px. So the frame itself costs almost
+  nothing of the 0.97 and 0.5% bars.
+- **One loader for the frozen dataset** (`0ce1dd7`): `mask_data.load_mask_dataset`, now also used
+  by `synthesize`. It reproduced all 2,400 composites byte for byte.
+
+Tests: 17 new cases, written first. They found a real bug: the check of the frozen parts updated
+the decoder's batch norm. 23 rules broken by hand, then reverted; two weren't caught at first (no
+mirroring, a constant learning rate), and are now.
+
+**Smoke runs on the real data** (2026-12-25, clean): both designs make their two updates and are
+refused by `load_mask_run`.
+
+**Training not started yet:** the Mac was on battery at 6%, and a run can't resume. Measured on
+battery, per image: 51 ms for `w64e`, 27 ms for `w32`. With 9,145 images per epoch plus
+validation, that is about 3 h for `w64e` and 1.5 h for `w32`. Commands: README, "training".
 
 **Verification:** standard checks; then train each design chosen at Checkpoint A.
 
