@@ -1616,6 +1616,8 @@ report). Images and numbers in `checks/task12/`:
   (`w32`). It is 9% of validation but 25% of the frozen set (35 of 140), hence the weighted row,
   a rough projection. Ten images cause 71% of `w64e`'s leakage there, nearly all of them photos or
   grey studios. The composites have no such backgrounds.
+  **Corrected the same day:** three wrong labels cause a good part of it, see Task 12c. Without
+  them `w64e` projects to 0.48%, still too close to the bar.
 - **Inconsistent labels:** in the three worst images the teacher kept only one of two cars. The
   models keep both, which is what the review guide asks for.
 - **Halos:** white cars on white have a soft light edge on dark, stronger with `w32`.
@@ -1628,6 +1630,109 @@ report). Images and numbers in `checks/task12/`:
 `tests/test_vehicle_mask.py`, `README.md`
 
 **Scope:** Medium
+
+### Quality round: photo and studio backgrounds (Tasks 12b–12e, proposed 2026-12-25)
+
+**Why.** Validation, `w64e`, leakage beyond 3 px. The bar is 0.5%:
+
+| | real images | leakage |
+|---|---:|---:|
+| all of validation | 1,253 | 0.37% |
+| weighted like the frozen set's design (60/30/15/35 per category) | – | 0.58% |
+| the same without three wrong labels | 1,250 | 0.48% |
+
+- **As it is, the final test is close to a coin toss.** Drawing 20,000 test-sized sets from
+  validation with the wrong labels left out, 41% miss the leakage bar. A rough estimate: the
+  category that decides it, `other`, has only 109 images.
+- **The model leaks on these backgrounds even where it was trained on them:** 2.1% on 32 train
+  images with coloured or photo backgrounds and 3.7% on 33 with grey or dark ones (automatic
+  sorting, not exact). Together that is 0.7% of the training images. So it isn't overfitting:
+  either they count for too little, or the frozen features can't do it. Task 12b finds out which.
+- Yellow banners are fine (0.04%), and the composites already cover them.
+
+The frozen set stays closed. Only its category counts are used here, which are fixed in the code.
+
+## Task 12b: Can the decoder learn these backgrounds at all?
+
+**Description:** A throwaway experiment, nothing published: train a fresh `w64e` only on the 65
+train images above, and score it on the same 65. That it memorises them is the point. About
+20 minutes.
+
+**Acceptance criteria:**
+- [ ] The leakage on the 65 images is recorded here, next to today's 2.1% and 3.7%.
+- [ ] Decision: at 1% or less, more data can help and 12c–12e go ahead. Above, stop and talk:
+      the options are then a larger decoder or unfreezing upper encoder layers, which changes
+      orientation and usability and needs asking first (spec, Decision 3).
+
+**Dependencies:** Task 12. **Scope:** Small
+
+## Task 12c: Correct the wrong labels
+
+**Description:** Some labels keep one of two cars, against the review guide. Candidates are all
+labels where `w64e` and the label have IoU < 0.9 (11 images) and all images marked
+`multiple_vehicles` in the usability dataset (17): 22 different images. I see seven wrong ones, six
+with a car missing and one with a yellow box kept. Felix checks all 22 on a large sheet.
+
+- **Wrong labels are rejected, never edited.** `mask freeze` gets a file of late rejections (name,
+  reason, `checked_by`, `checked_at`) for the same review batch. So it's a new dataset with the
+  same splits; the old one stays.
+- **The guide decides, not the score.** Removing images because the model does badly on them
+  would make validation look better than it is. Real failures, like the beach photo, stay in.
+
+**Acceptance criteria:**
+- [ ] Only rejections checked by a person are accepted, and unknown names are refused.
+- [ ] The new dataset differs from the old one only by the rejected images.
+- [ ] Today's `w64e` and `w32` are scored again on the new validation split.
+
+**Dependencies:** Task 12b. **Files:** `mask_data.py`, `cli.py`, tests, `README.md`.
+**Scope:** Small
+
+## Task 12d: Composites on photo and studio backgrounds
+
+**Description:** Two more backgrounds for `mask synthesize`, next to the four that exist:
+- **Photo:** crops from Poly Haven's 360° photos. All are CC0, and its API page names training
+  data for AI as a use. A new command downloads about 200 streets, car parks and landscapes one at
+  a time (30–50 MB each, so about 8 GB of traffic), cuts views at a car photo's height and angle,
+  and keeps only those: the disk has 17 GB free. Asset id, URL and checksum are recorded.
+- **Studio:** generated. A grey to dark wall and floor with a soft horizon, a light spot and
+  darker corners.
+
+Details:
+- **No cars in the backgrounds,** or the label would be wrong. The COCO detector from
+  `scripts/mine_vehicle_issues.py` filters them, then the agent and Felix look at the sheets.
+- **Places never cross splits,** and series of the same place stay together.
+- **Half of them are saved as JPEG** at normal quality, as real photos are.
+- 500 per background for train and 100 for validation, half with a shadow, as before.
+
+**Acceptance criteria:**
+- [ ] Labels line up pixel for pixel, also with the JPEG ones; the same seed gives the same bytes.
+- [ ] No place and no car is in both splits.
+- [ ] No vehicle is visible in any background (checked by a person).
+- [ ] The composite sheets look right (Felix). This approves the training inputs again.
+
+**Dependencies:** Task 12c. **Files:** `mask_synthetic.py`, `cli.py`, tests, `README.md`.
+**Scope:** Medium
+
+## Task 12e: Train again and compare
+
+**Description:** Train `w64e` on the new dataset and composites with unchanged settings, about
+3.3 h. Compare it with today's `w64e` on the same new validation split. `w32` is only trained again
+(about 1.8 h) if `w64e` then passes with room to spare.
+
+**Acceptance criteria:**
+- [ ] Both are reported side by side: per category, photo and studio images on their own, and per
+      composite background.
+- [ ] The new run replaces today's if leakage on `other` falls and no category's IoU drops by more
+      than 0.002. Otherwise today's stays.
+- [ ] The goal: at most 10% of the simulated test sets miss a quality bar (41% today).
+- [ ] If the goal is missed: stop and talk before any further round.
+
+**Limits:** validation has only about 18 real photo and studio images. The held-out photo
+composites add numbers, but they are pasted, so they count as support and not as proof.
+
+**Dependencies:** Task 12d. **Scope:** Small, plus the training
+
+---
 
 ## Task 13: Export a trained run
 
@@ -1649,7 +1754,7 @@ and runtime, and whether the orientation and usability decisions agree.
 
 **Verification:** standard checks; then export each trained design.
 
-**Dependencies:** Tasks 6, 12
+**Dependencies:** Tasks 6, 12e
 
 **Files:** `src/huginn/vehicles/mask_runtime.py`, `src/huginn/cli.py`,
 `tests/test_vehicle_mask.py`, `README.md`
