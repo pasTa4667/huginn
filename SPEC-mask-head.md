@@ -3,7 +3,8 @@
 Status: **Approved (2026-12-18), revised the same day:** latency is now measured on the
 x86 target CPU. **Revised 2026-12-22:** the output is the finished WebP instead of a PNG
 cutout (Resolved question 11). **Revised 2026-12-24:** quality comes before speed, and the
-latency bar is 100 ms (Resolved question 12). First module of the
+latency bar is 100 ms (Resolved question 12). **Revised 2026-12-25:** the bar is 60 ms and
+the goal 30 ms (Resolved question 13). First module of the
 [vehicle vision map](SPEC.md). Plan: [tasks/plan.md](tasks/plan.md); tasks:
 [tasks/todo.md](tasks/todo.md). Idea and prototype timings:
 [docs/vehicle-mask-head.md](docs/vehicle-mask-head.md).
@@ -27,10 +28,10 @@ Done when:
 
 - the mask passes the `u2net-aspect` quality bars on the frozen background set (the
   test, used once);
-- the combined model reaches p95 ≤ 100 ms end to end, from the source bytes to the finished
+- the combined model reaches p95 ≤ 60 ms end to end, from the source bytes to the finished
   WebP at 400 px. This is measured with the fastest off-the-shelf runtime on the x86
-  target CPU: Zen 4, CPU only, 4 threads (SPEC.md Decision 3). The goals of 30 ms and then
-  15 ms are `vision`'s job, once the mask is good enough;
+  target CPU: Zen 4, CPU only, 4 threads (SPEC.md Decision 3). The goal of 30 ms is
+  `vision`'s job, once the mask is good enough;
 - orientation and usability outputs stay bit-identical in PyTorch.
 
 ## Approach
@@ -45,7 +46,7 @@ Done when:
    - **For comparison, on the M3 Pro:** PyTorch CPU and MPS; ONNX Runtime on the CPU and
      with the CoreML EP; CoreML directly, on all compute units, CPU + GPU, and CPU only.
 
-   Only designs within the 100 ms bar on the x86 target get trained. If several pass the
+   Only designs within the 60 ms bar on the x86 target get trained. If several pass the
    quality bars, the fastest of them wins.
 2. **Distillation from a teacher.** `birefnet-general` (MIT; ~1 GB; it drafted the
    frozen set's references) labels every eligible image once, offline. The decoder
@@ -236,7 +237,7 @@ class VehicleModel(nn.Module):
 ## Success criteria
 
 1. **Budget report.** It gives p50 and p95 per stage for every candidate × runtime, and
-   names the designs that fit 30 ms and 15 ms end to end.
+   names the designs that fit 60 ms and 30 ms end to end.
 2. **Teacher labels.** Every eligible image is labelled, with check counts and the
    reviewed sample's error rate recorded.
    - The run is resumable.
@@ -248,11 +249,11 @@ class VehicleModel(nn.Module):
    - IoU ≥ 0.97 overall, and ≥ 0.95 in every category and tag;
    - mean leakage ≤ 0.5% beyond 3 px;
    - worst-image sheets reviewed by eye.
-5. **Latency.** End-to-end p95 ≤ 100 ms on the frozen set, from the source bytes to the
+5. **Latency.** End-to-end p95 ≤ 60 ms on the frozen set, from the source bytes to the
    finished WebP with at most 400 px on the longer side. It is measured with the fastest
    off-the-shelf runtime on the x86 target CPU, at 4 threads. 200 px is reported too.
    Each stage is reported separately, and the M3 Pro numbers sit alongside. The report also
-   says whether 30 ms and 15 ms are reached; missing them isn't a failure.
+   says whether the goal of 30 ms is reached; missing it isn't a failure.
 6. **Exports.** The safetensors, ONNX and CoreML exports match PyTorch within tolerance,
    and orientation and usability decisions agree on validation.
 
@@ -275,7 +276,7 @@ class VehicleModel(nn.Module):
 
 ## Resolved questions
 
-1. **Latency:** encoding the output counts. The bar and the goals are in question 12.
+1. **Latency:** encoding the output counts. The bar and the goal are in question 13.
 2. **The frozen set** is a once-only test.
 3. **Shadows:** body only. Shadows are a follow-up.
 4. **Teacher review:** 200 sampled masks plus everything the checks flag.
@@ -306,9 +307,13 @@ class VehicleModel(nn.Module):
     part faster but the whole slower, because PHP then has to decode, resize and encode
     again (measured, Task 8f). Quality 90, and libwebp's `method 0`: 3–5× faster than the
     default for files 7–9% larger.
-12. **Quality before speed** (2026-12-24). 30 ms was an estimate, not something PHP needs. On
+12. **Quality before speed** (2026-12-24; the bar is replaced by 13). 30 ms was an estimate, not something PHP needs. On
     a cache miss PHP first downloads the supplier's image, which took 0.3–5 s (12 images, one
     try each from the Mac), and the CDN then caches the result. So p95 ≤ 100 ms is the bar,
     and a design between 30 and 100 ms isn't rejected. Being as fast as possible stays the
     goal: speed work resumes when a trained mask passes the quality bars on validation
     (Checkpoint C).
+13. **A tighter latency bar** (Felix, 2026-12-25): p95 ≤ 60 ms is acceptable, 30 ms is the goal,
+    and anything faster is welcome. The separate 15 ms goal is dropped. Quality still comes
+    first. No design is ruled out: with ONNX Runtime at 4 threads all six measured 39–45 ms on
+    the VM, with the larger PNG output (Task 8d).

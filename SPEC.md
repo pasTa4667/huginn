@@ -19,8 +19,8 @@ image of the vehicle: cut out, in the requested size, as WebP:
 
 - **Quality and speed both count, quality first** (2026-12-24). The mask passes its quality
   bars, then we work on speed again.
-- **Speed: as fast as we can get.** 30 ms at p95 is the first goal and 15 ms the next.
-  100 ms is the bar: a slower model doesn't go to production.
+- **Speed: as fast as we can get.** 60 ms at p95 is the bar: a slower model doesn't go to
+  production. 30 ms is the goal, and anything faster is welcome (2026-12-25).
 - Today the pieces take 10.6 ms (classification) and 217 ms (background removal) at
   the median, 316 ms end to end at p95.
 
@@ -85,7 +85,7 @@ Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
 |---|---|---|
 | `kernels` (exists) | Compute kernels and measurement tooling. Matmul is done; the ops `vision` needs are added here under the `vision` spec | — |
 | `mask-head` (new) | Python/PyTorch. A segmentation decoder on the frozen orientation encoder:<br>• latency budget per design on off-the-shelf runtimes<br>• teacher pseudo-labels<br>• training<br>• quality on the frozen set<br>• export | — |
-| `vision` | Rust. The full model, from image bytes to orientation, usability and the finished WebP. Our own implementations are measured against libraries and runtimes, and the fastest wins; this module owns the speed goals: 30 ms, then 15 ms, then as fast as we can get | `kernels`, `mask-head` |
+| `vision` | Rust. The full model, from image bytes to orientation, usability and the finished WebP. Our own implementations are measured against libraries and runtimes, and the fastest wins; this module owns the speed goal: 30 ms, then as fast as we can get | `kernels`, `mask-head` |
 | `huginn-core` (exists) | PyO3 bindings, adds `huginn_core.vision` | `vision` |
 
 Both new modules work on **one model**: the shared ResNet18 encoder with three heads

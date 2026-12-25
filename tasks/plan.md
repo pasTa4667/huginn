@@ -56,8 +56,8 @@ final test, once ─────────────────────
   - `mask_runtime.py`: exports, runtime sessions, budget;
   - `mask_data.py`: eligibility, teacher run, checks, splits, review, freeze;
   - `mask_synthetic.py`: composites.
-- **Quality first, then speed** (decided 2026-12-24; spec, Resolved question 12). 100 ms at
-  p95 is the bar; 30 ms and then 15 ms are goals. Speed work resumes after Checkpoint C.
+- **Quality first, then speed** (decided 2026-12-24; spec, Resolved questions 12 and 13). 60 ms
+  at p95 is the bar and 30 ms the goal; anything faster is welcome. Speed work resumes after Checkpoint C.
 - **Decoder designs for the budget:**
   - FPN-lite: 1×1 laterals from layer1–4 to width W, then top-down upsample-and-add;
   - a 3×3 conv at 56×56, then upsampling to 224 through one light conv;
@@ -145,7 +145,7 @@ final test, once ─────────────────────
 | Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
 | The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
 | CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
-| No design reaches the 30 ms goal | Med: happened (Task 8d, best 39 ms) | It doesn't block training: the bar is 100 ms. Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f). The trained model is measured in 8g, then faster parts and `vision` |
+| No design reaches the 30 ms goal | Med: happened (Task 8d, best 39 ms) | It doesn't block training: the bar is 60 ms. Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f). The trained model is measured in 8g, then faster parts and `vision` |
 | Speed work after the once-only test changes the mask | High: the test result would no longer apply | Checkpoint C decides which speed work comes before the test |
 | What PHP needs from us changes before integrating | Med | Size, mirroring and format are parameters of one function; agree on the open points below before integrating |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |

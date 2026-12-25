@@ -342,7 +342,10 @@ def torch_forward(model: VehicleModel, device: str = "cpu") -> Forward:
 
 # --- scored report ---------------------------------------------------------------------
 
-MAX_P95_MS = 30.0  # end to end, WebP encoding at MEASURED_SIZE included
+# End to end, WebP encoding at MEASURED_SIZE included. Slower than the first fails; the second
+# is the goal, and below it faster is still better.
+MAX_P95_MS = 60.0
+GOAL_P95_MS = 30.0
 SHEET_IMAGES = 20  # worst images on dark/light sheets
 LATENCY_KEYS = (*STAGES, "total")
 
@@ -427,7 +430,8 @@ def stage_latency(rows: list[dict]) -> dict:
 
 
 def decide_mask(quality: dict, latency: dict) -> dict:
-    """The background bars for the mask head: quality as u2net-aspect, p95 ≤ 30 ms."""
+    """The mask head's bars: quality as u2net-aspect, and ``MAX_P95_MS``. Missing
+    ``GOAL_P95_MS`` is reported, but fails nothing."""
     failures = []
     overall = quality["overall"]
     if overall["iou"] is None or overall["iou"] < MIN_IOU:
@@ -450,6 +454,7 @@ def decide_mask(quality: dict, latency: dict) -> dict:
         ),
         "passed": not failures,
         "failures": failures,
+        "goal": {"p95_ms": GOAL_P95_MS, "reached": p95 <= GOAL_P95_MS},
     }
 
 
@@ -484,6 +489,9 @@ def _summary(results: dict) -> str:
         f"Rule: {decision['rule']}.",
         "",
         "**passes**" if decision["passed"] else "**fails:** " + "; ".join(decision["failures"]),
+        "",
+        f"Goal: p95 <= {decision['goal']['p95_ms']:.0f} ms, "
+        f"{'reached' if decision['goal']['reached'] else 'missed'}.",
         "",
         f"## Quality (IoU / leakage / leakage beyond {EDGE_BAND} px / MAE)",
         "",

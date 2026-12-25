@@ -459,9 +459,8 @@ def _ticks(step_s=0.001):
 
 
 def _evaluate(keep_shadow=False, halo=0, **kwargs):
-    return model.evaluate_items(
-        _items(), _segmenting(keep_shadow, halo), usability_threshold=0.5, clock=_ticks(), **kwargs
-    )
+    options = {"usability_threshold": 0.5, "clock": _ticks(), **kwargs}
+    return model.evaluate_items(_items(), _segmenting(keep_shadow, halo), **options)
 
 
 def test_perfect_mask_scores_one_and_passes():
@@ -562,15 +561,15 @@ def _quality(iou=0.97, group=0.95, edge=0.005):
 @pytest.mark.parametrize(
     ("quality", "p95", "failures"),
     [
-        (_quality(), 30.0, []),  # every bar met exactly
-        (_quality(iou=0.9699), 30.0, ["overall IoU 0.9699 < 0.97"]),
+        (_quality(), 60.0, []),  # every bar met exactly
+        (_quality(iou=0.9699), 60.0, ["overall IoU 0.9699 < 0.97"]),
         (
             _quality(group=0.9499),
-            30.0,
+            60.0,
             ["category white IoU 0.9499 < 0.95", "tag light_vehicle IoU 0.9499 < 0.95"],
         ),
-        (_quality(edge=0.0051), 30.0, ["leakage beyond 3 px 0.51% > 0.5%"]),
-        (_quality(), 30.01, ["p95 30.0 ms > 30 ms end to end"]),
+        (_quality(edge=0.0051), 60.0, ["leakage beyond 3 px 0.51% > 0.5%"]),
+        (_quality(), 60.01, ["p95 60.0 ms > 60 ms end to end"]),
     ],
 )
 def test_decision_applies_the_bars(quality, p95, failures):
@@ -578,6 +577,22 @@ def test_decision_applies_the_bars(quality, p95, failures):
     decision = model.decide_mask(quality, latency)
     assert decision["failures"] == failures
     assert decision["passed"] == (not failures)
+
+
+@pytest.mark.parametrize(("p95", "reached"), [(12.0, True), (30.0, True), (30.01, False)])
+def test_missing_the_30_ms_goal_is_reported_but_never_fails_a_run(p95, reached):
+    latency = {"total": {"mean": 1.0, "p50": 1.0, "p95": p95, "max": p95}}
+    decision = model.decide_mask(_quality(), latency)
+    assert decision["passed"] and decision["failures"] == []
+    assert decision["goal"] == {"p95_ms": 30.0, "reached": reached}
+
+
+def test_the_summary_says_whether_the_goal_is_reached(tmp_path):
+    for step_s, text in ((0.004, "Goal: p95 <= 30 ms, reached."), (0.008, "30 ms, missed.")):
+        evaluation = _evaluate(clock=_ticks(step_s))
+        report = model.publish_report(evaluation, output_root=tmp_path / f"{step_s}")
+        summary = (report / "summary.md").read_text(encoding="utf-8")
+        assert text in summary and "**passes**" in summary
 
 
 def _strict_json(path):
@@ -2783,7 +2798,7 @@ def test_budget_times_every_pair_per_stage(tmp_path):
             {"mean": 1.0, "p50": 1.0, "p95": 1.0, "max": 1.0}
         )
         assert run["latency_ms"]["total"]["p95"] == pytest.approx(5.0)
-        assert run["within_30_ms"] is True and run["within_15_ms"] is True
+        assert run["within_60_ms"] is True and run["within_30_ms"] is True
     summary = (destination / "summary.md").read_text(encoding="utf-8")
     assert "w32e" in summary and "onnx-cpu" in summary and "p95" in summary
     assert "WebP (quality 90, method 0), at most 400 px on the longer side" in summary
@@ -2791,13 +2806,13 @@ def test_budget_times_every_pair_per_stage(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("p95", "within_30", "within_15"),
-    [(15.0, True, True), (15.01, True, False), (30.0, True, False), (30.01, False, False)],
+    ("p95", "within_60", "within_30"),
+    [(30.0, True, True), (30.01, True, False), (60.0, True, False), (60.01, False, False)],
 )
-def test_pairs_are_marked_within_30_and_15_ms_at_p95(tmp_path, p95, within_30, within_15):
+def test_pairs_are_marked_within_60_and_30_ms_at_p95(tmp_path, p95, within_60, within_30):
     assert mask_runtime.within_budget(p95) == {
+        "within_60_ms": within_60,
         "within_30_ms": within_30,
-        "within_15_ms": within_15,
     }
 
 
@@ -2826,19 +2841,22 @@ def test_a_budget_size_below_one_pixel_is_refused(tmp_path):
 
 
 def test_slow_stages_fail_the_marks(tmp_path):
-    report = _strict_json(_budget(tmp_path, clock=_ticks(0.004)) / "report.json")
+    destination = _budget(tmp_path, clock=_ticks(0.008))
+    report = _strict_json(destination / "report.json")
     run = report["runs"][0]
-    assert run["latency_ms"]["total"]["p95"] == pytest.approx(20.0)
-    assert run["within_30_ms"] is True and run["within_15_ms"] is False
+    assert run["latency_ms"]["total"]["p95"] == pytest.approx(40.0)
+    assert run["within_60_ms"] is True and run["within_30_ms"] is False
     assert report["within"] == {
-        "30_ms": [[r["design"], r["runtime"], r["threads"]] for r in report["runs"]],
-        "15_ms": [],
+        "60_ms": [[r["design"], r["runtime"], r["threads"]] for r in report["runs"]],
+        "30_ms": [],
     }
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert "✓ within 60 ms, ✓✓ within 30 ms" in summary and "| 40.0 ✓ |" in summary
 
 
 class _SlowLastImage(_StubRuntimes):
     """Segments by colour on a shared 1 ms-per-mark clock; the 8th forward call (the last
-    timed image after 3 warm-up calls) takes 40 ms more."""
+    timed image after 3 warm-up calls) takes 80 ms more."""
 
     def __init__(self):
         self.now, self.calls = [0.0], 0
@@ -2853,7 +2871,7 @@ class _SlowLastImage(_StubRuntimes):
         def slow(x, size):
             self.calls += 1
             if self.calls == 8:
-                self.now[0] += 0.040
+                self.now[0] += 0.080
             return forward(x, size)
 
         return slow
@@ -2873,12 +2891,12 @@ def test_marks_use_the_p95_of_the_timed_images_after_warm_up(tmp_path):
         clock=runtimes.clock,
     )
     (run,) = _strict_json(destination / "report.json")["runs"]
-    assert [row["total_ms"] for row in run["images"]] == pytest.approx([5, 5, 5, 5, 45])
-    # numpy's linear percentile: p50 = 5, p95 = 5 + 0.8 × 40 = 37
+    assert [row["total_ms"] for row in run["images"]] == pytest.approx([5, 5, 5, 5, 85])
+    # numpy's linear percentile: p50 = 5, p95 = 5 + 0.8 × 80 = 69
     assert run["latency_ms"]["total"]["p50"] == pytest.approx(5.0)
-    assert run["latency_ms"]["total"]["p95"] == pytest.approx(37.0)
-    assert run["latency_ms"]["forward"]["max"] == pytest.approx(41.0)
-    assert run["within_30_ms"] is False and run["within_15_ms"] is False
+    assert run["latency_ms"]["total"]["p95"] == pytest.approx(69.0)
+    assert run["latency_ms"]["forward"]["max"] == pytest.approx(81.0)
+    assert run["within_60_ms"] is False and run["within_30_ms"] is False
 
 
 def test_the_budget_reads_only_images_never_references(tmp_path, monkeypatch):

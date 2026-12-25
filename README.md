@@ -707,7 +707,7 @@ uv run --group background huginn vehicles mask budget \
   summary: its timings don't decide the budget.
 - **Report:** `data/vehicles/mask/budget/<id>/report.json` (per-image stage times,
   p50/p95 per stage and end to end, setup time, peak RSS, parity, CPU, environment) and
-  `summary.md`, which marks the pairs with p95 within 30 ms and within 15 ms.
+  `summary.md`, which marks the pairs with p95 within 60 ms (the bar) and within 30 ms (the goal).
 - **Measuring:** mains power, other apps closed, the machine otherwise idle. Two runs;
   a third if their p95 differs by more than 10%.
 

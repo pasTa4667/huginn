@@ -1231,8 +1231,8 @@ latency verdict and is the starting point for the speed work.
 
 - **The budget command** only builds untrained decoders today. It needs to load a trained
   run's export.
-- **The rule:** p95 ≤ 100 ms at 4 threads is the bar. 30 ms and 15 ms are goals, marked as
-  before.
+- **The rule:** p95 ≤ 60 ms at 4 threads is the bar and 30 ms the goal; the budget report marks
+  both.
 
 **Expected:** within the bar, not within 30 ms. At p95, `w32` projects to about 37 ms and
 `w64e` to about 41 ms: Task 8e's projection with the PNG, plus about 4 ms for the WebP. A rough
@@ -1259,6 +1259,8 @@ results go into this file.
 
 - [x] **The bar is 100 ms at p95, and quality comes before speed** (spec, Resolved question 12).
       30 ms and 15 ms stay as goals. No design was within 30 ms (Task 8d).
+      **Tightened by Felix on 2026-12-25:** the bar is 60 ms and the goal 30 ms; faster is welcome
+      (Resolved question 13). Every design is still within the bar.
 - [x] **All six designs are within the bar.** At 4 threads on the VM they measured 39–45 ms with
       the PNG at full size (Task 8d), and project to 35–41 ms with the WebP at 400 px.
 - [x] **Designs to train: `w64e` first, then `w32`.** `w64e` is the largest and has the edge
@@ -1619,11 +1621,12 @@ teacher's or the real alpha, and held-out composites form a separate group. It r
 the same metrics, groups, bars, worst-image sheets and per-stage latency as the final
 test, plus orientation and usability agreement with PyTorch.
 
-**The latency bar becomes 100 ms.** `decide_mask` still fails a run above 30 ms (`MAX_P95_MS`).
-30 ms and 15 ms stay as marks in the reports.
+**The latency bar is 60 ms and the goal 30 ms** (Felix, 2026-12-25). Already done: `decide_mask`
+fails a run above 60 ms (`MAX_P95_MS`) and reports whether 30 ms is reached (`GOAL_P95_MS`). The
+budget report marks both.
 
 **Acceptance criteria:**
-- [ ] A p95 between 30 and 100 ms passes and is reported as missing the goal; above 100 ms
+- [x] A p95 between 30 and 60 ms passes and is reported as missing the goal; above 60 ms
       fails.
 - [ ] It runs on every runtime from Task 6 and on PyTorch.
 - [ ] Composites are reported as their own group, never mixed into the bars for real
@@ -1662,7 +1665,7 @@ the chosen runtime.
 entry, before any inference. It then scores against the set's reviewed references
 through the timed path and reports:
 - pass or fail per bar;
-- p95 against the 100 ms bar and the 30 and 15 ms goals, with per-stage times;
+- p95 against the 60 ms bar and the 30 ms goal, with per-stage times;
 - worst-image sheets;
 - `u2net-aspect`'s recorded results, side by side.
 

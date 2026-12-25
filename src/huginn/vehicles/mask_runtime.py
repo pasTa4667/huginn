@@ -31,6 +31,7 @@ from .background import _require, decode_full, session_options
 from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
 from .mask_model import (
     DESIGNS,
+    GOAL_P95_MS,
     INPUT,
     MAX_P95_MS,
     MEASURED_SIZE,
@@ -265,7 +266,6 @@ def within_tolerance(actual: np.ndarray, expected: np.ndarray, precision: str) -
 # --- latency budget --------------------------------------------------------------------
 
 BUDGET_ROOT = "data/vehicles/mask/budget"
-TARGET_P95_MS = 15.0  # vision's direction; the bar is MAX_P95_MS
 DECODER_SEED = 0  # untrained decoders: the same weights, so exports are reused across runs
 PAIR_TIMEOUT_S = 900.0  # a hung conversion or compiler fails its pair, not the budget
 
@@ -326,7 +326,7 @@ def limit_threads(threads: int) -> None:
 
 
 def within_budget(p95: float) -> dict:
-    return {"within_30_ms": p95 <= MAX_P95_MS, "within_15_ms": p95 <= TARGET_P95_MS}
+    return {"within_60_ms": p95 <= MAX_P95_MS, "within_30_ms": p95 <= GOAL_P95_MS}
 
 
 def frozen_images(frozen: str | Path) -> tuple[dict, list[str]]:
@@ -729,7 +729,7 @@ def budget(
         "output": {"format": "WebP", **WEBP, "max_side_px": size},
         "rule": (
             f"p95 end to end (decode, preprocess, forward, mask, WebP encode) <= "
-            f"{MAX_P95_MS:.0f} ms; <= {TARGET_P95_MS:.0f} ms marked for vision"
+            f"{MAX_P95_MS:.0f} ms; the goal is <= {GOAL_P95_MS:.0f} ms"
         ),
         "within": {
             f"{limit:.0f}_ms": [
@@ -737,7 +737,7 @@ def budget(
                 for run in ok
                 if run[f"within_{limit:.0f}_ms"]
             ]
-            for limit in (MAX_P95_MS, TARGET_P95_MS)
+            for limit in (MAX_P95_MS, GOAL_P95_MS)
         },
         "runs": runs,
         "parity": {
@@ -797,7 +797,7 @@ def _budget_summary(results: dict) -> str:
         f"Caveat: {results['caveat']}",
         "",
         *(f"**Warning: {warning}.**\n" for warning in results["warnings"]),
-        "## p95 end to end (ms); ✓ within 30 ms, ✓✓ within 15 ms",
+        "## p95 end to end (ms); ✓ within 60 ms, ✓✓ within 30 ms",
         "",
         "| design | params | runtime | " + " | ".join(f"{t} threads" for t in threads) + " |",
         "|---|---:|---|" + "---:|" * len(threads),
@@ -811,7 +811,7 @@ def _budget_summary(results: dict) -> str:
                 if run["status"] != "ok":
                     cells.append(run["status"])
                     continue
-                mark = " ✓✓" if run["within_15_ms"] else " ✓" if run["within_30_ms"] else ""
+                mark = " ✓✓" if run["within_30_ms"] else " ✓" if run["within_60_ms"] else ""
                 cells.append(f"{run['latency_ms']['total']['p95']:.1f}{mark}")
             lines.append(f"| {design} | {parameters:,} | {name} | " + " | ".join(cells) + " |")
     lines += [
