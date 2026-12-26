@@ -1708,9 +1708,18 @@ with a car missing and one with a yellow box kept. Felix checks all 22 on a larg
   would make validation look better than it is. Real failures, like the beach photo, stay in.
 
 **Acceptance criteria:**
-- [ ] Only rejections checked by a person are accepted, and unknown names are refused.
+- [x] Only rejections checked by a person are accepted, and unknown names are refused.
 - [ ] The new dataset differs from the old one only by the rejected images.
 - [ ] Today's `w64e` and `w32` are scored again on the new validation split.
+
+**Status:** the command is done (commit `d7ec1ff`), the 22 images wait for Felix's check.
+- `mask freeze <batch> --approve-review --late-rejections <file.csv>`. These images are listed as
+  `late_rejected`, apart from the review's rejections, so the sample's rejection rate stays as it
+  was. The file is copied into the dataset.
+- Tests: 11 new cases, written first. 9 rules broken by hand, all caught.
+- Sheets, candidates and the draft file: `checks/task12c/`. The draft rejects nine, two more than
+  planned: 1–6 (a car missing), 10 (yellow left in the windscreen), and new 7 (part of the truck's
+  cage missing) and 14 (the van behind missing). Only 1, 2 and 6 are in validation.
 
 **Dependencies:** Task 12b. **Files:** `mask_data.py`, `cli.py`, tests, `README.md`.
 **Scope:** Small
