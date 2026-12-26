@@ -659,6 +659,29 @@ def _mask_freeze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mask_backgrounds(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.mask_backgrounds import collect
+
+    try:
+        batch = collect(
+            places=args.places,
+            seed=args.seed,
+            output_root=args.output_root,
+            report=lambda line: print(line, flush=True),
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"vehicles mask backgrounds: {exc}", file=sys.stderr)
+        return 1
+    manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
+    print(f"mask backgrounds: {batch}")
+    for split, part in manifest["counts"].items():
+        print(f"{split}: {json.dumps(part)}")
+    print(f"Stop: look for vehicles in {batch / 'sheets'} and fill {batch / 'review.csv'}.")
+    return 0
+
+
 def _mask_synthesize(args: argparse.Namespace) -> int:
     import json
 
@@ -667,6 +690,7 @@ def _mask_synthesize(args: argparse.Namespace) -> int:
     try:
         synthetic = synthesize(
             args.dataset,
+            backgrounds=args.backgrounds,
             per_background=args.per_background,
             validation_per_background=args.validation_per_background,
             seed=args.seed,
@@ -884,16 +908,33 @@ def _add_mask_commands(vehicles) -> None:
     )
     freeze.add_argument("--output-root", default="data/vehicles/mask/datasets")
     freeze.set_defaults(func=_mask_freeze)
+    backgrounds = mask.add_parser(
+        "backgrounds",
+        help="download photo backgrounds without vehicles for the composites",
+        description=(
+            "Cuts views from Poly Haven's 360-degree photos (CC0) and drops those where a "
+            "detector sees a vehicle. About 25 MB of download per place; only the views are "
+            "kept. Run it again to continue after a stop. A person then checks every view."
+        ),
+    )
+    backgrounds.add_argument("--places", type=int, default=200)
+    backgrounds.add_argument("--seed", type=int, default=42)
+    backgrounds.add_argument("--output-root", default="data/vehicles/mask/backgrounds")
+    backgrounds.set_defaults(func=_mask_backgrounds)
     synthesize = mask.add_parser(
         "synthesize",
         help="composite the dataset's real cutouts onto hard backgrounds, with exact labels",
         description=(
-            "Backgrounds: off-white gradients, yellow banners, baked-in checkerboards and "
-            "plain white. Every second composite gets a ground shadow, which is never part of "
-            "the label. Each split uses only its own images. The dataset is never modified."
+            "Backgrounds: off-white gradients, yellow banners, baked-in checkerboards, plain "
+            "white, studios and photos. Every second composite gets a ground shadow, which is "
+            "never part of the label. Each split uses only its own images and photos. The "
+            "dataset is never modified."
         ),
     )
     synthesize.add_argument("dataset", help="frozen mask dataset directory")
+    synthesize.add_argument(
+        "--backgrounds", required=True, help="photo backgrounds, checked by a person"
+    )
     synthesize.add_argument("--per-background", type=int, default=500, help="train composites")
     synthesize.add_argument("--validation-per-background", type=int, default=100)
     synthesize.add_argument("--seed", type=int, default=42)

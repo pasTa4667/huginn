@@ -1,13 +1,15 @@
 """Composites for the mask head: real cutouts on hard backgrounds, with exact labels.
 
 ``composite`` puts a cutout on an off-white gradient, a yellow banner, a baked-in
-checkerboard or plain white. The car's pixels are only moved, never scaled, so its alpha is
-the exact label. A ground shadow changes the background, never the label.
+checkerboard, plain white, a drawn studio or a photo (``mask_backgrounds``). The car's pixels
+are only moved, never scaled, so its alpha is the exact label. A ground shadow changes the
+background, never the label.
 
 ``synthesize`` publishes composites of a frozen mask dataset's ``real_alpha`` images; the
 other clean alphas include a ground shadow of their own. Each split uses only its own images
-and its own ``VARIANTS``, so validation measures unseen colours, texts and patterns. Plain
-white is the exception: there is only one.
+and its own ``VARIANTS`` and places, so validation measures unseen colours, texts, patterns
+and photos. Plain white is the exception: there is only one. Half of the studio and photo
+composites are saved as JPEG, as real photos are; their labels never are.
 """
 
 import random
@@ -16,10 +18,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from .background import decode_full
 from .background_eval import _new_id, write_sheets
+from .mask_backgrounds import load_backgrounds
 from .mask_data import (
     SPLITS,
     VEHICLE,
@@ -35,6 +38,8 @@ from .usability_synthetic import _fit_text, _gradient
 
 SYNTHETIC_ROOT = "data/vehicles/mask/synthetic"
 SHEET_ITEMS = 16  # per split and background
+AS_JPEG = ("studio", "photo")  # half of these composites
+JPEG_QUALITY = (70, 95)  # most of the real JPEGs
 
 VARIANTS = {
     "train": {
@@ -46,6 +51,8 @@ VARIANTS = {
         "tones": (("#ffffff", "#cccccc"), ("#ffffff", "#ececec"), ("#fdfdfd", "#dedede")),
         "cells": (5, 8, 12, 20),  # px
         "fades": ((0.06, 0.03), (0.1, 0.04), (0.16, 0.07)),  # x, y; shares of the car's height
+        "walls": ((8, 40), (75, 125), (165, 215)),  # brightness
+        "tints": ((1, 1, 1), (0.94, 1, 1.06), (1.03, 1, 0.95), (0.8, 0.95, 1.15)),
     },
     "validation": {
         "gradients": (("#fdfdfd", "#dcdcdc"), ("#f2f5f8", "#dde3ea")),
@@ -56,20 +63,22 @@ VARIANTS = {
         "tones": (("#ffffff", "#d4d4d4"), ("#fafafa", "#e6e6e6")),
         "cells": (6, 10, 16),
         "fades": ((0.08, 0.035), (0.13, 0.055)),
+        "walls": ((45, 70), (130, 160)),
+        "tints": ((0.98, 1, 1.01), (0.9, 1.02, 1.04), (0.85, 0.95, 1.1)),
     },
 }
 
 
-# --- backgrounds: (rng, size, variant) -> (RGB image, params) -------------------------------
+# --- backgrounds: (rng, size, variant, car) -> (RGB image, params) --------------------------
 
 
-def _off_white(rng, size, variant):
+def _off_white(rng, size, variant, car):
     colours = rng.sample(rng.choice(variant["gradients"]), 2)  # either end may be the light one
     horizontal = rng.random() < 0.5
     return _gradient(size, colours, horizontal), {"colours": colours, "horizontal": horizontal}
 
 
-def _yellow_banner(rng, size, variant):
+def _yellow_banner(rng, size, variant, car):
     """Yellow all over, with a slanted text badge in the top left corner."""
     colour, plate = rng.choice(variant["yellows"]), rng.choice(variant["plates"])
     text, font_name = rng.choice(variant["texts"]), rng.choice(variant["fonts"])
@@ -85,7 +94,7 @@ def _yellow_banner(rng, size, variant):
     return image, {"colour": colour, "plate": plate, "text": text, "font": font_name}
 
 
-def _checkerboard(rng, size, variant):
+def _checkerboard(rng, size, variant, car):
     tones, cell = rng.choice(variant["tones"]), rng.choice(variant["cells"])
     rows, columns = np.indices((size[1], size[0])) // cell
     odd = Image.fromarray(((rows + columns) % 2 * 255).astype(np.uint8))
@@ -94,8 +103,38 @@ def _checkerboard(rng, size, variant):
     return image, {"tones": list(tones), "cell": cell}
 
 
-def _white(rng, size, variant):
+def _white(rng, size, variant, car):
     return Image.new("RGB", size, "white"), {}
+
+
+def _studio(rng, size, variant, car):
+    """A wall and a floor with a soft horizon, a light spot and darker corners. About a third
+    have the car's own brightness, where its outline is hardest to see."""
+    pixels = np.asarray(car)
+    own = float(np.median(np.asarray(car.convert("L"))[pixels[:, :, 3] >= VEHICLE]))
+    like_car, wall = rng.random() < 1 / 3, rng.uniform(*rng.choice(variant["walls"]))
+    wall = max(own, 5.0) if like_car else wall
+    tint, horizon = rng.choice(variant["tints"]), rng.uniform(0.35, 0.7)
+    floor, softness = rng.uniform(0.7, 1.25), rng.uniform(0.02, 0.1)
+    spot, spot_x, spot_y = rng.uniform(0.1, 0.6), rng.uniform(0.25, 0.75), rng.uniform(0.2, 0.6)
+    corners = rng.uniform(0.1, 0.5)
+    y, x = np.mgrid[0 : size[1], 0 : size[0]]
+    x, y = (x + 0.5) / size[0], (y + 0.5) / size[1]
+    light = 1 + (floor - 1) / (1 + np.exp((horizon - y) / softness))
+    light *= 1 + spot * np.exp(-((x - spot_x) ** 2 + (y - spot_y) ** 2) / 0.12)
+    light *= 1 - corners * 2 * ((x - 0.5) ** 2 + (y - 0.5) ** 2)
+    tones = np.clip(wall * light[..., None] * tint, 0, 255)
+    drawn = {"wall": wall, "like_car": like_car, "tint": list(tint), "horizon": horizon}
+    drawn |= {"floor": floor, "softness": softness, "corners": corners}
+    drawn |= {"spot": [spot, spot_x, spot_y]}
+    return Image.fromarray(np.rint(tones).astype(np.uint8)), drawn
+
+
+def _photo(rng, size, variant, car):
+    """A photo without vehicles, cropped to fit. Its horizon stays where the view has it."""
+    across = rng.random()
+    crop = ImageOps.fit(variant["photo"], size, Image.Resampling.LANCZOS, centering=(across, 0.5))
+    return crop.convert("RGB"), {"across": across}
 
 
 BACKGROUNDS = {
@@ -103,6 +142,8 @@ BACKGROUNDS = {
     "yellow_banner": _yellow_banner,
     "checkerboard": _checkerboard,
     "white": _white,
+    "studio": _studio,
+    "photo": _photo,
 }
 
 # --- ground shadow --------------------------------------------------------------------------
@@ -151,7 +192,7 @@ def composite(
     """The RGBA cutout ``car`` on a background: RGB image, label and what was drawn.
 
     The random choices don't depend on ``shadow``: with the same ``rng`` state, it is the only
-    difference between two composites.
+    difference between two composites. ``photo`` needs its view as ``variant["photo"]``.
     """
     car = car.crop(car.getchannel("A").getbbox())
     left, right = (round(car.width * rng.uniform(0.04, 0.2)) + 1 for _ in range(2))
@@ -161,7 +202,7 @@ def composite(
     layer = Image.new("RGBA", size, (0, 0, 0, 0))
     layer.paste(car, (left, above))
     label = layer.getchannel("A")
-    image, drawn = BACKGROUNDS[background](rng, size, variant)
+    image, drawn = BACKGROUNDS[background](rng, size, variant, car)
     fade = rng.choice(variant["fades"]) if shadow else None  # the last draw, see above
     if shadow:
         image.paste("black", mask=_shadow(label, car.height, fade))
@@ -177,6 +218,7 @@ def composite(
 def synthesize(
     dataset: str | Path,
     *,
+    backgrounds: str | Path,
     per_background: int = 500,
     validation_per_background: int = 100,
     seed: int = 42,
@@ -186,14 +228,17 @@ def synthesize(
 
     Publishes ``items.json`` (per composite: split, background, source image, what was drawn),
     ``images/``, ``labels/``, sample ``sheets/`` and a manifest. Every second composite has a
-    ground shadow. Every source is used once per background before any is used again. An
-    item depends only on the seed, its split, its background and its index.
+    ground shadow. Every source and every photo is used once per background before any is used
+    again. An item depends only on the seed, its split, its background and its index.
+
+    ``backgrounds`` are published photo views (``mask_backgrounds``), checked by a person.
     """
     counts = {"train": per_background, "validation": validation_per_background}
     if min(counts.values()) < 1:
         raise ValueError("the numbers of composites per background must be positive")
     data, root = load_mask_dataset(dataset), _safe_absolute(output_root)
-    for other in (data.path, data.snapshot):
+    photos = _safe_absolute(backgrounds)
+    for other in (data.path, data.snapshot, photos):
         if root == other or root in other.parents or other in root.parents:
             raise ValueError(f"input and output trees overlap: {other}")
     sources = {split: [] for split in SPLITS}
@@ -203,6 +248,11 @@ def synthesize(
     for split in SPLITS:
         if not sources[split]:
             raise ValueError(f"no real alpha in {split}: {data.path}")
+    photos_manifest, accepted = load_backgrounds(photos)
+    views = {split: [row for row in accepted if row["split"] == split] for split in SPLITS}
+    for split in SPLITS:
+        if not views[split]:
+            raise ValueError(f"no accepted photo in {split}: {photos}")
 
     created, synthetic_id = _new_id()
     root.mkdir(parents=True, exist_ok=True)
@@ -215,18 +265,25 @@ def synthesize(
             for background in BACKGROUNDS:
                 key = f"{seed}:{split}:{background}"
                 order = random.Random(key).sample(sources[split], len(sources[split]))
+                pool = random.Random(f"{key}:photos").sample(views[split], len(views[split]))
                 shown = []
                 for index in range(counts[split]):
                     row = order[index % len(order)]
                     car = decode_full(data.image(row))
                     car.putalpha(data.label(row))
+                    rng, variant = random.Random(f"{key}:{index}"), VARIANTS[split]
+                    if background == "photo":
+                        photo = pool[index % len(pool)]
+                        file = _checked(photos / "images", photo["name"], photo["image_sha256"])
+                        with Image.open(file) as opened:
+                            variant = {**variant, "photo": opened.convert("RGB")}
                     image, label, params = composite(
-                        random.Random(f"{key}:{index}"),
-                        car,
-                        background,
-                        VARIANTS[split],
-                        shadow=index % 2 == 1,
+                        rng, car, background, variant, shadow=index % 2 == 1
                     )
+                    if background == "photo":
+                        params["background"] |= {"name": photo["name"], "series": photo["series"]}
+                    as_jpeg = background in AS_JPEG and index % 4 >= 2  # with and without shadow
+                    quality = rng.randint(*JPEG_QUALITY) if as_jpeg else None
                     item = {
                         "id": f"{split}-{background}-{index:05}",
                         "split": split,
@@ -234,9 +291,12 @@ def synthesize(
                         "source": row["sha256"],
                         "params": params,
                     }
+                    if background in AS_JPEG:
+                        item["jpeg_quality"] = quality
                     for kind, picture in (("image", image), ("label", label)):
-                        file = f"{kind}s/{item['id']}.png"
-                        picture.save(staged / file)
+                        jpeg = kind == "image" and as_jpeg
+                        file = f"{kind}s/{item['id']}.{'jpg' if jpeg else 'png'}"
+                        picture.save(staged / file, **({"quality": quality} if jpeg else {}))
                         item |= {kind: file, f"{kind}_sha256": _sha256(staged / file)}
                     items.append(item)
                     if index < SHEET_ITEMS:
@@ -265,9 +325,14 @@ def synthesize(
                     "dataset_manifest_sha256": _sha256(data.path / "manifest.json"),
                     "snapshot": str(data.snapshot),
                     "snapshot_manifest_sha256": data.manifest["snapshot_manifest_sha256"],
+                    "backgrounds": str(photos),
+                    "backgrounds_id": photos_manifest["backgrounds_id"],
+                    "backgrounds_manifest_sha256": _sha256(photos / "manifest.json"),
+                    "backgrounds_review_sha256": _sha256(photos / "review.csv"),
                     "seed": seed,
                     "variants": VARIANTS,
                     "sources": {split: len(rows) for split, rows in sources.items()},
+                    "photos": {split: len(rows) for split, rows in views.items()},
                     "counts": totals,
                     "file_sha256": {"items.json": _sha256(staged / "items.json")},
                     **_code_provenance(),

@@ -627,21 +627,51 @@ The file has the columns `name`, `reason` (as in the review guide), `checked_by`
 all filled in by a person. This publishes a new dataset with the same splits and without those
 images. The old dataset stays.
 
+## Vehicle mask head: photo backgrounds
+
+```sh
+uv run huginn vehicles mask backgrounds [--places 200] [--seed 42]
+```
+
+It downloads 360° photos of streets, car parks and landscapes from
+[Poly Haven](https://polyhaven.com) (CC0), about 25 MB each, one at a time. From each it cuts four
+views at a car photo's height and angle, and keeps only those. If it stops, run it again: it goes
+on where it was.
+
+- **No vehicles:** a COCO detector drops every view with a vehicle, because a composite's label
+  would miss it.
+- **Splits:** a sixth of the places is for validation. Places of one series (same name but for a
+  number, within 2 km, or the same photographers on the same day) stay in one split.
+- **Output:** `data/vehicles/mask/backgrounds/<backgrounds-id>/` with `images/`, `views.json`,
+  `places.json` (URL, checksums, camera, dropped views), `sheets/`, a blank `review.csv` and
+  `manifest.json`.
+
+The detector misses some vehicles, so a person checks every view on the sheets. In `review.csv`,
+set `status` to `accepted`, or to `rejected` if any vehicle is visible, and fill in `checked_by`
+and `checked_at` (UTC) on every row.
+
 ## Vehicle mask head: composites
 
 ```sh
 uv run huginn vehicles mask synthesize data/vehicles/mask/datasets/<dataset-id> \
+  --backgrounds data/vehicles/mask/backgrounds/<backgrounds-id> \
   [--per-background 500] [--validation-per-background 100]
 ```
 
-It puts the dataset's real cutouts (label source `real_alpha`) on four hard backgrounds:
-off-white gradients, yellow banners, baked-in checkerboards and plain white. The car's pixels
-are moved but never scaled, so its alpha is the exact label.
+It puts the dataset's real cutouts (label source `real_alpha`) on six hard backgrounds:
+off-white gradients, yellow banners, baked-in checkerboards, plain white, studios and photos. The
+car's pixels are moved but never scaled, so its alpha is the exact label.
 
+- **Studio:** a wall and a floor with a soft horizon, a light spot and darker corners. About a
+  third have the car's own brightness.
+- **Photo:** the accepted views from above.
+- **JPEG:** half of the studio and photo composites are saved as JPEG (quality 70–95), as real
+  photos are. Labels are always PNG.
 - **Ground shadow:** every second composite gets one, solid black from tyre to tyre and fading
   outwards. It's never part of the label.
 - **Splits:** each split uses only its own images. Validation also has its own colours, texts,
-  fonts, patterns and shadow fades (`VARIANTS` in `mask_synthetic.py`), except on plain white.
+  fonts, patterns, shadow fades (`VARIANTS` in `mask_synthetic.py`) and places, except on plain
+  white.
 - **Output:** `data/vehicles/mask/synthetic/<synthetic-id>/` with `items.json` (split,
   background, source image, position, shadow), `images/`, `labels/`, `manifest.json` and
   `sheets/<split>/<background>/`: the first 16 composites, each with its cutout on dark and on

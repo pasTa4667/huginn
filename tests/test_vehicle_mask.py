@@ -6,11 +6,13 @@ import hashlib
 import io
 import json
 import os
+import random
 import subprocess
 import sys
 import time
 import tomllib
 import warnings
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -2037,7 +2039,8 @@ def test_freeze_command_needs_the_approval_and_reports_the_exclusions(
 # --- composites on hard backgrounds --------------------------------------------------------
 
 RED = (255, 0, 0)
-BACKGROUNDS = ("off_white", "yellow_banner", "checkerboard", "white")
+BACKGROUNDS = ("off_white", "yellow_banner", "checkerboard", "white", "studio", "photo")
+PHOTO = Image.effect_noise((400, 300), 60).convert("RGB")
 
 
 def _soft_car(rear_lift=0) -> Image.Image:
@@ -2057,15 +2060,13 @@ def _soft_car(rear_lift=0) -> Image.Image:
 
 
 def _composite(background="white", *, shadow=False, car=None, variant="train", seed=1):
-    import random
-
     from huginn.vehicles import mask_synthetic
 
     return mask_synthetic.composite(
         random.Random(seed),
         car or _soft_car(),
         background,
-        mask_synthetic.VARIANTS[variant],
+        {**mask_synthetic.VARIANTS[variant], "photo": PHOTO},
         shadow=shadow,
     )
 
@@ -2109,6 +2110,44 @@ def test_backgrounds_are_what_their_names_say():
         assert 0.7 < canvas.mean() < 1  # the rest is the badge
         tones, counts = np.unique(outside("checkerboard", variant), axis=0, return_counts=True)
         assert len(tones) == 2 and counts.min() > 0.4 * counts.sum() and tones.min() >= 180
+
+
+@pytest.mark.parametrize("grey", [12, 128, 235])
+def test_a_studio_is_smooth_and_sometimes_as_bright_as_the_car(grey):
+    car = _soft_car()
+    alpha = car.getchannel("A")
+    car.paste((grey,) * 3, (0, 0, *car.size))
+    car.putalpha(alpha)
+    walls = []
+    for seed in range(30):
+        image, label, params = _composite("studio", car=car, seed=seed)
+        drawn, pixels = params["background"], np.asarray(image).astype(int)
+        empty = np.asarray(label) == 0
+        walls.append(drawn["wall"])
+        assert drawn["like_car"] == (abs(drawn["wall"] - grey) < 1)
+        steps = np.abs(np.diff(pixels, axis=0)).max(axis=2)[empty[1:] & empty[:-1]]
+        assert steps.max() <= 12  # a soft horizon, no hard line
+        assert np.ptp(pixels[empty].mean(axis=1)) > 1  # but not one flat tone
+    assert 4 <= sum(abs(wall - grey) < 1 for wall in walls) <= 18
+    assert min(walls) < 45 and max(walls) > 160
+
+
+def test_a_photo_is_cropped_to_fit_and_keeps_its_horizon():
+    from huginn.vehicles import mask_synthetic
+
+    photo = np.zeros((300, 400, 3), np.uint8)
+    photo[:150] = (0, 0, 255)  # sky down to the middle
+    photo[150:, :, 1] = np.linspace(0, 255, 400).astype(np.uint8)
+    lefts = []
+    for seed in range(5):
+        for size in ((300, 150), (100, 150)):
+            variant = {"photo": Image.fromarray(photo)}
+            image, _ = mask_synthetic._photo(random.Random(seed), size, variant, None)
+            pixels = np.asarray(image)
+            assert image.size == size
+            assert (pixels[:73, :, 2] > 250).all() and (pixels[77:, :, 2] < 5).all()
+        lefts.append(int(pixels[-1, 0, 1]))
+    assert np.ptp(lefts) > 50  # another part of the photo each time
 
 
 @pytest.mark.parametrize("background", BACKGROUNDS)
@@ -2175,9 +2214,40 @@ def mask_dataset(tmp_path):
     return dataset, real
 
 
+HUMAN = {"checked_by": "Felix", "checked_at": "2026-12-28T10:00:00+00:00"}
+
+
+def _photo_backgrounds(directory: Path, rejected=("train-3",)) -> Path:
+    """Published photo views: four small ones per split; the rejected ones show a vehicle."""
+    if directory.exists():
+        return directory
+    (directory / "images").mkdir(parents=True)
+    views = []
+    for split in ("train", "validation"):
+        for index in range(4):
+            name = f"{split}-{index}.jpg"
+            colour = (10 * index, 60 * index, 200 if split == "train" else 90)
+            Image.new("RGB", (64, 48), colour).save(directory / "images" / name, quality=95)
+            row = {"name": name, "place": name[:-4], "series": f"{split}-{index // 2}"}
+            row |= {"split": split, "image_sha256": _sha(directory / "images" / name)}
+            views.append(row)
+    _write_json(directory / "views.json", views)
+    manifest = {"kind": "mask-backgrounds", "backgrounds_id": "photos-id"}
+    manifest["file_sha256"] = {"views.json": _sha(directory / "views.json")}
+    _write_json(directory / "manifest.json", manifest)
+    with (directory / "review.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, ("name", "status", *HUMAN))
+        writer.writeheader()
+        for row in views:
+            status = "rejected" if row["place"] in rejected else "accepted"
+            writer.writerow({"name": row["name"], "status": status, **HUMAN})
+    return directory
+
+
 def _synthesize(dataset, tmp_path, **kwargs):
     from huginn.vehicles import mask_synthetic
 
+    kwargs = {"backgrounds": _photo_backgrounds(tmp_path / "photos"), **kwargs}
     options = {"per_background": 6, "validation_per_background": 4, **kwargs}
     options = {"output_root": tmp_path / "synthetic", **options}
     synthetic = mask_synthetic.synthesize(dataset, **options)
@@ -2188,7 +2258,7 @@ def _synthesize(dataset, tmp_path, **kwargs):
 def test_composites_use_only_their_splits_real_alphas(mask_dataset, tmp_path):
     dataset, real = mask_dataset
     synthetic, items, manifest = _synthesize(dataset, tmp_path)
-    assert len(items) == 4 * 6 + 4 * 4 and len({item["id"] for item in items}) == len(items)
+    assert len(items) == 6 * 6 + 6 * 4 and len({item["id"] for item in items}) == len(items)
     for split, count in (("train", 6), ("validation", 4)):
         for name in BACKGROUNDS:
             part = [i for i in items if (i["split"], i["background"]) == (split, name)]
@@ -2200,8 +2270,9 @@ def test_composites_use_only_their_splits_real_alphas(mask_dataset, tmp_path):
     for item in items:  # each split draws from its own variants
         allowed = manifest["variants"][item["split"]]
         drawn, shadow = item["params"]["background"], item["params"]["shadow"]
-        for key, choices in (("colour", "yellows"), ("text", "texts"), ("cell", "cells")):
-            assert key not in drawn or drawn[key] in allowed[choices]
+        choices = {"colour": "yellows", "text": "texts", "cell": "cells", "tint": "tints"}
+        for key, choice in choices.items():
+            assert key not in drawn or drawn[key] in allowed[choice]
         assert shadow is None or shadow["fade"] in allowed["fades"]
         for kind in ("image", "label"):
             assert _sha(synthetic / item[kind]) == item[f"{kind}_sha256"]
@@ -2218,8 +2289,89 @@ def test_composites_use_only_their_splits_real_alphas(mask_dataset, tmp_path):
     assert manifest["file_sha256"] == {"items.json": _sha(synthetic / "items.json")}
     assert manifest["counts"]["train"]["white"] == {"images": 6, "shadow": 3}
     assert manifest["sources"] == {split: len(names) for split, names in real.items()}
-    sheets = {str(p.relative_to(synthetic / "sheets")) for p in synthetic.rglob("*.jpg")}
+    sheets = {
+        str(p.relative_to(synthetic / "sheets")) for p in (synthetic / "sheets").rglob("*.jpg")
+    }
     assert sheets == {f"{s}/{b}/001.jpg" for s in real for b in BACKGROUNDS}
+
+
+def test_photos_never_cross_splits_and_rejected_ones_are_never_used(mask_dataset, tmp_path):
+    synthetic, items, manifest = _synthesize(mask_dataset[0], tmp_path)
+    used = {split: [] for split in ("train", "validation")}
+    for item in items:
+        if item["background"] == "photo":
+            drawn = item["params"]["background"]
+            used[item["split"]].append(drawn["name"])
+            assert drawn["series"].startswith(item["split"])
+    # All accepted photos of the split are used before one is used again.
+    assert set(used["train"][:3]) == {f"train-{index}.jpg" for index in range(3)}
+    assert len(used["train"]) == 6 and "train-3.jpg" not in used["train"]
+    assert set(used["validation"]) == {f"validation-{index}.jpg" for index in range(4)}
+    photos = tmp_path / "photos"
+    assert manifest["photos"] == {"train": 3, "validation": 4}
+    assert manifest["backgrounds"] == str(photos)
+    assert manifest["backgrounds_id"] == "photos-id"
+    assert manifest["backgrounds_manifest_sha256"] == _sha(photos / "manifest.json")
+    assert manifest["backgrounds_review_sha256"] == _sha(photos / "review.csv")
+
+
+def test_half_of_the_studio_and_photo_composites_are_jpegs_with_exact_labels(
+    mask_dataset, tmp_path
+):
+    from huginn.vehicles.usability_data import jpeg_quality
+
+    options = {"per_background": 8, "validation_per_background": 4}
+    synthetic, items, _ = _synthesize(mask_dataset[0], tmp_path, **options)
+    kinds = {}
+    for item in items:
+        with Image.open(synthetic / item["image"]) as image:
+            stored, quality = image.format, jpeg_quality(image)
+        with Image.open(synthetic / item["label"]) as label:
+            assert label.format == "PNG" and label.size == image.size
+        if item["background"] not in ("studio", "photo"):
+            assert stored == "PNG" and "jpeg_quality" not in item
+            continue
+        assert item["jpeg_quality"] == quality and (quality is None or 70 <= quality <= 95)
+        assert item["image"].endswith(".jpg" if stored == "JPEG" else ".png")
+        key = item["split"], item["background"]
+        kinds.setdefault(key, []).append((stored, item["params"]["shadow"] is not None))
+    assert len(kinds) == 4
+    for (split, _), found in kinds.items():  # with and without a shadow, in both formats
+        each = 2 if split == "train" else 1
+        assert Counter(found) == {(f, s): each for f in ("PNG", "JPEG") for s in (False, True)}
+
+
+def test_changed_or_unchecked_photos_are_refused(mask_dataset, tmp_path):
+    dataset, photos = mask_dataset[0], _photo_backgrounds(tmp_path / "photos")
+    out = tmp_path / "synthetic"
+    review = photos / "review.csv"
+    text = review.read_text()
+
+    def refused(path, content, message):
+        original = path.read_bytes()
+        path.write_bytes(content)
+        with pytest.raises(ValueError, match=message):
+            _synthesize(dataset, tmp_path)
+        path.write_bytes(original)
+
+    refused(review, text.replace("Felix", "", 1).encode(), "not checked")
+    refused(review, text.replace("+00:00", "+01:00", 1).encode(), "UTC")
+    refused(review, text.replace("accepted", "", 1).encode(), "unknown status")
+    refused(review, text.replace("train-0", "train-9", 1).encode(), "names")
+    refused(review, "\n".join(text.splitlines()[:-1]).encode(), "names")
+    refused(review, text.replace("status", "state", 1).encode(), "must have the columns")
+    none = "\n".join(
+        line.replace("accepted", "rejected") if line.startswith("validation") else line
+        for line in text.splitlines()
+    )
+    refused(review, none.encode(), "no accepted photo in validation")
+    refused(photos / "views.json", b"[]", "checksum mismatch")
+    refused(photos / "manifest.json", b'{"kind": "mask-dataset"}', "not mask backgrounds")
+    refused(photos / "images/train-1.jpg", b"changed", "checksum mismatch")
+    with pytest.raises(ValueError, match="overlap"):
+        _synthesize(dataset, tmp_path, output_root=photos / "synthetic")
+    assert not list(out.glob("*"))
+    _synthesize(dataset, tmp_path)
 
 
 def test_the_same_seed_gives_the_same_bytes(mask_dataset, tmp_path):
@@ -2288,14 +2440,297 @@ def test_synthesize_command_reports_the_composites(mask_dataset, tmp_path, capsy
 
     root = tmp_path / "synthetic"
     command = ["vehicles", "mask", "synthesize", str(mask_dataset[0]), "--output-root", str(root)]
+    command += ["--backgrounds", str(_photo_backgrounds(tmp_path / "photos"))]
     assert main([*command, "--per-background", "3", "--validation-per-background", "2"]) == 0
     (synthetic,) = root.iterdir()
     out = capsys.readouterr().out
     assert str(synthetic) in out and "sheets" in out
-    assert "train: 12 composites, 4 with a shadow" in out
-    assert "validation: 8 composites, 4 with a shadow" in out
+    assert "train: 18 composites, 6 with a shadow" in out
+    assert "validation: 12 composites, 6 with a shadow" in out
     assert main([*command, "--per-background", "0"]) == 1
     assert "vehicles mask synthesize: " in capsys.readouterr().err
+
+
+# --- photo backgrounds ----------------------------------------------------------------------
+
+
+def _asset(category="Streets & Town/Parking/Surface Lots", *, day=0, place=None, **kwargs):
+    asset = {"category": category, "categories": ["outdoor", "urban"], "authors": {"Ann": "All"}}
+    return {**asset, "date_taken": day * 86400, "coords": place, **kwargs}
+
+
+FIELD = "Fields & Countryside/Farmland/Crop Fields"
+
+
+def _places(town=30, landscape=30) -> dict[str, dict]:
+    """Places that have nothing in common, so each is its own series."""
+    assets = {f"town_{chr(97 + i // 26)}{chr(97 + i % 26)}x": _asset(day=i) for i in range(town)}
+    for index in range(landscape):
+        name = f"field_{chr(97 + index // 26)}{chr(97 + index % 26)}x"
+        assets[name] = _asset(FIELD, day=1000 + index)
+    return assets
+
+
+@pytest.mark.parametrize(
+    ("names", "one", "other", "together"),
+    [
+        (("yard_01", "yard_02"), _asset(day=0), _asset(day=9), True),
+        (("yard", "yard_2"), _asset(day=0), _asset(day=9), True),
+        (("yard", "lane"), _asset(day=0), _asset(day=9), False),
+        (("yard", "lane"), _asset(day=0), _asset(day=0.4), True),  # one walk with the camera
+        (("yard", "lane"), _asset(day=0), _asset(day=0.4, authors={"Bob": "All"}), False),
+        (("yard", "lane"), _asset(place=[50, 8]), _asset(day=9, place=[50.01, 8.01]), True),
+        (("yard", "lane"), _asset(place=[50, 8]), _asset(day=9, place=[50.03, 8]), False),
+        (("yard", "lane"), _asset(place=[0, 179.995]), _asset(day=9, place=[0, -179.995]), True),
+    ],
+)
+def test_a_series_is_one_name_one_place_or_one_day(names, one, other, together):
+    from huginn.vehicles import mask_backgrounds
+
+    groups = mask_backgrounds.series(dict(zip(names, (one, other), strict=True)))
+    assert sorted(map(len, groups)) == ([2] if together else [1, 1])
+
+
+def test_a_series_also_links_places_through_a_third():
+    from huginn.vehicles import mask_backgrounds
+
+    assets = {
+        "yard": _asset(day=0, place=[50, 8]),
+        "lane": _asset(day=50, place=[50.01, 8]),
+        "lane_2": _asset(day=90, place=[10, 10]),
+        "road": _asset(day=70),
+    }
+    assert mask_backgrounds.series(assets) == [["lane", "lane_2", "yard"], ["road"]]
+
+
+def test_places_are_half_town_half_landscape_and_never_cross_splits():
+    from huginn.vehicles import mask_backgrounds
+
+    assets = _places()
+    assets |= {f"mall_{i}": _asset(day=200) for i in range(9)}  # one series of nine
+    assets |= {f"dune_{i}": _asset(FIELD, day=300) for i in range(9)}
+    assets["hall"] = _asset(categories=["outdoor", "indoor"], day=400)
+    assets["dark"] = _asset(categories=["outdoor", "night"], day=401)
+    assets["room"] = _asset(categories=["urban"], day=402)
+    assets["roof"] = _asset("Streets & Town/Rooftops & Balconies/City Rooftops", day=403)
+    for seed in range(8):
+        places = mask_backgrounds.choose_places(assets, 48, seed)
+        assert places == mask_backgrounds.choose_places(assets, 48, seed)
+        counts = Counter((row["kind"], row["split"]) for row in places)
+        assert counts == {
+            ("town", "train"): 20,
+            ("town", "validation"): 4,
+            ("landscape", "train"): 20,
+            ("landscape", "validation"): 4,
+        }
+        names = [row["place"] for row in places]
+        assert len(set(names)) == 48 and not {"hall", "dark", "room", "roof"} & set(names)
+        splits = {}
+        for row in places:
+            splits.setdefault(row["series"], set()).add(row["split"])
+        assert all(len(found) == 1 for found in splits.values())
+        assert sum(name.startswith("mall") for name in names) <= 4
+        assert sum(name.startswith("dune") for name in names) <= 2
+    assert places != mask_backgrounds.choose_places(assets, 48, 99)
+    with pytest.raises(ValueError, match="of 200 suitable places"):
+        mask_backgrounds.choose_places(assets, 200, 1)
+
+
+def _globe(width=720) -> np.ndarray:
+    """A 360° photo whose colour is the direction: red the turn / 2, green the tilt + 90."""
+    turn = (np.arange(width) + 0.5) / width * 360 - 180
+    tilt = 90 - (np.arange(width // 2) + 0.5) / (width // 2) * 180
+    globe = np.zeros((width // 2, width, 3), np.uint8)
+    globe[..., 0] = np.rint(np.abs(turn))
+    globe[..., 1] = np.rint(tilt + 90)[:, None]
+    globe[..., 2] = np.where(turn > 0, 200, 0)
+    return globe
+
+
+def test_a_view_shows_what_a_camera_would_see():
+    from huginn.vehicles import mask_backgrounds
+
+    size = (401, 301)
+    shown = mask_backgrounds.view(_globe(), size, turn=60, tilt=-10, angle=50)
+    assert shown.size == size and shown.mode == "RGB"
+    pixels = np.asarray(shown).astype(int)
+    assert np.abs(pixels[150, 200, :2] - (60, 80)).max() <= 1  # the centre
+    level = np.asarray(mask_backgrounds.view(_globe(), size, turn=60, tilt=0, angle=50))
+    assert np.abs(level[150, [0, 400], 0].astype(int) - (35, 85)).max() <= 1  # ± half the angle
+    assert np.abs(level[150, :, 1].astype(int) - 90).max() <= 1  # a level horizon stays straight
+    # The horizon is tan(10°) / tan(25°) of half the width above the centre.
+    horizon = 150 - 200 * np.tan(np.radians(10)) / np.tan(np.radians(25))
+    assert abs(int(np.abs(pixels[:, 200, 1] - 90).argmin()) - horizon) <= 4
+    assert (np.diff(pixels[:, 200, 1]) <= 0).all()  # up is up
+    assert pixels[150, 300, 0] > 60 > pixels[150, 100, 0]  # right is right
+
+
+def test_a_view_across_the_seam_has_no_gap():
+    from huginn.vehicles import mask_backgrounds
+
+    shown = mask_backgrounds.view(_globe(), (301, 201), turn=180, tilt=0, angle=50)
+    turn = np.asarray(shown)[100, :, 0].astype(int)
+    assert abs(turn[150] - 180) <= 1 and np.abs(np.diff(turn)).max() <= 1
+    assert turn[0] == pytest.approx(155, abs=1) and turn[-1] == pytest.approx(155, abs=1)
+
+
+class _PolyHaven:
+    """Their API and files, in memory. ``fail_after`` requests, the connection is gone."""
+
+    def __init__(self, assets):
+        self.assets, self.requests, self.fail_after = assets, [], None
+        self.photo = _bytes(Image.fromarray(_globe(72)))
+
+    def __call__(self, url):
+        if self.fail_after is not None and len(self.requests) >= self.fail_after:
+            raise OSError("connection lost")
+        self.requests.append(url)
+        if url == "https://api.polyhaven.com/assets?t=hdris":
+            return json.dumps(self.assets).encode()
+        name = url.rsplit("/", 1)[1]
+        if url == f"https://api.polyhaven.com/files/{name}":
+            md5 = hashlib.md5(self.photo).hexdigest()
+            file = {"url": f"https://dl.example/{name}.jpg", "md5": md5}
+            return json.dumps({"tonemapped": file}).encode()
+        assert url.startswith("https://dl.example/")
+        return self.photo
+
+
+@pytest.fixture
+def poly_haven(monkeypatch):
+    from huginn.vehicles import mask_backgrounds
+
+    monkeypatch.setattr(mask_backgrounds, "VIEW_SIZE", (64, 48))
+    return _PolyHaven(_places())
+
+
+def _seen_every(number):
+    """A detector that sees a car in every ``number``-th view."""
+    calls = []
+
+    def detect(image):
+        assert image.size == (64, 48)
+        calls.append(image)
+        return [{"label": "car", "score": 0.9}] if len(calls) % number == 0 else []
+
+    return lambda: detect
+
+
+def _collect(server, tmp_path, **kwargs):
+    from huginn.vehicles import mask_backgrounds
+
+    options = {"places": 12, "output_root": tmp_path / "backgrounds", "fetch": server}
+    return mask_backgrounds.collect(**{"detector": _seen_every(4), **options, **kwargs})
+
+
+def test_collected_views_show_no_vehicle_and_wait_for_a_person(poly_haven, tmp_path):
+    from huginn.vehicles import mask_backgrounds
+
+    batch = _collect(poly_haven, tmp_path)
+    assert [path.name for path in (tmp_path / "backgrounds").iterdir()] == [batch.name]
+    read = {name: json.loads((batch / f"{name}.json").read_text()) for name in ("views", "places")}
+    manifest = json.loads((batch / "manifest.json").read_text())
+    assert len(read["places"]) == 12 and len(read["views"]) == 36  # 48 views, every fourth dropped
+    assert {row["name"]: row["image_sha256"] for row in read["views"]} == {
+        path.name: _sha(path) for path in (batch / "images").iterdir()
+    }
+    for row in read["places"]:
+        assert len(row["views"]) == 3 and len(row["dropped"]) == 1
+        assert row["dropped"][0]["vehicles"] == [{"label": "car", "score": 0.9}]
+        assert row["sha256"] == hashlib.sha256(poly_haven.photo).hexdigest() and row["url"]
+        cameras = [view["camera"] for view in row["views"]] + [row["dropped"][0]["camera"]]
+        turns = sorted(camera["turn"] for camera in cameras)
+        gaps = np.diff([*turns, turns[0] + 360])
+        assert gaps.min() >= 60  # as wide as the widest view, so they never overlap
+        assert all(-12 <= c["tilt"] <= -3 and 40 <= c["angle"] <= 60 for c in cameras)
+    assert manifest["kind"] == "mask-backgrounds" and manifest["licence"] == "CC0-1.0"
+    assert manifest["counts"] == {
+        "train": {"places": 10, "views": 30, "dropped": 10},
+        "validation": {"places": 2, "views": 6, "dropped": 2},
+    }
+    assert sorted(path.name for path in (batch / "sheets").iterdir()) == ["001.jpg", "002.jpg"]
+    with pytest.raises(ValueError, match="not checked"):
+        mask_backgrounds.load_backgrounds(batch)
+
+    _edit_review(batch, lambda rows: [row.update(status="accepted", **HUMAN) for row in rows])
+    _edit_review(batch, lambda rows: rows[4].update(status="rejected"))
+    _, accepted = mask_backgrounds.load_backgrounds(batch)
+    assert accepted == read["views"][:4] + read["views"][5:]
+
+
+def test_a_stopped_collection_goes_on_where_it_was(poly_haven, tmp_path):
+    root, none = tmp_path / "backgrounds", _seen_every(1000)
+    poly_haven.fail_after = 1 + 2 * 5 + 1  # in the middle of the sixth place
+    with pytest.raises(OSError, match="connection lost"):
+        _collect(poly_haven, tmp_path, detector=none)
+    assert [path.name for path in root.iterdir()] == [".unfinished"]
+    poly_haven.fail_after, poly_haven.assets = None, {}  # their list may change meanwhile
+    first = len(poly_haven.requests)
+    with pytest.raises(ValueError, match="other settings"):
+        _collect(poly_haven, tmp_path, detector=none, seed=1)
+    batch = _collect(poly_haven, tmp_path, detector=none)
+    assert len(poly_haven.requests) - first == 2 * 7
+
+    poly_haven.assets = _places()
+    whole = _collect(poly_haven, tmp_path / "again", detector=none)
+    trees = [_tree(path) for path in (batch, whole)]
+    for tree in trees:
+        del tree["manifest.json"]  # its own id and time
+    assert trees[0] == trees[1]
+
+
+def test_a_damaged_or_flat_photo_is_refused(poly_haven, tmp_path):
+    def damaged(url):
+        body = poly_haven(url)
+        return body + b" " if url.startswith("https://dl") else body
+
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        _collect(damaged, tmp_path)
+    poly_haven.photo = _bytes(Image.new("RGB", (60, 40)))
+    with pytest.raises(ValueError, match="not a 360° photo"):
+        _collect(poly_haven, tmp_path)
+    with pytest.raises(ValueError, match="at least 12 places"):
+        _collect(poly_haven, tmp_path, places=5)
+
+
+def test_fetch_names_us_and_tries_again(monkeypatch):
+    from huginn.vehicles import mask_backgrounds
+
+    calls, waits = [], []
+
+    def urlopen(request, timeout):
+        calls.append((request.full_url, request.get_header("User-agent")))
+        if len(calls) < 3:
+            raise TimeoutError("handshake")
+        return io.BytesIO(b"body")
+
+    monkeypatch.setattr(mask_backgrounds, "urlopen", urlopen)
+    monkeypatch.setattr(mask_backgrounds.time, "sleep", waits.append)
+    assert mask_backgrounds.fetch("https://x.example/a") == b"body"
+    assert len(calls) == 3 and waits == [2, 4]
+    assert calls[0][0] == "https://x.example/a" and calls[0][1].startswith("huginn")
+    calls.clear()
+    monkeypatch.setattr(mask_backgrounds, "TRIES", 2)
+    with pytest.raises(TimeoutError):
+        mask_backgrounds.fetch("https://x.example/a")
+
+
+def test_backgrounds_command_reports_the_views(poly_haven, tmp_path, monkeypatch, capsys):
+    from huginn.cli import main
+    from huginn.vehicles import mask_backgrounds
+
+    collect = mask_backgrounds.collect
+    monkeypatch.setattr(
+        mask_backgrounds,
+        "collect",
+        lambda **kwargs: collect(**kwargs, fetch=poly_haven, detector=_seen_every(4)),
+    )
+    command = ["vehicles", "mask", "backgrounds", "--output-root", str(tmp_path / "out")]
+    assert main([*command, "--places", "12"]) == 0
+    out = capsys.readouterr().out
+    assert "12/12 " in out and '"views": 30' in out and "review.csv" in out
+    assert main([*command, "--places", "3"]) == 1
+    assert "vehicles mask backgrounds: " in capsys.readouterr().err
 
 
 # --- training ------------------------------------------------------------------------------
@@ -2443,8 +2878,8 @@ def test_training_publishes_a_decoder_and_leaves_everything_else_alone(
     examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
     splits = [row["split"] for row in examples]
     assert manifest["counts"] == {
-        "train": {"real": splits.count("train"), "composites": 8},
-        "validation": {"real": splits.count("validation"), "composites": 4},
+        "train": {"real": splits.count("train"), "composites": 12},
+        "validation": {"real": splits.count("validation"), "composites": 6},
     }
 
     assert [entry["epoch"] for entry in history] == [1, 2, 3]
