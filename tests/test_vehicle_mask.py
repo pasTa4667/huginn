@@ -1760,7 +1760,12 @@ def test_look_alikes_and_images_without_a_vehicle_are_listed_with_their_reason(
     assert empty["reasons"] == ["no_vehicle"] and empty["look_alike"] is None
     assert sha["pattern-8.png"] in {row["sha256"] for row in examples}  # unusable, but a vehicle
     counts = manifest["counts"]["excluded"]
-    assert counts == {"rejected": 0, "frozen_look_alike": 1, "no_vehicle": 1}
+    assert counts == {
+        "rejected": 0,
+        "late_rejected": 0,
+        "frozen_look_alike": 1,
+        "no_vehicle": 1,
+    }
 
 
 def test_look_alikes_are_found_by_the_teacher_mask_even_if_the_label_is_a_real_alpha(tmp_path):
@@ -1887,6 +1892,85 @@ def test_a_dataset_inside_its_batch_is_refused(dataset_run, tmp_path):
         _freeze(batch, tmp_path, output_root=batch / "datasets")
 
 
+CHECKED = {"checked_by": "Felix", "checked_at": "2026-12-28T10:00:00+00:00"}
+
+
+def _late_file(tmp_path, *rows, fields=("name", "reason", "checked_by", "checked_at")) -> Path:
+    path = tmp_path / "late.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def test_late_rejections_only_remove_their_images(dataset_run, tmp_path):
+    run, sha = dataset_run
+    batch = _checked_batch(run, tmp_path)
+    before = _tree(batch)
+    _, examples, excluded, manifest = _freeze(batch, tmp_path)
+    unreviewed = next(row for row in examples if row["review"] is None)
+    accepted = next(row for row in examples if row["review"])
+    twin = next(row for row in excluded if row["look_alike"])
+    late = _late_file(
+        tmp_path,
+        {"name": unreviewed["name"], "reason": "missing_part", **CHECKED},
+        {"name": accepted["name"], "reason": "background", **CHECKED},
+        {"name": twin["name"], "reason": "edge", **CHECKED},
+    )
+    dataset, fewer, more, changed = _freeze(batch, tmp_path, late_rejections=late)
+    gone = {unreviewed["name"], accepted["name"]}
+    assert fewer == [row for row in examples if row["name"] not in gone]
+    assert {path.name for path in (dataset / "masks").iterdir()} == {r["mask"] for r in fewer}
+
+    rows = {row["name"]: row for row in more}
+    assert rows.keys() == gone | {row["name"] for row in excluded}
+    first = rows[unreviewed["name"]]
+    assert first["reasons"] == ["late_rejected"] and first["review"] is None
+    assert first["late_rejection"] == {"reason": "missing_part", **CHECKED}
+    assert rows[accepted["name"]]["review"] == accepted["review"]  # the review stays as it was
+    assert rows[twin["name"]]["reasons"] == ["late_rejected", "frozen_look_alike"]
+    others = [row for row in more if row["name"] not in {*gone, twin["name"]}]
+    assert others == [row for row in excluded if row["name"] != twin["name"]]
+    assert all(row["late_rejection"] is None for row in others)
+
+    assert changed["counts"]["excluded"] == {**manifest["counts"]["excluded"], "late_rejected": 3}
+    assert changed["sample"] == manifest["sample"]
+    assert (dataset / "late-rejections.csv").read_bytes() == late.read_bytes()
+    digest = changed["file_sha256"].pop("late-rejections.csv")
+    assert digest == _sha(late) and changed["file_sha256"].keys() == manifest["file_sha256"].keys()
+    assert _tree(batch) == before
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"name": "nope.png"}, "unknown names"),
+        ({"reason": ""}, "needs one of the reasons"),
+        ({"reason": "ugly"}, "needs one of the reasons"),
+        ({"checked_by": " "}, "not checked"),
+        ({"checked_at": ""}, "not checked"),
+        ({"checked_at": "yesterday"}, "ISO"),
+        ({"checked_at": "2026-12-28T10:00:00+01:00"}, "UTC"),
+        ("repeated", "repeated names"),
+        ("empty", "no late rejections"),
+        ("columns", "must have the columns"),
+    ],
+)
+def test_inconsistent_late_rejections_are_refused(dataset_run, tmp_path, change, message):
+    run, sha = dataset_run
+    batch = _checked_batch(run, tmp_path)
+    row = {"name": f"{sha['pattern-9.png'][:16]}.png", "reason": "missing_part", **CHECKED}
+    if change == "columns":
+        late = _late_file(tmp_path, {"name": row["name"]}, fields=("name",))
+    else:
+        rows = {"repeated": [row, row], "empty": []}
+        late = _late_file(tmp_path, *(rows[change] if isinstance(change, str) else [row | change]))
+    with pytest.raises(ValueError, match=message):
+        _freeze(batch, tmp_path, late_rejections=late)
+    assert not (tmp_path / "datasets").exists()
+
+
 def _outline_mask(rows: int, *, windows=255, blur=0, size=224) -> Image.Image:
     """A body of ``rows`` × 100 px with a window area of the given alpha, off-centre."""
     mask = _alpha((20, 60, 119, 59 + rows), size=(224, 224))
@@ -1943,6 +2027,11 @@ def test_freeze_command_needs_the_approval_and_reports_the_exclusions(
     (dataset,) = root.iterdir()
     out = capsys.readouterr().out
     assert str(dataset) in out and "0 of 8" in out and '"frozen_look_alike": 1' in out
+
+    kept = json.loads((dataset / "examples.json").read_text())[0]
+    late = _late_file(tmp_path, {"name": kept["name"], "reason": "edge", **CHECKED})
+    assert main([*command, "--approve-review", "--late-rejections", str(late)]) == 0
+    assert '"late_rejected": 1' in capsys.readouterr().out
 
 
 # --- composites on hard backgrounds --------------------------------------------------------

@@ -918,7 +918,8 @@ def _rejections(rows: list[dict]) -> dict:
 DATASET_ROOT = "data/vehicles/mask/datasets"
 LOOK_ALIKE_IOU = 0.97
 LOOK_ALIKE_SIZE = (224, 224)  # the model's padded input
-EXCLUSIONS = ("rejected", "frozen_look_alike", "no_vehicle")
+EXCLUSIONS = ("rejected", "late_rejected", "frozen_look_alike", "no_vehicle")
+LATE_FIELDS = ("name", "reason", "checked_by", "checked_at")
 
 
 def frozen_look_alikes(
@@ -974,8 +975,35 @@ def _checked_review(batch: Path, labels: list[dict]) -> list[dict]:
     return rows
 
 
+def _late_rejections(content: bytes, labels: list[dict]) -> dict[str, dict]:
+    """Name → rejection, for labels a human found wrong after the review."""
+    reader = csv.DictReader(content.decode("utf-8").splitlines(), restval="")
+    if tuple(reader.fieldnames or ()) != LATE_FIELDS:
+        raise ValueError(f"late rejections must have the columns {', '.join(LATE_FIELDS)}")
+    rows = list(reader)
+    if not rows:
+        raise ValueError("no late rejections in the file")
+    late = {row["name"]: {key: row[key] for key in LATE_FIELDS[1:]} for row in rows}
+    if len(late) != len(rows):
+        raise ValueError("late rejections have repeated names")
+    unknown = late.keys() - {row["name"] for row in labels}
+    if unknown:
+        raise ValueError(f"late rejections have unknown names: {sorted(unknown)[:5]}")
+    for row in rows:
+        check_human(row)
+        try:
+            check_decision("rejected", row["reason"])
+        except ValueError as exc:
+            raise ValueError(f"{row['name']}: {exc}") from None
+    return late
+
+
 def freeze_dataset(
-    batch: str | Path, *, approve_review: bool = False, output_root: str | Path = DATASET_ROOT
+    batch: str | Path,
+    *,
+    approve_review: bool = False,
+    late_rejections: str | Path | None = None,
+    output_root: str | Path = DATASET_ROOT,
 ) -> Path:
     """Validate a human-checked review batch and publish the mask dataset.
 
@@ -985,6 +1013,10 @@ def freeze_dataset(
     in the snapshot. Excluded are rejected masks, look-alikes of a frozen test image (by
     the teacher's mask, see ``frozen_look_alikes``) and images marked ``no_vehicle`` in the
     usability dataset. The batch and the teacher run are only read.
+
+    ``late_rejections`` is a CSV (``LATE_FIELDS``) of labels a human found wrong after the
+    review, reviewed or not. They are left out too, and everything else stays the same: the
+    splits come from the batch, and the sample's rejection rate counts only the review.
     """
     if not approve_review:
         raise ValueError("freezing needs --approve-review after the human check of every row")
@@ -1002,6 +1034,8 @@ def freeze_dataset(
         path = label_path(batch, manifest, row)
         masks[row["sha256"]] = _checked(path.parent, path.name, row["mask_sha256"])
     review = _checked_review(batch, labels)
+    late_file = None if late_rejections is None else Path(late_rejections).read_bytes()
+    late = {} if late_file is None else _late_rejections(late_file, labels)
 
     _checked(run, "manifest.json", manifest["teacher_manifest_sha256"])
     teacher, teacher_labels, _ = load_teacher_run(run)
@@ -1024,15 +1058,24 @@ def freeze_dataset(
     examples, excluded = [], []
     for row in labels:
         entry = {**row, "review": results.get(row["name"])}
+        late_rejection = late.get(row["name"])
         look_alike = look_alikes.get(row["sha256"])
         hits = (
             entry["review"] is not None and entry["review"]["status"] == "rejected",
+            late_rejection is not None,
             look_alike is not None,
             row["sha256"] in no_vehicle,
         )
         reasons = [name for name, hit in zip(EXCLUSIONS, hits, strict=True) if hit]
         if reasons:
-            excluded.append({**entry, "reasons": reasons, "look_alike": look_alike})
+            excluded.append(
+                {
+                    **entry,
+                    "reasons": reasons,
+                    "look_alike": look_alike,
+                    "late_rejection": late_rejection,
+                }
+            )
         else:
             examples.append(entry)
     sampled = {row["name"] for row in labels if row["sampled"]}
@@ -1048,6 +1091,10 @@ def freeze_dataset(
         (staged / "examples.json").write_bytes(_json_bytes(examples))
         (staged / "excluded.json").write_bytes(_json_bytes(excluded))
         shutil.copyfile(batch / "review.csv", staged / "review.csv")
+        files = ["examples.json", "excluded.json", "review.csv"]
+        if late_file is not None:
+            (staged / "late-rejections.csv").write_bytes(late_file)
+            files.append("late-rejections.csv")
         inputs = (
             *("snapshot", "snapshot_manifest_sha256"),
             *("frozen_set", "frozen_manifest_sha256"),
@@ -1066,6 +1113,7 @@ def freeze_dataset(
             "rules": {
                 **manifest["rules"],
                 "rejected": "by the human check of the review",
+                "late_rejected": "by a human after the review, listed in late-rejections.csv",
                 "frozen_look_alike": (
                     f"teacher mask and a frozen reference with IoU >= {LOOK_ALIKE_IOU} in the "
                     f"{LOOK_ALIKE_SIZE[0]} px padded frame, normal or mirrored, on the soft "
@@ -1083,10 +1131,7 @@ def freeze_dataset(
                 **sample,
                 "rejection_rate": sample["rejected"] / sample["rows"] if sample["rows"] else None,
             },
-            "file_sha256": {
-                name: _sha256(staged / name)
-                for name in ("examples.json", "excluded.json", "review.csv")
-            },
+            "file_sha256": {name: _sha256(staged / name) for name in files},
             **_code_provenance(),
         }
         (staged / "manifest.json").write_bytes(_json_bytes(dataset_manifest))

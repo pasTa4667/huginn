@@ -614,12 +614,18 @@ It refuses unchecked rows, edited context columns and changed labels or inputs, 
   result, if it was reviewed. `masks/` holds their labels; the images stay in the snapshot.
 - **`excluded.json`:** the images left out, with their reasons:
   - `rejected`: the review rejected the mask;
+  - `late_rejected`: rejected after the review, see below;
   - `frozen_look_alike`: the teacher's mask has the outline of a frozen test image (IoU of 0.97
     or more at 224 px, normal or mirrored), so it's probably the same picture on another
     background;
   - `no_vehicle`: marked so in the usability dataset.
 - **`manifest.json`:** the inputs' checksums, counts per split and reason, and the share of the
   seeded sample that was rejected.
+
+If you find wrong labels later, freeze the same batch again with `--late-rejections <file.csv>`.
+The file has the columns `name`, `reason` (as in the review guide), `checked_by` and `checked_at`,
+all filled in by a person. This publishes a new dataset with the same splits and without those
+images. The old dataset stays.
 
 ## Vehicle mask head: composites
 

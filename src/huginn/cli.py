@@ -641,7 +641,10 @@ def _mask_freeze(args: argparse.Namespace) -> int:
 
     try:
         dataset = freeze_dataset(
-            args.batch, approve_review=args.approve_review, output_root=args.output_root
+            args.batch,
+            approve_review=args.approve_review,
+            late_rejections=args.late_rejections,
+            output_root=args.output_root,
         )
     except (OSError, ValueError, KeyError) as exc:
         print(f"vehicles mask freeze: {exc}", file=sys.stderr)
@@ -873,6 +876,11 @@ def _add_mask_commands(vehicles) -> None:
         "--approve-review",
         action="store_true",
         help="attest that a human checked every row of review.csv",
+    )
+    freeze.add_argument(
+        "--late-rejections",
+        metavar="CSV",
+        help="labels found wrong after the review: name, reason, checked_by, checked_at",
     )
     freeze.add_argument("--output-root", default="data/vehicles/mask/datasets")
     freeze.set_defaults(func=_mask_freeze)
