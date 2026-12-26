@@ -1852,10 +1852,50 @@ A parity report on validation images gives the maximum absolute difference per o
 and runtime, and whether the orientation and usability decisions agree.
 
 **Acceptance criteria:**
-- [ ] The official `safetensors` reader loads our file, with identical tensors.
-- [ ] The folded model matches PyTorch within 1e-4 on the logits.
-- [ ] Decision disagreements on validation are listed with their scores. Only
+- [x] The official `safetensors` reader loads our file, with identical tensors.
+- [ ] The folded model matches PyTorch within 1e-4 on the logits. **Open:** true for orientation
+      and usability, not for the mask (2.2e-4). See below.
+- [x] Decision disagreements on validation are listed with their scores. Only
       disagreements within the tolerance of a threshold are allowed.
+
+**Done, but for one decision by Felix** (2026-12-26, commit `d86e300`). `mask_runtime.export_run`,
+command `mask export <run>`. The new `w64e` is exported to
+`models/20261226T203601.526130Z-57539dd9bc3a44d4a35ea43bbda75cd8`; log and scripts in
+`checks/task13/`. Choices to review:
+- **One directory per export,** `models/<id>/`: `model.safetensors`, `model.onnx`,
+  `model-f32.mlpackage`, `model-f16.mlpackage`, `manifest.json`, `summary.md`.
+- **A mismatch is published too,** with `parity.passed` false and exit code 1, so that the report
+  can be read.
+- **Tensor names** and the forward pass are in `docs/vehicle-mask-export.md`. Checked by running
+  the model from that page alone: it uses all 62 tensors and matches PyTorch.
+- **The safetensors check reads the file back** with the official reader, which comes with
+  `transformers`.
+
+All 1,250 validation images, largest difference to PyTorch; no runtime changes a single decision:
+
+| runtime | orientation | usability | mask | mask's alpha (0-1) |
+|---|---:|---:|---:|---:|
+| `safetensors` (folded) | 1.1e-05 | 7.7e-05 | **2.2e-04** | 2.1e-05 |
+| `onnx-cpu` | 9.1e-06 | 5.9e-05 | **2.1e-04** | 1.7e-05 |
+| `onnx-coreml` | 7.6e-06 | 5.7e-05 | **1.8e-04** | 1.3e-05 |
+| `coreml-all-f32` | 7.6e-06 | 5.8e-05 | **1.7e-04** | 1.4e-05 |
+| `coreml-cpu-gpu-f32` | 7.6e-06 | 5.8e-05 | **1.7e-04** | 1.4e-05 |
+| `coreml-cpu-f32` | 1.4e-05 | 9.4e-05 | **2.1e-04** | 2.0e-05 |
+| `coreml-all-f16` | 2.2e-02 | 1.1e-01 | 3.3e-01 | 3.5e-02 |
+| `coreml-cpu-gpu-f16` | 1.7e-02 | 1.1e-01 | 3.2e-01 | 3.6e-02 |
+| `coreml-cpu-f16` | 9.0e-02 | 4.7e-01 | 1.2e+00 | 9.2e-02 |
+
+- **Every f32 runtime misses 1e-4 on the mask,** on 1,091 to 1,197 of the images. The rule was
+  set with random weights, whose logits are small; the trained mask's go up to 50, and rounding
+  grows with them. One step of an 8-bit alpha is 3.9e-3, about 200 times the largest effect.
+- **Proposed rule for f32:** 1e-4 up to a largest logit of 10, above that 1e-5 of it. All images
+  pass on every f32 runtime, the worst at 67% of what's allowed. It would also apply to the budget's
+  parity check.
+- **f16 passes its rule, but the rule is loose for the mask:** on the CPU alone, single pixels are
+  off by up to 9% alpha. Task 14 measures what that does to the quality.
+
+Tests: 17 new cases, written first. 24 rules broken by hand: 21 caught at once, two after a better
+test. The last can't be: a changed decision within the logits' tolerance is always near its threshold.
 
 **Verification:** standard checks; then export each trained design.
 
