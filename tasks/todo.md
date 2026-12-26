@@ -1709,17 +1709,36 @@ with a car missing and one with a yellow box kept. Felix checks all 22 on a larg
 
 **Acceptance criteria:**
 - [x] Only rejections checked by a person are accepted, and unknown names are refused.
-- [ ] The new dataset differs from the old one only by the rejected images.
-- [ ] Today's `w64e` and `w32` are scored again on the new validation split.
+- [x] The new dataset differs from the old one only by the rejected images.
+- [x] Today's `w64e` and `w32` are scored again on the new validation split.
 
-**Status:** the command is done (commit `d7ec1ff`), the 22 images wait for Felix's check.
+**Done** (2026-12-26, command in commit `d7ec1ff`).
 - `mask freeze <batch> --approve-review --late-rejections <file.csv>`. These images are listed as
   `late_rejected`, apart from the review's rejections, so the sample's rejection rate stays as it
   was. The file is copied into the dataset.
 - Tests: 11 new cases, written first. 9 rules broken by hand, all caught.
-- Sheets, candidates and the draft file: `checks/task12c/`. The draft rejects nine, two more than
-  planned: 1–6 (a car missing), 10 (yellow left in the windscreen), and new 7 (part of the truck's
-  cage missing) and 14 (the van behind missing). Only 1, 2 and 6 are in validation.
+- **Rejected: nine of the 22,** two more than planned, checked by Felix: 1–6 (a car missing), 10
+  (yellow left in the windscreen), and new 7 (part of the truck's cage missing) and 14 (the van
+  behind missing). Three of them (1, 2, 6) were in validation. Sheets, file, scripts and scores:
+  `checks/task12c/`.
+- **New dataset:** `datasets/20261226T093706.350672Z-d58bf78f885e42c693c5c290289a09a3`, 7,139 train
+  and 1,250 validation images. Compared with the old one: exactly the nine are gone, every other
+  row and mask is identical.
+
+Today's runs on the new validation split (real images, source size):
+
+| | bar | `w64e` | `w32` |
+|---|---:|---:|---:|
+| IoU | 0.97 | 0.9858 | 0.9812 |
+| IoU, `other` (109 images) | 0.95 | 0.9739 | 0.9675 |
+| leakage beyond 3 px | 0.5% | 0.30% | 0.36% |
+| the same, `other` | – | 1.41% | 1.63% |
+| the same, weighted like the frozen set | 0.5% | 0.48% | 0.57% |
+| simulated test sets that miss the leakage bar | 10% (goal) | 41% | 60% |
+
+**A bad mask doesn't show in the usability answer** (Felix's question): usability judges the
+original image. With `w64e`, 38 of the 1,239 validation images it calls usable have a mask with
+IoU < 0.95 or more than 2% leakage. Only an empty mask is caught today.
 
 **Dependencies:** Task 12b. **Files:** `mask_data.py`, `cli.py`, tests, `README.md`.
 **Scope:** Small
