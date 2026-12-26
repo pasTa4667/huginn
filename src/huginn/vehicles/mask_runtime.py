@@ -9,15 +9,24 @@ Exports are cached by content: the key hashes the model's state dict, the export
 the exporter versions, so the same weights are never converted twice and a changed
 weight or exporter always gives a new export. ``onnx``, ``onnxscript``, ``onnxruntime``
 and ``coremltools`` come from the optional ``background`` group and are imported lazily.
+
+For ``vision``, the model is also written as safetensors, with batch norm folded into the
+convolutions (docs/vehicle-mask-export.md). ``export_run`` publishes a trained run in every
+form, each checked against PyTorch on the validation images.
 """
 
+import copy
 import hashlib
 import json
+import math
 import os
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import warnings
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from importlib.metadata import version
 from multiprocessing import get_context
@@ -26,9 +35,12 @@ from time import perf_counter
 
 import numpy as np
 import torch
+from torch import nn
+from torch.nn.utils import fuse_conv_bn_eval
 
 from .background import _require, decode_full, session_options
 from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
+from .mask_data import _checked, load_mask_dataset
 from .mask_model import (
     DESIGNS,
     GOAL_P95_MS,
@@ -39,7 +51,9 @@ from .mask_model import (
     WEBP,
     Forward,
     VehicleModel,
+    _answers,
     decoder,
+    load_mask_run,
     model_input,
     parameter_counts,
     predict,
@@ -47,6 +61,8 @@ from .mask_model import (
     torch_forward,
 )
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
+from .training import CLASS_ORDER, CONFIG
+from .usability_data import OUTPUTS as USABILITY_OUTPUTS
 from .usability_model import load_usability_run
 
 EXPORT_ROOT = "data/vehicles/mask/exports"
@@ -58,11 +74,23 @@ OUTPUTS = ("orientation", "usability", "mask")
 # mask logits), against 0.4% on all units and 0.25% on CPU + GPU.
 TOLERANCE = {"f32": 1e-4, "f16": 5e-2}
 
+PARITY_REFERENCE = "torch-cpu"
+LOGITS_RULE = (
+    "every image's logits within the runtime's tolerance of PyTorch CPU: f32 "
+    f"{TOLERANCE['f32']:g} absolute, f16 {TOLERANCE['f16']:.0%} of the largest magnitude "
+    "(at least 1)"
+)
+PARITY_RULE = (
+    f"{LOGITS_RULE}; orientation and usability decide the same, unless PyTorch was within the "
+    "tolerance of the threshold"
+)
+
 # export kind -> (file name, exporter packages whose versions join the cache key)
 EXPORTS = {
     "onnx": ("model.onnx", ("torch", "onnx", "onnxscript")),
     "coreml-f32": ("model.mlpackage", ("torch", "coremltools")),
     "coreml-f16": ("model.mlpackage", ("torch", "coremltools")),
+    "safetensors": ("model.safetensors", ("torch",)),
 }
 
 
@@ -175,6 +203,37 @@ def _export_coreml(model: VehicleModel, target: Path, precision: str) -> None:
     converted.save(str(target))
 
 
+def folded(model: VehicleModel) -> VehicleModel:
+    """A copy in eval mode with every batch norm folded into the convolution before it, which
+    gets a bias. The answers stay the same up to rounding, and no batch norm is left."""
+    model = copy.deepcopy(model).eval()
+    for parent in list(model.modules()):
+        previous = None
+        for name, child in list(parent.named_children()):
+            if isinstance(child, nn.BatchNorm2d):
+                setattr(parent, previous, fuse_conv_bn_eval(getattr(parent, previous), child))
+                setattr(parent, name, nn.Identity())
+            previous = name
+    return model
+
+
+def write_safetensors(tensors: dict[str, torch.Tensor], path: Path) -> None:
+    """The safetensors format: the header's length as u64, a JSON header padded to 8 bytes,
+    then every tensor's raw data in the header's order, all little-endian. Only float32."""
+    header, end = {}, 0
+    for name, tensor in tensors.items():
+        if tensor.dtype != torch.float32:
+            raise ValueError(f"{name}: only float32 can be written, not {tensor.dtype}")
+        start, end = end, end + 4 * tensor.numel()
+        header[name] = {"dtype": "F32", "shape": list(tensor.shape), "data_offsets": [start, end]}
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    with path.open("wb") as stream:
+        stream.write(struct.pack("<Q", len(encoded)) + encoded)
+        for tensor in tensors.values():
+            stream.write(tensor.numpy().astype("<f4").tobytes())
+
+
 def export(model: VehicleModel, kind: str, *, cache_root: str | Path = EXPORT_ROOT) -> Path:
     """The export file of ``model`` as ``kind``, converted once and then reused.
 
@@ -202,6 +261,8 @@ def export(model: VehicleModel, kind: str, *, cache_root: str | Path = EXPORT_RO
             staged.mkdir()
             if kind == "onnx":
                 _export_onnx(model, staged / filename)
+            elif kind == "safetensors":
+                write_safetensors(folded(model).state_dict(), staged / filename)
             else:
                 _export_coreml(model, staged / filename, kind.removeprefix("coreml-"))
             (staged / "export.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -236,6 +297,16 @@ def coreml_forward(path: str | Path, *, units: str) -> Forward:
     return forward
 
 
+def safetensors_forward(model: VehicleModel, path: str | Path) -> Forward:
+    """PyTorch with the file's weights, read by the official reader; ``model`` gives only the
+    architecture. The package comes with ``transformers``."""
+    from safetensors.torch import load_file
+
+    loaded = folded(model)
+    loaded.load_state_dict(load_file(path))  # strict: every tensor, and no other
+    return torch_forward(loaded)
+
+
 def session(
     model: VehicleModel, name: str, *, threads: int, cache_root: str | Path = EXPORT_ROOT
 ) -> Forward:
@@ -255,12 +326,285 @@ def session(
     return coreml_forward(path, units=spec.units)
 
 
-def within_tolerance(actual: np.ndarray, expected: np.ndarray, precision: str) -> bool:
+def tolerance(expected: np.ndarray, precision: str) -> float:
     """f32: absolute; f16: relative to ``expected``'s largest magnitude."""
-    difference = float(np.abs(actual - expected).max())
     if precision == "f32":
-        return difference <= TOLERANCE["f32"]
-    return difference <= TOLERANCE["f16"] * max(float(np.abs(expected).max()), 1.0)
+        return TOLERANCE["f32"]
+    return TOLERANCE["f16"] * max(float(np.abs(expected).max()), 1.0)
+
+
+def within_tolerance(actual: np.ndarray, expected: np.ndarray, precision: str) -> bool:
+    return float(np.abs(actual - expected).max()) <= tolerance(expected, precision)
+
+
+# --- exports of a trained run -----------------------------------------------------------
+
+BUNDLE_ROOT = "data/vehicles/mask/models"
+BUNDLE = {  # export kind -> its name in the bundle
+    "safetensors": "model.safetensors",
+    "onnx": "model.onnx",
+    "coreml-f32": "model-f32.mlpackage",
+    "coreml-f16": "model-f16.mlpackage",
+}
+BUNDLE_THREADS = 4  # ONNX Runtime's, as on the target
+
+
+def _logit(score: float) -> float:
+    return math.log(score / (1 - score))
+
+
+def _margins(outputs, usability_threshold: float) -> dict[str, float]:
+    """Per head, how far the logits are from the nearest point where the decision changes.
+
+    Orientation decides on the softmax of two logits, so on their difference.
+    """
+    orientation, usability, _ = outputs
+    left, right = map(float, orientation[0])
+    unusable = float(usability[0, USABILITY_OUTPUTS.index("unusable")])
+    return {
+        "orientation": abs(abs(left - right) - _logit(CONFIG["threshold"])),
+        "usability": abs(unusable - _logit(usability_threshold)),
+    }
+
+
+def _decisions(outputs, usability_threshold: float) -> dict[str, dict]:
+    """Per head the decision and its score: P(first class) and P(unusable)."""
+    orientation, usability = _answers(outputs[0][0], outputs[1][0], usability_threshold)
+    return {
+        "orientation": {
+            "decision": orientation["label"],
+            "score": orientation["scores"][CLASS_ORDER[0]],
+        },
+        "usability": {"decision": usability["decision"], "score": usability["unusable_score"]},
+    }
+
+
+def compare(
+    items: Iterable[tuple[str, np.ndarray, np.ndarray]],
+    reference: Forward,
+    forwards: dict[str, tuple[str, Forward]],
+    *,
+    usability_threshold: float,
+) -> list[dict]:
+    """Every (precision, ``Forward``) next to ``reference`` on each (name, x, size).
+
+    Per runtime: the largest absolute difference per output, the largest difference of the
+    mask's alpha (0–1), whether every image is within tolerance, and each changed decision
+    with its scores. A changed decision is allowed if the reference was within the tolerance
+    of the threshold; for orientation that is twice the logits' one, as both may move.
+    """
+    checks = {
+        name: {
+            "runtime": name,
+            "status": "ok",
+            "precision": precision,
+            "images": 0,
+            "max_abs": dict.fromkeys(OUTPUTS, 0.0),
+            "largest_logit": dict.fromkeys(OUTPUTS, 0.0),
+            "max_alpha": 0.0,
+            "within_tolerance": True,
+            "disagreements": [],
+        }
+        for name, (precision, _) in forwards.items()
+    }
+    for item, x, size in items:
+        expected = reference(x, size)
+        wanted, margins = (f(expected, usability_threshold) for f in (_decisions, _margins))
+        alpha = torch.from_numpy(expected[2]).sigmoid()
+        for name, (precision, forward) in forwards.items():
+            actual, check = forward(x, size), checks[name]
+            if not all(np.isfinite(output).all() for output in actual):
+                raise ValueError(f"{name}: nonfinite logits for {item}")
+            check["images"] += 1
+            for output, got, want in zip(OUTPUTS, actual, expected, strict=True):
+                for key, value in (("max_abs", got - want), ("largest_logit", want)):
+                    check[key][output] = max(check[key][output], float(np.abs(value).max()))
+                check["within_tolerance"] &= within_tolerance(got, want, precision)
+            difference = (torch.from_numpy(actual[2]).sigmoid() - alpha).abs().max().item()
+            check["max_alpha"] = max(check["max_alpha"], difference)
+            found = _decisions(actual, usability_threshold)
+            for index, head in enumerate(wanted):
+                if found[head]["decision"] == wanted[head]["decision"]:
+                    continue
+                allowance = tolerance(expected[index], precision) * (2 - index)
+                check["disagreements"].append(
+                    {
+                        "name": item,
+                        "head": head,
+                        "expected": wanted[head],
+                        "actual": found[head],
+                        "margin": margins[head],
+                        "tolerance": allowance,
+                        "allowed": margins[head] <= allowance,
+                    }
+                )
+    for check in checks.values():
+        allowed = all(change["allowed"] for change in check["disagreements"])
+        check["passed"] = check["within_tolerance"] and allowed
+    return list(checks.values())
+
+
+def export_run(
+    run: str | Path,
+    *,
+    output_root: str | Path = BUNDLE_ROOT,
+    cache_root: str | Path = EXPORT_ROOT,
+    log: Callable[[str], None] = lambda _: None,
+) -> Path:
+    """Publish a trained run as safetensors, ONNX and CoreML (f32, f16) under a new id.
+
+    Each file is compared with PyTorch on all validation images of the run's dataset, on every
+    runtime this machine has (``compare``). ``manifest.json`` names the run, the thresholds, the
+    files with their checksums and the comparison; ``summary.md`` shows it. A failed comparison
+    is published too, with ``parity.passed`` false. Smoke runs are refused.
+    """
+    provenance = _code_provenance()
+    run, root = _safe_absolute(run), _safe_absolute(output_root)
+    trained, model, threshold = load_mask_run(run)
+    dataset = _safe_absolute(trained["dataset"])
+    _checked(dataset, "manifest.json", trained["dataset_manifest_sha256"])
+    data = load_mask_dataset(dataset)
+    paths = {kind: export(model, kind, cache_root=cache_root) for kind in BUNDLE}
+
+    forwards = {"safetensors": ("f32", safetensors_forward(model, paths["safetensors"]))}
+    files, missing = {"safetensors": BUNDLE["safetensors"]}, []
+    for name, spec in RUNTIMES.items():
+        if spec.export is None:
+            continue
+        files[name] = BUNDLE[spec.export]
+        if reason := unavailable(name):
+            missing.append({"runtime": name, "status": "unavailable", "error": reason})
+            continue
+        opened = session(model, name, threads=BUNDLE_THREADS, cache_root=cache_root)
+        forwards[name] = (spec.precision, opened)
+    rows = [row for row in data.examples if row["split"] == "validation"]
+    log(f"comparing {len(forwards)} runtimes with PyTorch on {len(rows)} validation images")
+    items = ((row["name"], *model_input(decode_full(data.image(row)))) for row in rows)
+    checks = compare(items, torch_forward(model), forwards, usability_threshold=threshold)
+    for check in checks:
+        log(f"{check['runtime']}: {_verdict(check)}")
+    checks = [{"file": files[check["runtime"]], **check} for check in [*checks, *missing]]
+    checks.sort(key=lambda check: list(files).index(check["runtime"]))
+
+    created, export_id = _new_id()
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".mask-export-", dir=root) as temporary:
+        staged = Path(temporary) / "export"
+        staged.mkdir()
+        for kind, name in BUNDLE.items():
+            copy_one = shutil.copytree if paths[kind].is_dir() else shutil.copyfile
+            copy_one(paths[kind], staged / name)
+        stored = sorted(path for path in staged.rglob("*") if path.is_file())
+        records = {
+            kind: json.loads((path.parent / "export.json").read_text())
+            for kind, path in paths.items()
+        }
+        manifest = {
+            "format_version": 1,
+            "kind": "mask-export",
+            "export_id": export_id,
+            "created_at": created.isoformat(),
+            "run": str(run),
+            "run_id": trained["run_id"],
+            "run_manifest_sha256": _sha256(run / "manifest.json"),
+            "design": trained["design"],
+            "dataset_id": trained["dataset_id"],
+            "model_sha256": model_sha256(model),
+            "inputs": list(INPUTS),
+            "outputs": list(OUTPUTS),
+            "preprocessing": CONFIG["preprocessing"],
+            "class_order": list(CLASS_ORDER),
+            "usability_outputs": list(USABILITY_OUTPUTS),
+            "thresholds": {"orientation": CONFIG["threshold"], "usability": threshold},
+            "files": {
+                name: {"export": kind, "versions": records[kind]["versions"]}
+                for kind, name in BUNDLE.items()
+            },
+            "file_sha256": {str(path.relative_to(staged)): _sha256(path) for path in stored},
+            "parity": {
+                "reference": PARITY_REFERENCE,
+                "split": "validation",
+                "threads": BUNDLE_THREADS,
+                "rule": PARITY_RULE,
+                "checks": checks,
+                "passed": all(check.get("passed", True) for check in checks),
+            },
+            "environment": _budget_environment(),
+            **provenance,
+        }
+        _json(staged / "manifest.json", manifest)
+        (staged / "summary.md").write_text(_export_summary(manifest), encoding="utf-8")
+        _publish(staged, root / export_id)
+    return root / export_id
+
+
+def _verdict(check: dict) -> str:
+    changed = check["disagreements"]
+    outside = sum(not change["allowed"] for change in changed)
+    return (
+        f"{'within' if check['within_tolerance'] else 'NOT within'} tolerance, max "
+        + ", ".join(f"{output} {value:.1e}" for output, value in check["max_abs"].items())
+        + f"; {len(changed)} changed decisions, {outside} not allowed"
+    )
+
+
+def _export_summary(manifest: dict) -> str:
+    parity = manifest["parity"]
+    ok = [check for check in parity["checks"] if check["status"] == "ok"]
+    lines = [
+        f"# Mask export {manifest['export_id']}",
+        "",
+        f"Run `{manifest['run_id']}` ({manifest['design']}), created {manifest['created_at']}.",
+        "",
+        f"**{'Passed' if parity['passed'] else 'Failed'}.** Rule: {parity['rule']}.",
+        "",
+        f"## Compared with {parity['reference']} on the validation images",
+        "",
+        "Largest absolute difference of the logits over the images; for the alpha, of the 224 "
+        "mask after the sigmoid.",
+        "",
+        "| runtime | file | images | "
+        + " | ".join(OUTPUTS)
+        + " | alpha | within tolerance | changed decisions | not allowed |",
+        "|---|---|---:|" + "---:|" * (len(OUTPUTS) + 1) + "---|---:|---:|",
+    ]
+    for check in parity["checks"]:
+        head = f"| {check['runtime']} | `{check['file']}` | "
+        if check["status"] != "ok":
+            lines.append(f"{head}– |" + " |" * (len(OUTPUTS) + 1) + f" {check['error']} | | |")
+            continue
+        cells = " | ".join(f"{check['max_abs'][output]:.1e}" for output in OUTPUTS)
+        changed = check["disagreements"]
+        lines.append(
+            f"{head}{check['images']} | {cells} | {check['max_alpha']:.1e} | "
+            f"{'yes' if check['within_tolerance'] else '**no**'} | {len(changed)} | "
+            f"{sum(not change['allowed'] for change in changed)} |"
+        )
+    largest = ", ".join(f"{k} {v:.1f}" for k, v in ok[0]["largest_logit"].items())
+    lines += ["", f"Largest logits of the reference: {largest}."]
+    changes = [(check["runtime"], change) for check in ok for change in check["disagreements"]]
+    if changes:
+        lines += [
+            "",
+            "## Changed decisions",
+            "",
+            f"Scores: P({CLASS_ORDER[0]}) for orientation, P(unusable) for usability. The margin "
+            "is the reference's distance to the threshold, in logits.",
+            "",
+            "| runtime | image | head | PyTorch | runtime's | margin | tolerance | allowed |",
+            "|---|---|---|---|---|---:|---:|---|",
+        ]
+        for name, change in changes:
+            before, after = (
+                f"{side['decision']} {side['score']:.5f}"
+                for side in (change["expected"], change["actual"])
+            )
+            lines.append(
+                f"| {name} | {change['name']} | {change['head']} | {before} | {after} | "
+                f"{change['margin']:.1e} | {change['tolerance']:.1e} | "
+                f"{'yes' if change['allowed'] else '**no**'} |"
+            )
+    return "\n".join(lines) + "\n"
 
 
 # --- latency budget --------------------------------------------------------------------
@@ -390,9 +734,6 @@ def measure(
             }
         )
     return {"setup_s": setup_s, "images": rows, "peak_rss_bytes": _peak_rss()}
-
-
-PARITY_REFERENCE = "torch-cpu"
 
 
 def parity(frozen: Path, names: list[str], factory, design: str, name: str, threads: int) -> dict:
@@ -742,11 +1083,7 @@ def budget(
         "runs": runs,
         "parity": {
             "reference": PARITY_REFERENCE,
-            "rule": (
-                "every image's logits within the runtime's tolerance of PyTorch CPU: f32 "
-                f"{TOLERANCE['f32']:g} absolute, f16 {TOLERANCE['f16']:.0%} of the largest "
-                "magnitude (at least 1)"
-            ),
+            "rule": LOGITS_RULE,
             "checks": checks,
             "within_tolerance": all(
                 check["status"] == "ok" and check["within_tolerance"] for check in checks

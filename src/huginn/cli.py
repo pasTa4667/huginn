@@ -792,6 +792,30 @@ def _thread_counts(value: str) -> list[int]:
     return counts
 
 
+def _mask_export(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.mask_runtime import export_run
+
+    try:
+        with _keep_awake():
+            bundle = export_run(
+                args.run,
+                output_root=args.output_root,
+                cache_root=args.export_cache,
+                log=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"vehicles mask export: {exc}", file=sys.stderr)
+        return 1
+    print(f"mask export: {bundle}")
+    parity = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["parity"]
+    if not parity["passed"]:
+        failed = [c["runtime"] for c in parity["checks"] if not c.get("passed", True)]
+        print(f"doesn't match PyTorch, see summary.md: {', '.join(failed)}", file=sys.stderr)
+    return 0 if parity["passed"] else 1
+
+
 def _mask_budget(args: argparse.Namespace) -> int:
     from huginn.vehicles import mask_runtime
     from huginn.vehicles.mask_model import DESIGNS
@@ -964,6 +988,19 @@ def _add_mask_commands(vehicles) -> None:
     )
     train.add_argument("--output-root", default="data/vehicles/mask/runs")
     train.set_defaults(func=_mask_train)
+    export = mask.add_parser(
+        "export",
+        help="export a trained run as safetensors, ONNX and CoreML, checked against PyTorch",
+        description=(
+            "Runs every export on all validation images next to PyTorch, on each runtime this "
+            "machine has. The export is published even if one doesn't match; then the exit "
+            "code is 1."
+        ),
+    )
+    export.add_argument("run", help="trained mask run directory")
+    export.add_argument("--output-root", default="data/vehicles/mask/models")
+    export.add_argument("--export-cache", default="data/vehicles/mask/exports")
+    export.set_defaults(func=_mask_export)
     check = mask.add_parser(
         "teacher-check",
         help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",

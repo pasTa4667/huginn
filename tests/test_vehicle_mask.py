@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import subprocess
@@ -3320,6 +3321,320 @@ def test_runtimes_need_only_the_optional_group():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "[]"
+
+
+# --- exports of a trained run -----------------------------------------------------------
+
+
+@pytest.fixture
+def trained_like(exported):
+    """``exported`` with batch-norm weights and statistics as after a training: with the
+    fresh ones (0 and 1), folding them wrongly would hardly show."""
+    vehicle = copy.deepcopy(exported[0])
+    generator = torch.Generator().manual_seed(5)
+    for module in vehicle.modules():
+        if isinstance(module, torch.nn.BatchNorm2d):
+            for name, low, high in (
+                ("weight", 0.5, 1.5),
+                ("bias", -0.3, 0.3),
+                ("running_mean", -0.3, 0.3),
+                ("running_var", 0.5, 2.0),
+            ):
+                getattr(module, name).data.uniform_(low, high, generator=generator)
+    return vehicle
+
+
+def test_folding_removes_every_batch_norm_and_keeps_the_answers(trained_like):
+    before = mask_runtime.model_sha256(trained_like)
+    folded = mask_runtime.folded(trained_like)
+    assert mask_runtime.model_sha256(trained_like) == before  # a copy
+    assert not any(isinstance(module, torch.nn.BatchNorm2d) for module in folded.modules())
+    names = set(folded.state_dict())
+    kept = {n for n in trained_like.state_dict() if n.startswith(("usability.", "mask.out."))}
+    assert kept < names and len(names) == 62
+    assert {"encoder.layer2.0.downsample.0.bias", "mask.smooth.0.bias"} < names
+    for x, size in _parity_inputs():
+        expected = model.torch_forward(trained_like)(x, size)
+        for got, want in zip(model.torch_forward(folded)(x, size), expected, strict=True):
+            assert mask_runtime.within_tolerance(got, want, "f32")
+
+
+def test_the_official_reader_loads_our_safetensors_with_identical_tensors(trained_like, tmp_path):
+    from safetensors.torch import load_file
+
+    path = mask_runtime.export(trained_like, "safetensors", cache_root=tmp_path)
+    expected, loaded = mask_runtime.folded(trained_like).state_dict(), load_file(path)
+    assert path.name == "model.safetensors" and set(loaded) == set(expected)
+    for name, tensor in expected.items():
+        assert loaded[name].dtype == torch.float32 and torch.equal(loaded[name], tensor)
+    raw = path.read_bytes()
+    length = int.from_bytes(raw[:8], "little")
+    assert length % 8 == 0  # the data is aligned
+    assert list(json.loads(raw[8 : 8 + length])) == list(expected)  # in the model's order
+    assert len(raw) == 8 + length + 4 * sum(tensor.numel() for tensor in expected.values())
+
+
+def test_only_f32_tensors_are_written(tmp_path):
+    with pytest.raises(ValueError, match="steps: only float32"):
+        mask_runtime.write_safetensors({"steps": torch.tensor([1])}, tmp_path / "x.safetensors")
+    assert not any(tmp_path.iterdir())
+
+
+def _logits(orientation=(3.0, 0.0), unusable=-3.0, mask=0.0):
+    usability = np.zeros((1, 6), np.float32)
+    usability[0, 5] = unusable
+    return (
+        np.array([orientation], np.float32),
+        usability,
+        np.full((1, 1, 224, 224), mask, np.float32),
+    )
+
+
+def _compared(expected, actual, precision="f32", threshold=0.7):
+    items = [("car.jpg", np.zeros((1, 3, 224, 224), np.float32), np.array([[300, 200]]))]
+    forwards = {"stub": (precision, lambda x, size: actual)}
+    (check,) = mask_runtime.compare(
+        items, lambda x, size: expected, forwards, usability_threshold=threshold
+    )
+    return check
+
+
+def test_differences_are_reported_per_output():
+    check = _compared(
+        _logits(mask=1.0), _logits(orientation=(3.0, 0.00005), unusable=-3.0, mask=1.5)
+    )
+    assert check["runtime"] == "stub" and check["images"] == 1
+    assert check["max_abs"] == {
+        "orientation": pytest.approx(5e-5),
+        "usability": 0.0,
+        "mask": pytest.approx(0.5),
+    }
+    assert check["largest_logit"] == {"orientation": 3.0, "usability": 3.0, "mask": 1.0}
+    assert check["max_alpha"] == pytest.approx(0.0865, abs=1e-3)  # sigmoid(1.5) - sigmoid(1)
+    assert (check["within_tolerance"], check["passed"]) == (False, False)
+    assert check["disagreements"] == []
+    same = _compared(_logits(), _logits())
+    assert (same["within_tolerance"], same["passed"]) == (True, True)
+
+
+UNUSABLE = math.log(0.7 / 0.3)  # the logit at the usability threshold
+CONFIDENT = math.log(0.6 / 0.4)  # the logit difference at the orientation threshold
+
+
+@pytest.mark.parametrize(
+    ("head", "expected", "actual", "precision", "decisions", "allowed"),
+    [
+        (
+            "usability",
+            {"unusable": UNUSABLE - 4e-5},
+            {"unusable": UNUSABLE + 4e-5},
+            "f32",
+            ("usable", "unusable"),
+            True,
+        ),
+        (
+            "usability",
+            {"unusable": UNUSABLE - 1.5e-4},  # one logit decides, so not twice the tolerance
+            {"unusable": UNUSABLE + 4e-5},
+            "f32",
+            ("usable", "unusable"),
+            False,
+        ),
+        (
+            "usability",
+            {"unusable": UNUSABLE - 3e-4},
+            {"unusable": UNUSABLE + 4e-5},
+            "f32",
+            ("usable", "unusable"),
+            False,
+        ),
+        (
+            "usability",
+            {"unusable": UNUSABLE - 0.04},
+            {"unusable": UNUSABLE + 0.001},
+            "f16",
+            ("usable", "unusable"),
+            True,
+        ),
+        (
+            "orientation",
+            {"orientation": (0.0, CONFIDENT + 1.5e-4)},  # each logit may move by 1e-4
+            {"orientation": (0.0, CONFIDENT - 4e-5)},
+            "f32",
+            (training.CLASS_ORDER[1], "unknown"),
+            True,
+        ),
+        (
+            "orientation",
+            {"orientation": (CONFIDENT + 3e-4, 0.0)},
+            {"orientation": (CONFIDENT - 4e-5, 0.0)},
+            "f32",
+            (training.CLASS_ORDER[0], "unknown"),
+            False,
+        ),
+    ],
+)
+def test_a_changed_decision_is_allowed_only_within_tolerance_of_its_threshold(
+    head, expected, actual, precision, decisions, allowed
+):
+    check = _compared(_logits(**expected), _logits(**actual), precision)
+    (found,) = check["disagreements"]
+    assert (found["name"], found["head"], found["allowed"]) == ("car.jpg", head, allowed)
+    assert (found["expected"]["decision"], found["actual"]["decision"]) == decisions
+    assert found["expected"]["score"] != found["actual"]["score"]
+    assert (found["margin"] <= found["tolerance"]) == allowed
+    if not allowed:
+        assert not check["passed"]
+
+
+def test_nonfinite_logits_fail_the_comparison():
+    with pytest.raises(ValueError, match="stub: nonfinite"):
+        _compared(_logits(), _logits(mask=float("nan")))
+
+
+@pytest.fixture
+def one_runtime(monkeypatch):
+    """Only ONNX Runtime on the CPU, and no CoreML conversion: enough for the bundle's rules."""
+    pytest.importorskip("onnxscript")
+    pytest.importorskip("coremltools")
+    monkeypatch.setattr(mask_runtime, "RUNTIMES", {"onnx-cpu": mask_runtime.RUNTIMES["onnx-cpu"]})
+
+    def package(model_, target, precision):
+        (target / "Data").mkdir(parents=True)
+        (target / "Data/weights.bin").write_text(precision)
+
+    monkeypatch.setattr(mask_runtime, "_export_coreml", package)
+
+
+def _export_run(run, tmp_path, **kwargs):
+    roots = {"output_root": tmp_path / "models", "cache_root": tmp_path / "cache"}
+    bundle = mask_runtime.export_run(run, **{**roots, **kwargs})
+    return bundle, _strict_json(bundle / "manifest.json")
+
+
+def test_a_trained_run_is_exported_in_every_form_and_checked_on_every_runtime(
+    training_inputs, tmp_path
+):
+    pytest.importorskip("onnxscript")
+    pytest.importorskip("coremltools")
+    run, _, trained = _train(training_inputs, tmp_path, epochs=1)
+    before = {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()}
+    lines = []
+    bundle, manifest = _export_run(run, tmp_path, log=lines.append)
+    assert {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()} == before
+
+    models = {"model.safetensors", "model.onnx", "model-f32.mlpackage", "model-f16.mlpackage"}
+    assert {path.name for path in bundle.iterdir()} == models | {"manifest.json", "summary.md"}
+    assert list(bundle.parent.iterdir()) == [bundle]  # no staging directory left behind
+    assert manifest["kind"] == "mask-export" and manifest["export_id"] == bundle.name
+    assert (manifest["run"], manifest["run_id"]) == (str(run), run.name)
+    assert manifest["run_manifest_sha256"] == _sha(run / "manifest.json")
+    assert (manifest["design"], manifest["dataset_id"]) == ("w16", trained["dataset_id"])
+    assert manifest["thresholds"] == {"orientation": 0.6, "usability": 0.7}
+    assert manifest["class_order"] == list(training.CLASS_ORDER)
+    assert set(manifest["files"]) == models
+    hashed = {str(p.relative_to(bundle)) for p in bundle.rglob("*") if p.is_file()}
+    assert set(manifest["file_sha256"]) == hashed - {"manifest.json", "summary.md"}
+    assert all(_sha(bundle / name) == sha for name, sha in manifest["file_sha256"].items())
+    _, vehicle, _ = model.load_mask_run(run)
+    assert manifest["model_sha256"] == mask_runtime.model_sha256(vehicle)
+
+    examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
+    images = sum(row["split"] == "validation" for row in examples)
+    parity = manifest["parity"]
+    exported = [name for name, spec in mask_runtime.RUNTIMES.items() if spec.export]
+    assert [check["runtime"] for check in parity["checks"]] == ["safetensors", *exported]
+    for check in parity["checks"]:
+        if check["status"] == "ok":
+            assert check["images"] == images > 0 and check["passed"]
+            assert check["file"] in models
+        else:
+            assert check["error"] == mask_runtime.unavailable(check["runtime"])
+    assert parity["passed"] is True
+    assert sum("safetensors" in line for line in lines) == 1
+    summary = (bundle / "summary.md").read_text()
+    assert all(f"| {name} |" in summary for name in ("safetensors", *exported))
+
+
+def test_the_checked_safetensors_weights_come_from_the_file(
+    training_inputs, one_runtime, tmp_path, monkeypatch
+):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    real = mask_runtime.write_safetensors
+
+    def wrong(tensors, path):
+        real({**tensors, "mask.out.bias": tensors["mask.out.bias"] + 1}, path)
+
+    monkeypatch.setattr(mask_runtime, "write_safetensors", wrong)
+    _, manifest = _export_run(run, tmp_path)
+    checks = {check["runtime"]: check for check in manifest["parity"]["checks"]}
+    assert checks["safetensors"]["max_abs"]["mask"] == pytest.approx(1, abs=1e-3)
+    assert not checks["safetensors"]["passed"] and checks["onnx-cpu"]["passed"]
+    assert manifest["parity"]["passed"] is False
+
+
+def test_runtimes_missing_here_are_listed_but_do_not_fail_the_export(
+    training_inputs, one_runtime, tmp_path, monkeypatch
+):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    monkeypatch.setattr(mask_runtime, "unavailable", lambda name: "not on this machine")
+    bundle, manifest = _export_run(run, tmp_path)
+    _, onnx = manifest["parity"]["checks"]
+    assert (onnx["status"], onnx["error"]) == ("unavailable", "not on this machine")
+    assert manifest["parity"]["passed"] is True  # the safetensors were checked
+    assert "not on this machine" in (bundle / "summary.md").read_text()
+
+
+def test_smoke_runs_and_changed_datasets_are_never_exported(training_inputs, one_runtime, tmp_path):
+    smoke, _, _ = _train(training_inputs, tmp_path, smoke_steps=2)
+    with pytest.raises(ValueError, match="smoke run"):
+        _export_run(smoke, tmp_path)
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    path = training_inputs["dataset"] / "manifest.json"
+    path.write_text(path.read_text() + " ")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        _export_run(run, tmp_path)
+    assert not (tmp_path / "models").exists()
+
+
+def test_a_failed_export_publishes_nothing(training_inputs, one_runtime, tmp_path, monkeypatch):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(mask_runtime, "_export_summary", broken)
+    with pytest.raises(RuntimeError, match="disk full"):
+        _export_run(run, tmp_path)
+    assert not any((tmp_path / "models").iterdir())
+
+
+def test_export_command_reports_the_bundle_and_fails_on_a_mismatch(
+    training_inputs, one_runtime, tmp_path, monkeypatch, capsys
+):
+    from huginn.cli import main
+
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    root = tmp_path / "models"
+    command = ["vehicles", "mask", "export", str(run), "--output-root", str(root)]
+    command += ["--export-cache", str(tmp_path / "cache")]
+    assert main(command) == 0
+    (first,) = root.iterdir()
+    assert f"mask export: {first}" in capsys.readouterr().out
+    assert len(list((tmp_path / "cache").iterdir())) == 4  # not the default cache
+
+    real = mask_runtime.onnx_forward
+
+    def shifted(*args, **kwargs):
+        forward = real(*args, **kwargs)
+        return lambda x, size: tuple(value + np.float32(0.01) for value in forward(x, size))
+
+    monkeypatch.setattr(mask_runtime, "onnx_forward", shifted)
+    assert main(command) == 1
+    captured = capsys.readouterr()
+    assert len(list(root.iterdir())) == 2  # published all the same, with its report
+    assert "onnx-cpu" in captured.err and "safetensors" not in captured.err.splitlines()[-1]
+    assert main(["vehicles", "mask", "export", str(tmp_path / "nothing")]) == 1
 
 
 # --- latency budget --------------------------------------------------------------------

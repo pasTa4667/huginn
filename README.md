@@ -715,6 +715,30 @@ answers changes by a single bit.
 - **Smoke run:** `--smoke-steps 2` makes two updates to check the machinery. The result can't
   be evaluated or exported.
 
+## Vehicle mask head: export
+
+```sh
+uv run --group background huginn vehicles mask export data/vehicles/mask/runs/<run-id>
+```
+
+It writes a trained run in the forms other software can run, and checks each one against PyTorch.
+
+- **Files:** `model.safetensors` for `vision`, `model.onnx`, and `model-f32.mlpackage` and
+  `model-f16.mlpackage` for CoreML. Each holds the encoder, both existing heads and the decoder.
+  [Inputs, outputs and tensor names](docs/vehicle-mask-export.md).
+- **safetensors:** our own writer. Batch norm is folded into the convolutions, so whoever runs the
+  file needs no batch norm.
+- **Check:** every file runs on all validation images of the run's dataset next to PyTorch on the
+  CPU, on every runtime this machine has. The safetensors file is read back with the official reader.
+  - **Logits** must match within 1e-4 (f32), or within 5% of the output's largest logit (f16).
+  - **Decisions** (orientation and usability) must be the same, unless PyTorch was within that
+    tolerance of the threshold. Every changed decision is listed with its scores.
+- **Output:** `data/vehicles/mask/models/<id>/` with the files, `manifest.json` (run, thresholds,
+  checksums, the full comparison) and `summary.md`. If something doesn't match, it's published
+  all the same, `parity.passed` is false and the exit code is 1.
+- Runtimes that this machine doesn't have (CoreML on Linux) are listed as unavailable. Smoke runs
+  are refused.
+
 ## Vehicle mask head: latency budget
 
 Before any training, the frozen encoder and heads from a usability run, with each
