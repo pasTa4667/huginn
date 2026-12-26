@@ -1766,6 +1766,25 @@ Details:
 - [ ] No vehicle is visible in any background (checked by a person).
 - [ ] The composite sheets look right (Felix). This approves the training inputs again.
 
+**Status** (2026-12-26): code done (commit `1394a01`), photos downloaded; Felix checks the views,
+then the composites are made. Poly Haven's terms allow this use: the photos are CC0, and the API is
+free for any use if requests name the app.
+
+- **`mask backgrounds`** (new file `mask_backgrounds.py`): 200 places, 100 in towns and 100
+  landscapes, four views each. Series stay in one split: the same name but for a number, within
+  2 km, or the same photographers on the same day.
+- **Real run:** 4.4 GB of traffic, 594 views (495 train, 99 validation), 206 dropped by the
+  detector. `backgrounds/20261226T121516.097378Z-aa3f509afd684d8c878125edf6687451`
+- **My first pass:** 14 views to reject, `checks/task12d/rejections.jpg`. Seven show small vehicles
+  the detector missed, seven are doubtful. That leaves 485 and 95, so a few are used twice.
+- **Studio:** some have a slight blue, green or warm tint, because real ones do. About a third have
+  the car's own brightness (Task 12b's hardest cases).
+- **JPEG:** half of the studio and photo composites, quality 70–95 like most real JPEGs. The four
+  old backgrounds stay as they were.
+- `mask synthesize` now needs `--backgrounds`.
+- Tests: 36 more cases. 29 rules broken by hand, 28 caught; the one missed only changes how the
+  studio looks (no floor or light spot).
+
 **Dependencies:** Task 12c. **Files:** `mask_synthetic.py`, `cli.py`, tests, `README.md`.
 **Scope:** Medium
 
