@@ -1761,14 +1761,15 @@ Details:
 - 500 per background for train and 100 for validation, half with a shadow, as before.
 
 **Acceptance criteria:**
-- [ ] Labels line up pixel for pixel, also with the JPEG ones; the same seed gives the same bytes.
-- [ ] No place and no car is in both splits.
+- [x] Labels line up pixel for pixel, also with the JPEG ones; the same seed gives the same bytes.
+- [x] No place and no car is in both splits.
 - [x] No vehicle is visible in any background (checked by a person).
-- [ ] The composite sheets look right (Felix). This approves the training inputs again.
+- [x] The composite sheets look right (Felix). This approves the training inputs again.
 
 **Status** (2026-12-26): code done (commit `1394a01`), photos downloaded and checked by Felix.
-**Next:** make the composites with `mask synthesize`, then Felix looks at their sheets. Poly Haven's terms allow this use: the photos are CC0, and the API is
-free for any use if requests name the app.
+The composites are made: `synthetic/20261226T162918.552742Z-c283ea87468f468ba95e5e7a662de319`,
+3,000 train and 600 validation, approved by Felix. Poly Haven's terms allow this use: the photos
+are CC0, and the API is free for any use if requests name the app.
 
 - **`mask backgrounds`** (new file `mask_backgrounds.py`): 200 places, 100 in towns and 100
   landscapes, four views each. Series stay in one split: the same name but for a number, within
@@ -1795,12 +1796,41 @@ free for any use if requests name the app.
 (about 1.8 h) if `w64e` then passes with room to spare.
 
 **Acceptance criteria:**
-- [ ] Both are reported side by side: per category, photo and studio images on their own, and per
+- [x] Both are reported side by side: per category, photo and studio images on their own, and per
       composite background.
-- [ ] The new run replaces today's if leakage on `other` falls and no category's IoU drops by more
+- [x] The new run replaces today's if leakage on `other` falls and no category's IoU drops by more
       than 0.002. Otherwise today's stays.
-- [ ] The goal: at most 10% of the simulated test sets miss a quality bar (41% today).
+- [x] The goal: at most 10% of the simulated test sets miss a quality bar (41% today).
 - [ ] If the goal is missed: stop and talk before any further round.
+
+**Trained** (2026-12-26, 17:31-20:38, clean code, settings unchanged):
+`runs/20261226T163157.520539Z-6a6655be11a245c1a3b28d33d6b210f9`, epoch 20 of 20. The agent started
+it after its own check of the sheets; Felix approved them afterwards. Scripts, numbers and sheets:
+`checks/task12e/`.
+
+`w64e`, both runs on the new validation split (source size, PyTorch):
+
+| | images | IoU, old | IoU, new | leakage, old | leakage, new |
+|---|---:|---:|---:|---:|---:|
+| all real images | 1,250 | 0.9858 | 0.9859 | 0.30% | 0.25% |
+| `white` | 693 | 0.9854 | 0.9852 | 0.18% | 0.17% |
+| `alpha` | 445 | 0.9896 | 0.9893 | 0.24% | 0.23% |
+| `alpha_matte` | 3 | 0.9781 | 0.9762 | 0.03% | 0.03% |
+| `other` | 109 | 0.9739 | 0.9764 | 1.41% | **0.85%** |
+| of these, photo (sorted by eye) | 12 | 0.9233 | 0.9450 | 7.65% | 3.70% |
+| of these, grey studio (by eye) | 5 | 0.9625 | 0.9674 | 5.38% | 3.63% |
+| weighted like the frozen set | - | - | - | 0.48% | **0.34%** |
+| composites: photo | 100 | 0.8880 | 0.9570 | 9.39% | 1.13% |
+| composites: studio | 100 | 0.9529 | 0.9727 | 1.27% | 0.14% |
+| composites: the four older backgrounds | 400 | 0.9783 | 0.9789 | 0.15% | 0.12% |
+
+- **Simulated test sets that miss a quality bar: 5.0%** (40.8% before, goal 10%).
+- **The 5% is itself uncertain.** With the validation images redrawn too, it ranges from 0% to 29%
+  (4% to 78% before). Ten images make up 63% of the leakage left on `other`.
+- **The new run replaces the old one:** leakage on `other` fell, and the largest IoU drop is 0.0019
+  (`alpha_matte`; the limit is 0.002). That is three images, and one of them causes it.
+- **Still weak:** real photos and studios leak about 3.7%, far more than the composites do.
+- **`w32` isn't trained again** (Felix, 2026-12-26). `w64e` goes on to Task 13.
 
 **Limits:** validation has only about 18 real photo and studio images. The held-out photo
 composites add numbers, but they are pasted, so they count as support and not as proof.
