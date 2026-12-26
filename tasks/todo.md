@@ -1763,11 +1763,11 @@ Details:
 **Acceptance criteria:**
 - [ ] Labels line up pixel for pixel, also with the JPEG ones; the same seed gives the same bytes.
 - [ ] No place and no car is in both splits.
-- [ ] No vehicle is visible in any background (checked by a person).
+- [x] No vehicle is visible in any background (checked by a person).
 - [ ] The composite sheets look right (Felix). This approves the training inputs again.
 
-**Status** (2026-12-26): code done (commit `1394a01`), photos downloaded; Felix checks the views,
-then the composites are made. Poly Haven's terms allow this use: the photos are CC0, and the API is
+**Status** (2026-12-26): code done (commit `1394a01`), photos downloaded and checked by Felix.
+**Next:** make the composites with `mask synthesize`, then Felix looks at their sheets. Poly Haven's terms allow this use: the photos are CC0, and the API is
 free for any use if requests name the app.
 
 - **`mask backgrounds`** (new file `mask_backgrounds.py`): 200 places, 100 in towns and 100
@@ -1775,7 +1775,7 @@ free for any use if requests name the app.
   2 km, or the same photographers on the same day.
 - **Real run:** 4.4 GB of traffic, 594 views (495 train, 99 validation), 206 dropped by the
   detector. `backgrounds/20261226T121516.097378Z-aa3f509afd684d8c878125edf6687451`
-- **My first pass:** 14 views to reject, `checks/task12d/rejections.jpg`. Seven show small vehicles
+- **Rejected: 14 views,** proposed by the agent, agreed by Felix (`checks/task12d/rejections.jpg`). Seven show small vehicles
   the detector missed, seven are doubtful. That leaves 485 and 95, so a few are used twice.
 - **Studio:** some have a slight blue, green or warm tint, because real ones do. About a third have
   the car's own brightness (Task 12b's hardest cases).
