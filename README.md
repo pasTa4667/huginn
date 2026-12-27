@@ -739,6 +739,32 @@ It writes a trained run in the forms other software can run, and checks each one
 - Runtimes that this machine doesn't have (CoreML on Linux) are listed as unavailable. Smoke runs
   are refused.
 
+## Vehicle mask head: evaluation on validation
+
+```sh
+uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
+  --runtime onnx-cpu [--threads 4]
+```
+
+It scores a trained run on one runtime, through the same timed path as the latency budget. The
+frozen test set is never opened.
+
+- **Runtimes:** the ten of the latency budget below. The name is always required, because quality
+  counts on the runtime and precision that will be deployed.
+- **Bars,** on the real validation images of the run's dataset only: IoU of 0.97 or more overall
+  and 0.95 in every category and tag, at most 0.5% leakage beyond 3 px, p95 of at most 60 ms.
+  The goal of 30 ms is reported, but missing it fails nothing.
+- **Composites:** the held-out ones are a group of their own, per background and with or without
+  a ground shadow. They never count for the bars.
+- **Next to PyTorch:** every orientation or usability decision that changes on this runtime is
+  listed with its scores, as in the export. It doesn't count for the bars either.
+- **Isolation:** a fresh process with torch and ONNX Runtime limited to `--threads`. CoreML has
+  no thread setting.
+- **Latency** only decides on the x86 target. Any other CPU gets a warning in the report.
+- **Output:** `data/vehicles/mask/reports/<id>/` with `report.json` (every image's scores and stage
+  times), `summary.md`, and the 20 worst images in `sheets/` and `sheets-composites/`. The exit
+  code is 0 even if a bar is missed.
+
 ## Vehicle mask head: latency budget
 
 Before any training, the frozen encoder and heads from a usability run, with each

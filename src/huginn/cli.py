@@ -816,6 +816,29 @@ def _mask_export(args: argparse.Namespace) -> int:
     return 0 if parity["passed"] else 1
 
 
+def _mask_evaluate(args: argparse.Namespace) -> int:
+    import json
+
+    from huginn.vehicles.mask_runtime import evaluate_run
+
+    try:
+        with _keep_awake():
+            path = evaluate_run(
+                args.run,
+                runtime_name=args.runtime,
+                threads=args.threads,
+                output_root=args.output_root,
+                cache_root=args.export_cache,
+            )
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"vehicles mask evaluate: {exc}", file=sys.stderr)
+        return 1
+    decision = json.loads((path / "report.json").read_text(encoding="utf-8"))["decision"]
+    print(f"mask report: {path}")
+    print("passes" if decision["passed"] else "fails: " + "; ".join(decision["failures"]))
+    return 0
+
+
 def _mask_budget(args: argparse.Namespace) -> int:
     from huginn.vehicles import mask_runtime
     from huginn.vehicles.mask_model import DESIGNS
@@ -1001,6 +1024,22 @@ def _add_mask_commands(vehicles) -> None:
     export.add_argument("--output-root", default="data/vehicles/mask/models")
     export.add_argument("--export-cache", default="data/vehicles/mask/exports")
     export.set_defaults(func=_mask_export)
+    evaluate = mask.add_parser(
+        "evaluate",
+        help="score a trained run on validation, on one runtime",
+        description=(
+            "Scores the run's real validation images through the timed path, in a fresh "
+            "process: quality and latency against the bars, worst-image sheets, and the "
+            "decisions next to PyTorch's. The held-out composites are a group of their own. "
+            "The frozen test set is never opened. The exit code doesn't depend on the bars."
+        ),
+    )
+    evaluate.add_argument("run", help="trained mask run directory")
+    evaluate.add_argument("--runtime", required=True, help="e.g. onnx-cpu or torch-cpu")
+    evaluate.add_argument("--threads", type=int, default=4, help="default 4, as on the target")
+    evaluate.add_argument("--output-root", default="data/vehicles/mask/reports")
+    evaluate.add_argument("--export-cache", default="data/vehicles/mask/exports")
+    evaluate.set_defaults(func=_mask_evaluate)
     check = mask.add_parser(
         "teacher-check",
         help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",

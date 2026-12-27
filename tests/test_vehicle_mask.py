@@ -3637,6 +3637,220 @@ def test_export_command_reports_the_bundle_and_fails_on_a_mismatch(
     assert main(["vehicles", "mask", "export", str(tmp_path / "nothing")]) == 1
 
 
+# --- evaluation on validation -----------------------------------------------------------
+
+
+def _composite_rows(evaluation, kinds) -> model.Evaluation:
+    """``evaluation`` as composites; ``kinds`` holds each image's (background, shadow)."""
+    for row, (name, shadow) in zip(evaluation.images, kinds, strict=True):
+        row |= {"background": name, "shadow": shadow}
+    return evaluation
+
+
+KINDS = [("photo", True), ("photo", False), ("studio", True), ("studio", True), ("photo", True)]
+
+
+def test_composites_are_summarised_per_background_and_shadow():
+    rows = [
+        {"background": name, "shadow": shadow, "category": "other", "tags": [], "iou": value}
+        | {"mae": 0.0, "leakage": 0.0, "edge_leakage": value / 10}
+        for (name, shadow), value in zip(KINDS, (0.1, 0.2, 0.3, 0.5, 0.9), strict=True)
+    ]
+    quality = model.composite_quality(rows)
+    assert quality["overall"]["count"] == 5 and quality["overall"]["iou"] == pytest.approx(0.4)
+    ious = {k: (v["count"], v["iou"]) for k, v in quality["background"].items()}
+    assert ious == {"photo": (3, pytest.approx(0.4)), "studio": (2, pytest.approx(0.4))}
+    ious = {k: (v["count"], v["iou"]) for k, v in quality["shadow"].items()}
+    assert ious == {"with": (4, pytest.approx(0.45)), "without": (1, pytest.approx(0.2))}
+    assert quality["shadow"]["without"]["edge_leakage"] == pytest.approx(0.02)
+
+
+def test_composites_never_count_for_the_bars(tmp_path):
+    slow_and_leaking = _evaluate(keep_shadow=True, clock=_ticks(1.0))
+    composites = _composite_rows(slow_and_leaking, KINDS)
+    path = model.publish_report(_evaluate(), output_root=tmp_path, composites=composites)
+    report = _strict_json(path / "report.json")
+    assert report["decision"]["passed"] and report["count"] == 5
+    assert report["quality"]["overall"]["edge_leakage"] == 0
+    assert report["latency_ms"]["total"]["max"] == pytest.approx(5.0)
+    assert not any("background" in row for row in report["images"])
+    group = report["composites"]
+    assert group["count"] == len(group["images"]) == 5
+    assert group["quality"]["overall"]["edge_leakage"] > 0.005
+    assert [p.name for p in (path / group["sheets"]["path"]).iterdir()] == ["001.jpg"]
+    summary = (path / "summary.md").read_text()
+    assert "**passes**" in summary and "| background photo | 3 |" in summary
+
+    alone = model.publish_report(_evaluate(), output_root=tmp_path)
+    assert _strict_json(alone / "report.json")["composites"] is None
+    assert "omposites" not in (alone / "summary.md").read_text()
+
+
+def _evaluate_run(run, tmp_path, name="torch-cpu", **kwargs):
+    options = {"output_root": tmp_path / "reports", "cache_root": tmp_path / "cache"}
+    options |= {"isolate": False, "threads": 2, **kwargs}
+    path = mask_runtime.evaluate_run(run, runtime_name=name, **options)
+    return path, _strict_json(path / "report.json")
+
+
+def test_a_trained_run_is_evaluated_on_every_runtime(training_inputs, tmp_path):
+    pytest.importorskip("onnxscript")
+    pytest.importorskip("coremltools")
+    run, _, trained = _train(training_inputs, tmp_path, epochs=1)
+    before = {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()}
+    examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
+    names = [row["name"] for row in examples if row["split"] == "validation"]
+    items = json.loads((training_inputs["synthetic"] / "items.json").read_text())
+    held_out = [item for item in items if item["split"] == "validation"]
+    ious = {}
+    for name in mask_runtime.RUNTIMES:
+        if mask_runtime.unavailable(name):
+            continue
+        path, report = _evaluate_run(run, tmp_path, name)
+        context = report["context"]
+        assert (context["runtime"], context["threads"], context["split"]) == (name, 2, "validation")
+        assert (context["run_id"], context["design"]) == (run.name, "w16")
+        assert context["dataset_id"] == trained["dataset_id"]
+        assert [row["name"] for row in report["images"]] == names
+        assert all(row["usability"] in ("usable", "unusable") for row in report["images"])
+        scored = report["composites"]["images"]
+        assert [row["name"] for row in scored] == [item["id"] for item in held_out]
+        assert [(row["background"], row["shadow"]) for row in scored] == [
+            (item["background"], item["params"]["shadow"] is not None) for item in held_out
+        ]
+        ious[name] = report["quality"]["overall"]["iou"]
+        agreement = report["agreement"]
+        if name == "torch-cpu":
+            assert agreement is None  # it is the reference
+        else:
+            assert (agreement["runtime"], agreement["images"]) == (name, len(names))
+            assert agreement["reference"] == "torch-cpu" and agreement["passed"]
+            assert agreement["max_abs"]["mask"] > 0  # PyTorch itself didn't run in its place
+            assert "changed decisions" in (path / "summary.md").read_text()
+    assert {"torch-cpu", "onnx-cpu"} <= set(ious)
+    assert any((tmp_path / "cache").iterdir())  # not the default cache
+    assert all(value == pytest.approx(ious["torch-cpu"], abs=0.01) for value in ious.values())
+    assert {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()} == before
+
+
+def test_evaluating_never_needs_the_frozen_set(training_inputs, tmp_path):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    frozen = json.loads((tmp_path / "frozen/manifest.json").read_text())["items"]
+    (tmp_path / "frozen").rename(tmp_path / "locked-away")
+    _, report = _evaluate_run(run, tmp_path)
+    scored = {row["name"].split(".")[0] for row in report["images"]}
+    assert scored and not scored & {item["sha256"][:16] for item in frozen}
+
+
+def test_changed_decisions_are_reported_next_to_the_bars(training_inputs, tmp_path, monkeypatch):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    real = mask_runtime.torch_forward
+
+    def swapped(*args, **kwargs):
+        forward = real(*args, **kwargs)
+
+        def run_it(x, size):
+            _, usability, mask = forward(x, size)
+            return np.array([[-9.0, 9.0]], np.float32), usability, mask
+
+        return run_it
+
+    monkeypatch.setattr(mask_runtime, "session", lambda model_, name, **_: swapped(model_))
+    path, report = _evaluate_run(run, tmp_path, "onnx-cpu")
+    changes = report["agreement"]["disagreements"]
+    assert changes and {change["head"] for change in changes} == {"orientation"}
+    assert not report["agreement"]["passed"]
+    assert f"{len(changes)} changed decisions" in (path / "summary.md").read_text()
+    assert not any("orientation" in text for text in report["decision"]["failures"])
+
+
+def test_unusable_evaluation_inputs_are_refused(training_inputs, tmp_path, monkeypatch):
+    smoke, _, _ = _train(training_inputs, tmp_path, smoke_steps=2)
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    with pytest.raises(ValueError, match="smoke run"):
+        _evaluate_run(smoke, tmp_path)
+    with pytest.raises(ValueError, match="unknown mask runtime"):
+        _evaluate_run(run, tmp_path, "tpu")
+    with pytest.raises(ValueError, match="threads"):
+        _evaluate_run(run, tmp_path, threads=0)
+    with monkeypatch.context() as patch:
+        patch.setattr(mask_runtime, "unavailable", lambda name: "not on this machine")
+        with pytest.raises(RuntimeError, match="not on this machine"):
+            _evaluate_run(run, tmp_path, "onnx-cpu")
+    for part in ("synthetic", "dataset"):
+        path = training_inputs[part] / "manifest.json"
+        original = path.read_text()
+        path.write_text(original + " ")
+        with pytest.raises(ValueError, match="checksum mismatch"):
+            _evaluate_run(run, tmp_path)
+        path.write_text(original)
+    assert not (tmp_path / "reports").exists()
+
+
+def test_an_evaluation_runs_in_its_own_process_with_thread_limits(
+    training_inputs, tmp_path, monkeypatch
+):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    jobs, sessions = [], []
+
+    def in_this_process(task, timeout, job):
+        jobs.append((job, task["threads"], timeout))
+        return mask_runtime._JOBS[job](**task)
+
+    def session(model_, name, *, threads, cache_root):
+        sessions.append((name, threads))
+        return model.torch_forward(model_)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mask_runtime, "_isolated", in_this_process)
+        patch.setattr(mask_runtime, "session", session)
+        _, report = _evaluate_run(run, tmp_path, isolate=True, threads=3)
+    assert jobs == [("score", 3, mask_runtime.EVALUATION_TIMEOUT_S)]
+    assert sessions == [("torch-cpu", 3)]
+    assert report["context"]["thread_limits"]["torch"] == 3
+    _, report = _evaluate_run(run, tmp_path)
+    assert report["context"]["thread_limits"] is None  # nothing was limited
+
+    # The stubbed encoder exists only in this process, so a real child fails, and says why.
+    published = len(list((tmp_path / "reports").iterdir()))
+    with pytest.raises(mask_runtime.MeasureError, match="Error: "):
+        _evaluate_run(run, tmp_path, isolate=True)
+    assert len(list((tmp_path / "reports").iterdir())) == published
+
+
+@pytest.mark.parametrize(("cpuinfo", "warned"), [(True, False), (False, True)])
+def test_the_evaluation_warns_that_timings_off_zen4_do_not_decide(
+    training_inputs, tmp_path, monkeypatch, cpuinfo, warned
+):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    cpu = mask_runtime.cpu_info(ZEN4 if cpuinfo else "")
+    monkeypatch.setattr(mask_runtime, "cpu_info", lambda: cpu)
+    path, report = _evaluate_run(run, tmp_path)
+    assert bool(report["warnings"]) == warned
+    assert ("not Zen 4" in (path / "summary.md").read_text()) == warned
+
+
+def test_evaluate_command_reports_the_verdict(training_inputs, tmp_path, monkeypatch, capsys):
+    from huginn.cli import main
+
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    monkeypatch.setattr(
+        mask_runtime, "_isolated", lambda task, timeout, job: mask_runtime._JOBS[job](**task)
+    )
+    root = tmp_path / "reports"
+    command = ["vehicles", "mask", "evaluate", str(run), "--runtime", "torch-cpu"]
+    command += ["--output-root", str(root), "--export-cache", str(tmp_path / "cache")]
+    assert main(command) == 0  # a run that misses a bar was still evaluated
+    (path,) = root.iterdir()
+    report = _strict_json(path / "report.json")
+    assert report["context"]["threads"] == 4 and not report["decision"]["passed"]
+    out = capsys.readouterr().out
+    assert f"mask report: {path}" in out and "fails: overall IoU" in out
+    assert main([*command[:3], str(tmp_path / "nothing"), *command[4:]]) == 1
+    with pytest.raises(SystemExit):
+        main(command[:4])  # the runtime is never guessed
+
+
 # --- latency budget --------------------------------------------------------------------
 
 

@@ -12,7 +12,8 @@ and ``coremltools`` come from the optional ``background`` group and are imported
 
 For ``vision``, the model is also written as safetensors, with batch norm folded into the
 convolutions (docs/vehicle-mask-export.md). ``export_run`` publishes a trained run in every
-form, each checked against PyTorch on the validation images.
+form, each checked against PyTorch on the validation images. ``evaluate_run`` scores a trained
+run on one runtime, on the validation images and the held-out composites.
 """
 
 import copy
@@ -40,7 +41,7 @@ from torch.nn.utils import fuse_conv_bn_eval
 
 from .background import _require, decode_full, session_options
 from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
-from .mask_data import _checked, load_mask_dataset
+from .mask_data import MaskDataset, _checked, load_mask_dataset
 from .mask_model import (
     DESIGNS,
     GOAL_P95_MS,
@@ -49,17 +50,22 @@ from .mask_model import (
     MEASURED_SIZE,
     STAGES,
     WEBP,
+    Evaluation,
     Forward,
+    Item,
     VehicleModel,
     _answers,
     decoder,
+    evaluate_items,
     load_mask_run,
     model_input,
     parameter_counts,
     predict,
+    publish_report,
     stage_latency,
     torch_forward,
 )
+from .mask_synthetic import load_composites
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 from .training import CLASS_ORDER, CONFIG
 from .usability_data import OUTPUTS as USABILITY_OUTPUTS
@@ -444,6 +450,13 @@ def compare(
     return list(checks.values())
 
 
+def _run_dataset(trained: dict) -> MaskDataset:
+    """The dataset of a run's manifest, which must not have changed since the training."""
+    path = _safe_absolute(trained["dataset"])
+    _checked(path, "manifest.json", trained["dataset_manifest_sha256"])
+    return load_mask_dataset(path)
+
+
 def export_run(
     run: str | Path,
     *,
@@ -461,9 +474,7 @@ def export_run(
     provenance = _code_provenance()
     run, root = _safe_absolute(run), _safe_absolute(output_root)
     trained, model, threshold = load_mask_run(run)
-    dataset = _safe_absolute(trained["dataset"])
-    _checked(dataset, "manifest.json", trained["dataset_manifest_sha256"])
-    data = load_mask_dataset(dataset)
+    data = _run_dataset(trained)
     paths = {kind: export(model, kind, cache_root=cache_root) for kind in BUNDLE}
 
     forwards = {"safetensors": ("f32", safetensors_forward(model, paths["safetensors"]))}
@@ -605,6 +616,107 @@ def _export_summary(manifest: dict) -> str:
                 f"{'yes' if change['allowed'] else '**no**'} |"
             )
     return "\n".join(lines) + "\n"
+
+
+# --- evaluation of a trained run --------------------------------------------------------
+
+REPORTS_ROOT = "data/vehicles/mask/reports"
+EVALUATION_TIMEOUT_S = 3600.0
+
+
+def score_run(
+    run: Path, name: str, threads: int, cache_root: Path
+) -> tuple[Evaluation, Evaluation, dict | None]:
+    """A trained run on runtime ``name``: its dataset's validation images, its held-out
+    composites, and the runtime next to PyTorch on the validation images (``compare``).
+
+    There is no comparison for PyTorch on the CPU, which is the reference.
+    """
+    trained, model, threshold = load_mask_run(run)
+    data = _run_dataset(trained)
+    synthetic = _safe_absolute(trained["synthetic"])
+    _checked(synthetic, "manifest.json", trained["synthetic_manifest_sha256"])
+    pasted = load_composites(synthetic, data)
+    held_out = [item for item in pasted.items if item["split"] == "validation"]
+    real = [
+        Item(row["name"], data.image(row), data.label(row))
+        for row in data.examples
+        if row["split"] == "validation"
+    ]
+    forward = session(model, name, threads=threads, cache_root=cache_root)
+    evaluation = evaluate_items(real, forward, usability_threshold=threshold)
+    composites = evaluate_items(
+        [Item(item["id"], pasted.image(item), pasted.label(item)) for item in held_out],
+        forward,
+        usability_threshold=threshold,
+    )
+    for row, item in zip(composites.images, held_out, strict=True):
+        row["background"] = item["background"]
+        row["shadow"] = item["params"]["shadow"] is not None
+    if name == PARITY_REFERENCE:
+        return evaluation, composites, None
+    (check,) = compare(
+        ((item.name, *model_input(decode_full(item.raw))) for item in real),
+        torch_forward(model),
+        {name: (runtime(name).precision, forward)},
+        usability_threshold=threshold,
+    )
+    agreement = {"reference": PARITY_REFERENCE, "rule": PARITY_RULE, "verdict": _verdict(check)}
+    return evaluation, composites, {**agreement, **check}
+
+
+def evaluate_run(
+    run: str | Path,
+    *,
+    runtime_name: str,
+    threads: int = BUNDLE_THREADS,
+    output_root: str | Path = REPORTS_ROOT,
+    cache_root: str | Path = EXPORT_ROOT,
+    isolate: bool = True,
+    timeout: float = EVALUATION_TIMEOUT_S,
+) -> Path:
+    """Score a trained run on validation through the timed path, and publish the report.
+
+    The bars apply to the dataset's real validation images only. The held-out composites and
+    the decisions that differ from PyTorch's are reported next to them. The frozen test set
+    is never opened. Smoke runs are refused.
+
+    Everything runs in a fresh process limited to ``threads``, unless ``isolate`` is false;
+    then no limits are set but ONNX Runtime's.
+    """
+    run, root, cache = map(_safe_absolute, (run, output_root, cache_root))
+    if threads < 1:
+        raise ValueError(f"threads must be at least 1: {threads}")
+    if reason := unavailable(runtime_name):
+        raise RuntimeError(f"runtime {runtime_name} is unavailable: {reason}")
+    trained, model, threshold = load_mask_run(run)  # refuse a bad run here, early
+    task = {"run": run, "name": runtime_name, "threads": threads, "cache_root": cache}
+    evaluation, composites, agreement = (
+        _isolated(task, timeout, "score") if isolate else score_run(**task)
+    )
+    cpu = cpu_info()
+    context = {
+        "run": str(run),
+        "run_id": trained["run_id"],
+        "run_manifest_sha256": _sha256(run / "manifest.json"),
+        "model_sha256": model_sha256(model),
+        "design": trained["design"],
+        "split": "validation",
+        "dataset_id": trained["dataset_id"],
+        "synthetic_id": trained["synthetic_id"],
+        "usability_threshold": threshold,
+        "runtime": runtime_name,
+        "threads": threads,
+        "thread_limits": thread_limits(runtime_name, threads) if isolate else None,
+    }
+    return publish_report(
+        evaluation,
+        output_root=root,
+        context=context,
+        composites=composites,
+        agreement=agreement,
+        warnings=[cpu["warning"]] if cpu["warning"] else [],
+    )
 
 
 # --- latency budget --------------------------------------------------------------------
@@ -759,7 +871,7 @@ def parity(frozen: Path, names: list[str], factory, design: str, name: str, thre
     }
 
 
-_JOBS = {"measure": measure, "parity": parity}
+_JOBS = {"measure": measure, "parity": parity, "score": score_run}
 
 
 def _child(connection, job: str, task: dict) -> None:
@@ -773,8 +885,7 @@ def _child(connection, job: str, task: dict) -> None:
 
 
 def _isolated(task: dict, timeout: float, job: str = "measure") -> dict:
-    """``measure`` (or ``parity``) in a fresh spawned process with its own thread limits
-    and RSS."""
+    """One of ``_JOBS`` in a fresh spawned process with its own thread limits and RSS."""
     context = get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(target=_child, args=(sender, job, task), daemon=True)

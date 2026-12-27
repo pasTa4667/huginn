@@ -12,7 +12,8 @@ callable on numpy arrays, so PyTorch, ONNX Runtime and CoreML time the same work
 
 ``evaluate_items`` scores that path against reference alphas with the background
 benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
-``summary.md`` and worst-image sheets under a new id, atomically.
+``summary.md`` and worst-image sheets under a new id, atomically. A trained run is evaluated
+by ``mask_runtime.evaluate_run``, on any runtime.
 
 ``train_mask`` trains one design's decoder on a frozen mask dataset and its composites, and
 publishes the epoch with the lowest loss on real validation images. ``load_mask_run`` is the
@@ -478,6 +479,46 @@ def report(evaluation: Evaluation) -> dict:
     }
 
 
+def composite_quality(rows: list[dict]) -> dict:
+    """Mean metrics of scored composites: overall, per background, with and without a shadow.
+    Each row also has its composite's ``background`` and ``shadow``."""
+
+    def mean(chosen):
+        return aggregate(chosen)["overall"]
+
+    return {
+        "overall": mean(rows),
+        "background": {
+            name: mean([row for row in rows if row["background"] == name])
+            for name in dict.fromkeys(row["background"] for row in rows)
+        },
+        "shadow": {
+            name: mean([row for row in rows if row["shadow"] == shadow])
+            for name, shadow in (("with", True), ("without", False))
+        },
+    }
+
+
+def _quality_table(quality: dict) -> list[str]:
+    """The overall row, then one per group of every other kind in ``quality``."""
+    groups = [("overall", quality["overall"])] + [
+        (f"{kind} {name}", value)
+        for kind, values in quality.items()
+        if kind != "overall"
+        for name, value in values.items()
+    ]
+    return [
+        "| group | count | IoU | leakage | edge leakage | MAE |",
+        "|---|---:|---:|---:|---:|---:|",
+        *(
+            f"| {name} | {value['count']} | {_number(value['iou'], '.4f')} "
+            f"| {_number(value['leakage'], '.2%')} | {_number(value['edge_leakage'], '.2%')} "
+            f"| {_number(value['mae'], '.4f')} |"
+            for name, value in groups
+        ),
+    ]
+
+
 def _summary(results: dict) -> str:
     decision = results["decision"]
     lines = [
@@ -487,6 +528,7 @@ def _summary(results: dict) -> str:
         + (", ".join(f"{k} `{v}`" for k, v in results["context"].items()) or "none")
         + ".",
         "",
+        *(f"**Warning: {warning}.**\n" for warning in results["warnings"]),
         "## Decision",
         "",
         f"Rule: {decision['rule']}.",
@@ -498,21 +540,19 @@ def _summary(results: dict) -> str:
         "",
         f"## Quality (IoU / leakage / leakage beyond {EDGE_BAND} px / MAE)",
         "",
-        "| group | count | IoU | leakage | edge leakage | MAE |",
-        "|---|---:|---:|---:|---:|---:|",
+        *_quality_table(results["quality"]),
     ]
-    quality = results["quality"]
-    groups = [("overall", quality["overall"])] + [
-        (f"{kind} {name}", value)
-        for kind in ("category", "tag")
-        for name, value in quality[kind].items()
-    ]
-    for name, value in groups:
-        lines.append(
-            f"| {name} | {value['count']} | {_number(value['iou'], '.4f')} "
-            f"| {_number(value['leakage'], '.2%')} | {_number(value['edge_leakage'], '.2%')} "
-            f"| {_number(value['mae'], '.4f')} |"
-        )
+    if composites := results["composites"]:
+        lines += [
+            "",
+            "## Composites, which never count for the decision",
+            "",
+            *_quality_table(composites["quality"]),
+            "",
+            f"Worst ones in `{composites['sheets']['path']}/`.",
+        ]
+    if agreement := results["agreement"]:
+        lines += ["", f"## Compared with {agreement['reference']}", "", agreement["verdict"] + "."]
     lines += [
         "",
         "## Latency (ms)",
@@ -548,9 +588,24 @@ def publish_report(
     *,
     output_root: str | Path = "data/vehicles/mask/reports",
     context: dict | None = None,
+    composites: Evaluation | None = None,
+    agreement: dict | None = None,
+    warnings: Iterable[str] = (),
 ) -> Path:
-    """Publish ``report.json``, ``summary.md`` and worst-image sheets under a new id."""
+    """Publish ``report.json``, ``summary.md`` and worst-image sheets under a new id.
+
+    Only ``evaluation`` counts for the decision. ``composites`` (rows as for
+    ``composite_quality``) and ``agreement`` (the runtime next to PyTorch) are reported next
+    to it.
+    """
     root = _safe_absolute(output_root)
+    pasted = composites and {
+        "count": len(composites.images),
+        "quality": composite_quality(composites.images),
+        "worst": worst(composites.images),
+        "sheets": {"path": "sheets-composites", "images": len(composites.worst)},
+        "images": composites.images,
+    }
     created, report_id = _new_id()
     results = {
         "format_version": 1,
@@ -558,9 +613,12 @@ def publish_report(
         "report_id": report_id,
         "created_at": created.isoformat(),
         "context": dict(context or {}),
+        "warnings": list(warnings),
         **report(evaluation),
         "sheets": {"path": "sheets", "images": len(evaluation.worst)},
         "images": evaluation.images,
+        "composites": pasted,
+        "agreement": agreement,
         "environment": {**environment(), "torch": torch.__version__},
         **_code_provenance(),
     }
@@ -568,16 +626,19 @@ def publish_report(
     with tempfile.TemporaryDirectory(prefix=".mask-report-", dir=root) as temporary:
         staged = Path(temporary) / "report"
         staged.mkdir()
-        sheet_items = [
-            (
-                f"{rank}  {row['name']}  {row['category']}  IoU {row['iou']:.3f}  "
-                f"leak {row['leakage']:.2%}  edge-band leak {row['edge_leakage']:.2%}",
-                image,
-                alpha,
-            )
-            for rank, (row, image, alpha) in enumerate(evaluation.worst, start=1)
-        ]
-        write_sheets(sheet_items, staged / "sheets")
+        for part, scored in ((results, evaluation), (pasted, composites)):
+            if scored is None:
+                continue
+            sheet_items = [
+                (
+                    f"{rank}  {row['name']}  {row['category']}  IoU {row['iou']:.3f}  "
+                    f"leak {row['leakage']:.2%}  edge-band leak {row['edge_leakage']:.2%}",
+                    image,
+                    alpha,
+                )
+                for rank, (row, image, alpha) in enumerate(scored.worst, start=1)
+            ]
+            write_sheets(sheet_items, staged / part["sheets"]["path"])
         _json(staged / "report.json", results)
         (staged / "summary.md").write_text(_summary(results), encoding="utf-8")
         destination = root / report_id
