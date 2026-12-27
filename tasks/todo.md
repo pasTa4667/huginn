@@ -2024,12 +2024,44 @@ final test report it. Per image:
   sills. The brightness limit starts at 200 of 255 and is checked by eye on the 21 images.
 
 **Acceptance criteria:**
-- [ ] Both are reported overall, per category and per tag, with the number of images above 1%.
-- [ ] The images with the most missing get their own sheets.
-- [ ] `decide_mask` doesn't use them, and the background benchmark's reports don't change.
-- [ ] Today's `w64e` gives the script's numbers again: 21 images above 1%, 6 above 2%.
-- [ ] The `missing_light` count for today's `w64e` is recorded here, and Felix confirms the goal
-      or sets one on `missing_light`.
+- [x] Both are reported overall, per category and per tag, with the number of images above 1%.
+- [x] The images with the most missing get their own sheets.
+- [x] `decide_mask` doesn't use them, and the background benchmark's reports don't change.
+- [x] Today's `w64e` gives the script's numbers again: 21 images above 1%, 6 above 2%.
+- [x] The `missing_light` count for today's `w64e` is recorded here: 12 images above 1%.
+- [ ] Felix confirms the goal or sets one on `missing_light`.
+
+**Done** (2026-12-27, commit `b340de3`). `mask_model.missing_body`; sheets in `sheets-missing/`. Report:
+`reports/20261227T162534.651777Z-7931ff84a72c4634a70d16fc9904200a`, scripts and sheets:
+`checks/task14b/`. Choices to review:
+- **What counts as light: all three colour channels at 180 or more,** not brightness at 200 as
+  planned. Yellow is about as bright as white, so brightness counted yellow windows and Hertz
+  stripes as white panels. At 200, the clear holes in a white Fiat (`3e7bb02c`) fell below 1%.
+- **White windscreens count too:** the label keeps windows, and by colour they look like panels.
+  Of the 12 images, `74d9368a` is only a windscreen, and in two more it's part of the hole.
+- **Only the real images get the new sheets.** Composites get the numbers.
+
+Today's `w64e` on `onnx-cpu`, images that lose more than 1% of the body:
+
+| | images | all | light only |
+|---|---:|---:|---:|
+| all real images | 1,250 | 21 | **12** |
+| `white` | 693 | 12 | 8 |
+| `alpha` | 445 | 5 | 3 |
+| `other` | 109 | 4 | 1 |
+| light vehicles | 284 | 12 | 8 |
+| composites | 600 | 6 | 0 |
+
+- **The other nine** are dark sills and underbodies, yellow areas, and a photo.
+- **A lead for Task 14c:** no composite has a light hole, not even on white. Either light vehicles
+  are rare there, or pasted ones are easier.
+- **Checked:** all other scores of the 1,850 images are the same as in Task 14's report, and
+  `missing` is the same as the script's for every image.
+- **Proposed goal: at most 6 images with a light hole (12 today).** "At most 10 of 21" would need
+  11 fewer, and only 12 are light.
+
+Tests: 16 new cases, written first, and two extended. 25 rules broken by hand: 24 caught at once,
+the last after one more test.
 
 **Verification:** standard checks; then evaluate today's `w64e` on `onnx-cpu`.
 
