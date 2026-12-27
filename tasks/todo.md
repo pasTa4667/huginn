@@ -1888,7 +1888,7 @@ All 1,250 validation images, largest difference to PyTorch; no runtime changes a
 - **Every f32 runtime misses 1e-4 on the mask,** on 1,091 to 1,197 of the images. The rule was
   set with random weights, whose logits are small; the trained mask's go up to 50, and rounding
   grows with them. One step of an 8-bit alpha is 3.9e-3, about 200 times the largest effect.
-- **Proposed rule for f32:** 1e-4 up to a largest logit of 10, above that 1e-5 of it. All images
+- **Rule for f32, accepted by Felix (2026-12-27), not in the code yet:** 1e-4 up to a largest logit of 10, above that 1e-5 of it. All images
   pass on every f32 runtime, the worst at 67% of what's allowed. It would also apply to the budget's
   parity check.
 - **f16 passes its rule, but the rule is loose for the mask:** on the CPU alone, single pixels are
@@ -1985,7 +1985,18 @@ the chosen runtime.
 
 **Scope:** Medium
 
+### Decided by Felix (2026-12-27), both still to do
+
+- [ ] **The looser f32 rule** (Task 13) goes into the code, for the export and the budget. Then
+      `w64e` is exported again, which should close Task 13's open criterion.
+- [ ] **Another quality round before the final test,** for the holes in white surfaces (Task 14).
+      Not planned yet. No bar catches the holes, so the round also needs a way to measure them;
+      `checks/task14/holes.py` is a first one. Adding or changing a bar needs asking first (spec,
+      Boundaries).
+
 ### Checkpoint C: Selection
+
+Waits for the quality round above.
 
 - [ ] Validation reports reviewed for every trained design.
 - [ ] One run and its runtime selected, its exports verified, and the choice recorded
