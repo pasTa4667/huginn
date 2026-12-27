@@ -1995,7 +1995,7 @@ the chosen runtime.
 - [x] **Another quality round before the final test,** for the holes in white surfaces (Task 14):
       Tasks 14b–14e below.
 
-### Quality round: holes in white surfaces (Tasks 14b–14e, proposed 2026-12-27)
+### Quality round: holes in white surfaces (Tasks 14b–14e, agreed 2026-12-27)
 
 **Why.** White roofs, bonnets and box bodies turn see-through, and no bar catches it (Task 14).
 21 of 1,250 validation images lose more than 1% of the body, though not all of them on light panels.
@@ -2003,10 +2003,9 @@ the chosen runtime.
 **Agreed with Felix (2026-12-27):**
 - **Holes are reported, not a bar.** At today's rate the 140 test images would hold about two such
   cases, too few for a reliable verdict.
-- **The goal:** at most 10 validation images lose more than 1% of the body (21 today).
-  **To confirm after Task 14b:** by eye, only about 9 of the 16 worst images are light panels. The
-  others are sills, windows and yellow areas, which this round doesn't fix. So this goal needs
-  nearly every panel fixed; a goal on `missing_light` alone would fit better.
+- **The goal:** at most 6 validation images with a light hole, meaning `missing_light` above 1%
+  (12 today). Set after Task 14b. It replaces "at most 10 of all 21 holes", because nine of those
+  are sills, yellow areas and a photo, which this round doesn't fix.
 - **In scope:** see-through light panels. Missing dark sills and underbodies are only tracked.
   Photo and studio leakage (still about 3.7%) stays out, because Task 12e met its goal.
 - **The fix may change the data and the loss.** A larger decoder, unfreezing the encoder, or
@@ -2029,11 +2028,11 @@ final test report it. Per image:
 - [x] `decide_mask` doesn't use them, and the background benchmark's reports don't change.
 - [x] Today's `w64e` gives the script's numbers again: 21 images above 1%, 6 above 2%.
 - [x] The `missing_light` count for today's `w64e` is recorded here: 12 images above 1%.
-- [ ] Felix confirms the goal or sets one on `missing_light`.
+- [x] Felix confirms the goal or sets one on `missing_light`: at most 6 images (2026-12-27).
 
-**Done** (2026-12-27, commit `b340de3`). `mask_model.missing_body`; sheets in `sheets-missing/`. Report:
-`reports/20261227T162534.651777Z-7931ff84a72c4634a70d16fc9904200a`, scripts and sheets:
-`checks/task14b/`. Choices to review:
+**Done** (2026-12-27, commit `b340de3`). `mask_model.missing_body`; sheets in `sheets-missing/`.
+Report: `reports/20261227T162534.651777Z-7931ff84a72c4634a70d16fc9904200a`, scripts and sheets:
+`checks/task14b/`. Choices, accepted by Felix (2026-12-27):
 - **What counts as light: all three colour channels at 180 or more,** not brightness at 200 as
   planned. Yellow is about as bright as white, so brightness counted yellow windows and Hertz
   stripes as white panels. At 200, the clear holes in a white Fiat (`3e7bb02c`) fell below 1%.
@@ -2057,8 +2056,6 @@ Today's `w64e` on `onnx-cpu`, images that lose more than 1% of the body:
   are rare there, or pasted ones are easier.
 - **Checked:** all other scores of the 1,850 images are the same as in Task 14's report, and
   `missing` is the same as the script's for every image.
-- **Proposed goal: at most 6 images with a light hole (12 today).** "At most 10 of 21" would need
-  11 fewer, and only 12 are light.
 
 Tests: 16 new cases, written first, and two extended. 25 rules broken by hand: 24 caught at once,
 the last after one more test.
@@ -2084,7 +2081,7 @@ order:
 - [ ] The three answers are recorded here, with sheets in `checks/task14c/`.
 - [ ] Decision for Task 14d:
   - wrong labels: Felix checks them, then they are rejected as in Task 12c, whatever else is done;
-  - train images show holes at least half as often as validation (1.7%): the loss;
+  - train images show light holes at least half as often as validation (1.0%): the loss;
   - clearly less often: more light vehicles in the data;
   - the fresh decoder still makes holes: stop and talk, because neither would help.
 
@@ -2115,13 +2112,14 @@ training losses can't be compared if the loss changed.
 
 **Acceptance criteria:**
 - [ ] Side by side: images above 1% `missing` and `missing_light`, and Task 12e's table.
-- [ ] The new run replaces today's if fewer images are above 1%, no category's IoU drops by more
-      than 0.002, and at most 10% of the simulated test sets miss a quality bar (5.0% today).
+- [ ] The new run replaces today's if fewer images have a light hole, no category's IoU drops by
+      more than 0.002, and at most 10% of the simulated test sets miss a quality bar (5.0% today).
       Otherwise today's stays.
-- [ ] The goal, as confirmed after Task 14b. If it's missed: stop and talk before another round.
+- [ ] The goal: at most 6 images with a light hole. If it's missed: stop and talk before another
+      round.
 - [ ] A new run is exported and evaluated as in Tasks 13 and 14, and passes on every runtime.
 
-**Limits:** 21 images are few, so a small change can be chance. Only a clear drop counts as proof
+**Limits:** 12 images are few, so a small change can be chance. Only a clear drop counts as proof
 that the fix works, and the sheets matter as much as the count.
 
 **Dependencies:** Task 14d. **Scope:** Small, plus the training
