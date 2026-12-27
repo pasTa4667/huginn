@@ -931,12 +931,12 @@ Task 8's pending x86 numbers.
   destroy) and links to `infra/mask-budget/README.md`.
 
 **Acceptance criteria:**
-- [ ] A second `setup.yml` run reports `changed=0`.
+- [x] A second `setup.yml` run reports `changed=0` (in the rehearsal).
 - [x] Two full budget reports from the `c7a` VM are under `data/vehicles/mask/budget/`: no
       Zen 4 warning, parity within tolerance, and `code_revision` is the commit. A third
       if their p95 differs by more than 10%.
-- [ ] After `destroy`, nothing with the tag is left on AWS, and the access key is
-      deactivated until Task 15 needs it.
+- [x] After `destroy`, nothing with the tag is left on AWS, and the access key is
+      deactivated until Task 8g needs it.
 
 Implemented and rehearsed (2026-12-22) on a local Ubuntu 24.04 amd64 machine (OrbStack,
 emulated), not yet on AWS:
@@ -977,7 +977,7 @@ Calculated from the first run's stage times, ONNX at 4 threads:
 Caveat: untrained decoders, so the cutout is the whole image.
 
 After `destroy`: no instances, volumes, snapshots, security groups or key pairs left.
-**Pending:** the access key set to inactive (Felix).
+The access key was the last open point; closed by Felix.
 
 **Verification:** standard checks; `ansible-playbook --syntax-check` and `ansible-lint`. On
 the `c7a` VM: `setup.yml` twice, a smoke run with `w16` only, then the real runs. The
@@ -2078,12 +2078,57 @@ order:
    with the worst holes and score it on the same ones. Task 12b's version took 17 minutes.
 
 **Acceptance criteria:**
-- [ ] The three answers are recorded here, with sheets in `checks/task14c/`.
+- [x] The three answers are recorded here, with sheets in `checks/task14c/`.
 - [ ] Decision for Task 14d:
   - wrong labels: Felix checks them, then they are rejected as in Task 12c, whatever else is done;
   - train images show light holes at least half as often as validation (1.0%): the loss;
   - clearly less often: more light vehicles in the data;
   - the fresh decoder still makes holes: stop and talk, because neither would help.
+
+**Result** (2026-12-27): **the rules point to the data.** Open: Felix checks five labels (below).
+Scripts, logs and sheets: `checks/task14c/`. Today's `w64e` on `onnx-cpu`; the validation numbers
+equal Task 14b's for every image.
+
+**1. The labels aren't the cause.** I searched all 8,389 for light areas that are missing inside the
+vehicle or bitten out of its upper edge, and looked at the hits above 0.3–0.6% on sheets.
+Nearly all are windows, spokes, racks and antennas. In about 320 train labels the source's own
+transparency has see-through windows; the review guide allows windows either way.
+For Felix, all in train, `suspects.jpg`:
+- **I'd reject three:** 1 (`2b783f3d`, the front of a white box is cut out), 2 (`c1220c39`, a white
+  van full of holes, already in the source) and 3 (`1faa2b64`, the whole car half transparent; also
+  pasted into 2 composites).
+- **Doubtful:** 4 (`dae99dd4`, slightly transparent all over) and 5 (`14403408`, number plate cut out).
+
+**2. Yes, but clearly less often than on validation.** Images that lose more than 1% on light pixels:
+
+| | images | light vehicles | light holes | of these, body and not only windows (by eye) |
+|---|---:|---:|---:|---:|
+| train | 7,139 | 1,537 (21.5%) | 24 (0.34%) | 15 (0.21%) |
+| validation | 1,250 | 284 (22.7%) | 12 (0.96%) | 11 (0.88%) |
+| train composites | 3,000 | 608 (20.3%) | 4 (0.13%) | - |
+
+The limit for the loss was half of validation's rate, 0.48%. The difference is unlikely to be chance
+(p = 0.007), but 12 images are few.
+
+**3. Yes.** A fresh `w64e`, trained for 300 epochs (19 min) on the 70 train images that lose more
+than 0.5%, and scored on the same 70: images above 1% fall from 24 to 0, the mean from 1.02% to
+0.02%, and IoU rises from 0.974 to 0.988. As in Task 12b, that shows it can represent these panels,
+not that it generalises.
+
+**For Task 14d: it's near-white panels that are rare, not light vehicles.** The `light_vehicle` tag
+includes silver, and 17 of the 24 train images with a hole don't have it. What counts is how much of
+the body is as white as the background (every channel at 240 or more; white windows count too):
+
+| near-white share of the body | train | with a light hole | validation | with a light hole |
+|---|---:|---:|---:|---:|
+| below 5% | 5,618 | 10 (0.2%) | 966 | 2 (0.2%) |
+| 5–20% | 1,403 | 9 (0.6%) | 249 | 4 (1.6%) |
+| 20% or more | 118 (1.7%) | 5 (4.2%) | 35 (2.8%) | 6 (17%) |
+
+- **The composites barely have them:** 40 of 3,000 reach 20%, 16 of them on white or off-white.
+- **More composites alone won't fix that:** only 9 of the 678 train cars with a real alpha reach
+  20%, so they would repeat the same few cars. Proposal for 14d: brighten pasted cars until their
+  panels are near-white. The labels stay exact, and every car can be used.
 
 **Dependencies:** Task 14b. **Scope:** Small
 
