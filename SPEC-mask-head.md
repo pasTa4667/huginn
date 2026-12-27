@@ -160,9 +160,9 @@ uv run ruff check . && uv run ruff format --check .
 
 ```
 src/huginn/vehicles/
-├── mask_model.py      designs, combined model, timed path, scoring and reports,
-│                      training, evaluation
-├── mask_runtime.py    exports (safetensors, ONNX, CoreML), runtime sessions, budget
+├── mask_model.py      designs, combined model, timed path, scoring and reports, training
+├── mask_runtime.py    exports (safetensors, ONNX, CoreML), runtime sessions, evaluation,
+│                      budget
 ├── mask_data.py       eligibility, teacher run, checks, splits, review pool, freeze
 └── mask_synthetic.py  composites of real-alpha cutouts on hard backgrounds
 tests/test_vehicle_mask.py

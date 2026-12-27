@@ -51,9 +51,8 @@ final test, once ─────────────────────
   - `evaluation._reserve` for the test ledger;
   - `source._publish`, `_sha256` and `_code_provenance`.
 - **Four modules,** mirroring `usability_*`:
-  - `mask_model.py`: designs, combined model, timed path, scoring and reports, training,
-    evaluation;
-  - `mask_runtime.py`: exports, runtime sessions, budget;
+  - `mask_model.py`: designs, combined model, timed path, scoring and reports, training;
+  - `mask_runtime.py`: exports, runtime sessions, evaluation, budget;
   - `mask_data.py`: eligibility, teacher run, checks, splits, review, freeze;
   - `mask_synthetic.py`: composites.
 - **Quality first, then speed** (decided 2026-12-24; spec, Resolved questions 12 and 13). 60 ms

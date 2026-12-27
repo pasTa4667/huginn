@@ -1921,10 +1921,59 @@ budget report marks both.
 **Acceptance criteria:**
 - [x] A p95 between 30 and 60 ms passes and is reported as missing the goal; above 60 ms
       fails.
-- [ ] It runs on every runtime from Task 6 and on PyTorch.
-- [ ] Composites are reported as their own group, never mixed into the bars for real
+- [x] It runs on every runtime from Task 6 and on PyTorch.
+- [x] Composites are reported as their own group, never mixed into the bars for real
       images.
-- [ ] It never touches the frozen set.
+- [x] It never touches the frozen set.
+
+**Done** (2026-12-27, commit `42678b4`). `mask_runtime.evaluate_run`, command
+`mask evaluate <run> --runtime <name> [--threads 4]`. Choices to review:
+- **It's in `mask_runtime.py`,** not in `mask_model.py` as planned: it opens the runtimes, and
+  `mask_runtime` already imports `mask_model`.
+- **Changed decisions don't count for the bars.** They are listed next to them, with the same
+  comparison as the export's. So Task 13's open f32 rule changes no verdict here.
+- **The exit code is 0 even if a bar is missed,** as for the background benchmark.
+- **A warning off Zen 4,** as in the budget: the verdict includes this machine's p95, but only the
+  VM's counts.
+- **Composites** are listed per background and with or without a shadow, with their own sheets.
+
+**The new `w64e` passes every bar on all ten runtimes.** 1,250 real images, 4 threads, on the Mac
+on battery, so the times aren't official. Reports in `reports/`, scripts and tables in
+`checks/task14/`:
+
+| runtime | IoU | IoU, `other` | leakage | largest IoU change of one image | alpha, largest difference | p50 / p95 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| `torch-cpu` | 0.9859 | 0.9764 | 0.251% | - | - | 19.6 / 30.2 |
+| `onnx-cpu` | 0.9859 | 0.9764 | 0.251% | 0.0000 | 1.7e-05 | 21.7 / 33.3 |
+| `torch-mps` | 0.9859 | 0.9764 | 0.251% | 0.0000 | 1.6e-05 | 14.7 / 26.7 |
+| `onnx-coreml` | 0.9859 | 0.9764 | 0.251% | 0.0000 | 1.3e-05 | 9.1 / 19.1 |
+| `coreml-all-f32` | 0.9859 | 0.9764 | 0.251% | 0.0000 | 1.4e-05 | 9.1 / 19.9 |
+| `coreml-cpu-gpu-f32` | 0.9859 | 0.9764 | 0.251% | 0.0000 | 1.4e-05 | 9.3 / 19.7 |
+| `coreml-cpu-f32` | 0.9859 | 0.9764 | 0.251% | 0.0000 | 2.0e-05 | 12.7 / 23.0 |
+| `coreml-all-f16` | 0.9859 | 0.9764 | 0.251% | 0.0008 | 3.5e-02 | 7.1 / 17.4 |
+| `coreml-cpu-gpu-f16` | 0.9859 | 0.9764 | 0.251% | 0.0008 | 3.6e-02 | 8.5 / 19.1 |
+| `coreml-cpu-f16` | 0.9858 | 0.9765 | 0.251% | 0.0015 | 9.2e-02 | 8.7 / 18.1 |
+
+- **No decision changes** on any runtime.
+- **f16 costs no quality** (Task 13's question), not even on the CPU alone.
+- **The f32 differences don't matter for the mask:** no image's IoU changes in the fourth decimal.
+  That supports the looser rule proposed in Task 13.
+- **Composites:** IoU 0.974, leakage 0.29%. With a shadow 0.970, without 0.979. Photos stay the
+  weakest: 0.957 and 1.13%.
+- **Checked separately:** the PyTorch rows equal Task 12e's for all 1,850 images; the model is the
+  exported one; none of the 1,250 images is in the frozen set.
+- **Only this run was evaluated.** `w32` and the old `w64e` were dropped in Task 12e.
+
+**For Felix to look at, before Checkpoint C: holes in white surfaces.** `checks/task14/holes/001.jpg`,
+rows 1, 2, 4 and 8. A white roof, bonnet or box body turns see-through, which shows in dark mode.
+- 21 of 1,250 images (1.7%) lose more than 1% of the body, 6 lose more than 2%. 12 of the 21 are
+  light vehicles. Usability calls 20 of the 21 usable, so nothing filters them out.
+- Not every one is visible: in some it's the sill or the underbody.
+- **No bar catches this:** leakage only measures background that stays, and in the mean IoU a few
+  such images disappear.
+
+Tests: 10 new cases, written first. 19 rules broken by hand, all caught; two tests were made
+stricter before that.
 
 **Verification:** standard checks; then evaluate each trained design on PyTorch and on
 the chosen runtime.
