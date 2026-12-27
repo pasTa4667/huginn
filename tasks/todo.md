@@ -1992,14 +1992,111 @@ the chosen runtime.
 
 - [x] **The looser f32 rule** (Task 13) is in the code, for the export, the evaluation and the
       budget. `w64e` is exported again and passes, which closes Task 13.
-- [ ] **Another quality round before the final test,** for the holes in white surfaces (Task 14).
-      Not planned yet. No bar catches the holes, so the round also needs a way to measure them;
-      `checks/task14/holes.py` is a first one. Adding or changing a bar needs asking first (spec,
-      Boundaries).
+- [x] **Another quality round before the final test,** for the holes in white surfaces (Task 14):
+      Tasks 14b–14e below.
+
+### Quality round: holes in white surfaces (Tasks 14b–14e, proposed 2026-12-27)
+
+**Why.** White roofs, bonnets and box bodies turn see-through, and no bar catches it (Task 14).
+21 of 1,250 validation images lose more than 1% of the body, though not all of them on light panels.
+
+**Agreed with Felix (2026-12-27):**
+- **Holes are reported, not a bar.** At today's rate the 140 test images would hold about two such
+  cases, too few for a reliable verdict.
+- **The goal:** at most 10 validation images lose more than 1% of the body (21 today).
+  **To confirm after Task 14b:** by eye, only about 9 of the 16 worst images are light panels. The
+  others are sills, windows and yellow areas, which this round doesn't fix. So this goal needs
+  nearly every panel fixed; a goal on `missing_light` alone would fit better.
+- **In scope:** see-through light panels. Missing dark sills and underbodies are only tracked.
+  Photo and studio leakage (still about 3.7%) stays out, because Task 12e met its goal.
+- **The fix may change the data and the loss.** A larger decoder, unfreezing the encoder, or
+  filling holes after the forward pass comes back to Felix first.
+
+The frozen set stays closed.
+
+## Task 14b: Measure the holes
+
+**Description:** `checks/task14/holes.py` becomes part of the scoring, so `mask evaluate` and the
+final test report it. Per image:
+- **`missing`:** the share of the label's solid body (alpha ≥ 250, at least 3 px inside its edge)
+  where our alpha is below 128. Same definition as the script.
+- **`missing_light`:** the part of it where the source pixel is light. This separates panels from
+  sills. The brightness limit starts at 200 of 255 and is checked by eye on the 21 images.
+
+**Acceptance criteria:**
+- [ ] Both are reported overall, per category and per tag, with the number of images above 1%.
+- [ ] The images with the most missing get their own sheets.
+- [ ] `decide_mask` doesn't use them, and the background benchmark's reports don't change.
+- [ ] Today's `w64e` gives the script's numbers again: 21 images above 1%, 6 above 2%.
+- [ ] The `missing_light` count for today's `w64e` is recorded here, and Felix confirms the goal
+      or sets one on `missing_light`.
+
+**Verification:** standard checks; then evaluate today's `w64e` on `onnx-cpu`.
+
+**Dependencies:** Task 14. **Files:** `mask_model.py`, `mask_runtime.py`, tests, `README.md`,
+`SPEC-mask-head.md` (reported in the final test, not a bar). **Scope:** Small
+
+## Task 14c: Why do the holes appear?
+
+**Description:** A throwaway experiment like Task 12b, nothing published. Three questions, in this
+order:
+1. **Do the labels have holes themselves?** Training labels with see-through light panels would
+   teach exactly this. Search the train labels for them and sort the hits by eye: real windows and
+   gaps are correct.
+2. **Does today's `w64e` also make holes on its own training images?** Same metric on the 7,139
+   train images. Also count the light vehicles there and in the composites.
+3. **Can the decoder learn these panels at all?** Train a fresh `w64e` only on the train images
+   with the worst holes and score it on the same ones. Task 12b's version took 17 minutes.
+
+**Acceptance criteria:**
+- [ ] The three answers are recorded here, with sheets in `checks/task14c/`.
+- [ ] Decision for Task 14d:
+  - wrong labels: Felix checks them, then they are rejected as in Task 12c, whatever else is done;
+  - train images show holes at least half as often as validation (1.7%): the loss;
+  - clearly less often: more light vehicles in the data;
+  - the fresh decoder still makes holes: stop and talk, because neither would help.
+
+**Dependencies:** Task 14b. **Scope:** Small
+
+## Task 14d: The fix
+
+**Description:** Only what Task 14c points to, and one change at a time, so that Task 14e shows
+what helped:
+- **Loss:** more weight on the label's solid body, so a hole costs more than a soft edge.
+- **Data:** more composites with light vehicles, on white, off-white and studio backgrounds of
+  about the car's own brightness.
+
+**Acceptance criteria:**
+- [ ] The choice and its reason are recorded here before the code is written.
+- [ ] Loss: with the extra weight at 0, it's today's loss exactly. Runs record the weight.
+- [ ] Data: the rules of Tasks 11 and 12d still hold (exact labels, same seed gives the same
+      bytes, no car or place in both splits), and Felix approves the sheets.
+
+**Dependencies:** Task 14c. **Files:** `mask_model.py` or `mask_synthetic.py`, `cli.py`, tests,
+`README.md`. **Scope:** Small to medium
+
+## Task 14e: Train again and compare
+
+**Description:** Train `w64e` with the fix and otherwise unchanged settings, about 3 h (Task 12e).
+Compare it image by image with today's `w64e` on the same validation split, at the source size. The
+training losses can't be compared if the loss changed.
+
+**Acceptance criteria:**
+- [ ] Side by side: images above 1% `missing` and `missing_light`, and Task 12e's table.
+- [ ] The new run replaces today's if fewer images are above 1%, no category's IoU drops by more
+      than 0.002, and at most 10% of the simulated test sets miss a quality bar (5.0% today).
+      Otherwise today's stays.
+- [ ] The goal, as confirmed after Task 14b. If it's missed: stop and talk before another round.
+- [ ] A new run is exported and evaluated as in Tasks 13 and 14, and passes on every runtime.
+
+**Limits:** 21 images are few, so a small change can be chance. Only a clear drop counts as proof
+that the fix works, and the sheets matter as much as the count.
+
+**Dependencies:** Task 14d. **Scope:** Small, plus the training
 
 ### Checkpoint C: Selection
 
-Waits for the quality round above.
+Waits for Tasks 14b–14e.
 
 - [ ] Validation reports reviewed for every trained design.
 - [ ] One run and its runtime selected, its exports verified, and the choice recorded
