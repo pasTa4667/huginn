@@ -75,16 +75,19 @@ EXPORT_ROOT = "data/vehicles/mask/exports"
 EXPORT_VERSION = 2  # bump when the export code changes what a file contains; 2: torch.export
 INPUTS = ("x", "size")
 OUTPUTS = ("orientation", "usability", "mask")
-# Parity with PyTorch on the logits. f32: absolute. f16: relative to the output's largest
-# magnitude (at least 1); on random weights the worst was 2.5% (CoreML f16, CPU only,
-# mask logits), against 0.4% on all units and 0.25% on CPU + GPU.
-TOLERANCE = {"f32": 1e-4, "f16": 5e-2}
+# Parity with PyTorch on the logits: a share of the output's largest magnitude, which counts
+# as at least the floor. Rounding grows with the logits, and a trained mask's reach 50.
+# f32: so 1e-4 up to 10; the trained w64e needed at most 67% of what's allowed.
+# f16: on random weights the worst was 2.5% (CoreML, CPU only, mask logits), against 0.4%
+# on all units and 0.25% on CPU + GPU.
+TOLERANCE = {"f32": 1e-5, "f16": 5e-2}
+FLOOR = {"f32": 10, "f16": 1}
 
 PARITY_REFERENCE = "torch-cpu"
 LOGITS_RULE = (
-    "every image's logits within the runtime's tolerance of PyTorch CPU: f32 "
-    f"{TOLERANCE['f32']:g} absolute, f16 {TOLERANCE['f16']:.0%} of the largest magnitude "
-    "(at least 1)"
+    "every image's logits within the runtime's tolerance of PyTorch CPU, per output: "
+    f"f32 {TOLERANCE['f32']:g} of the largest magnitude (at least {FLOOR['f32']}), "
+    f"f16 {TOLERANCE['f16']:.0%} of the largest magnitude (at least {FLOOR['f16']})"
 )
 PARITY_RULE = (
     f"{LOGITS_RULE}; orientation and usability decide the same, unless PyTorch was within the "
@@ -333,10 +336,8 @@ def session(
 
 
 def tolerance(expected: np.ndarray, precision: str) -> float:
-    """f32: absolute; f16: relative to ``expected``'s largest magnitude."""
-    if precision == "f32":
-        return TOLERANCE["f32"]
-    return TOLERANCE["f16"] * max(float(np.abs(expected).max()), 1.0)
+    """A share of ``expected``'s largest magnitude, which counts as at least the floor."""
+    return TOLERANCE[precision] * max(float(np.abs(expected).max()), FLOOR[precision])
 
 
 def within_tolerance(actual: np.ndarray, expected: np.ndarray, precision: str) -> bool:

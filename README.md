@@ -730,7 +730,9 @@ It writes a trained run in the forms other software can run, and checks each one
   file needs no batch norm.
 - **Check:** every file runs on all validation images of the run's dataset next to PyTorch on the
   CPU, on every runtime this machine has. The safetensors file is read back with the official reader.
-  - **Logits** must match within 1e-4 (f32), or within 5% of the output's largest logit (f16).
+  - **Logits** must match within 1e-4 (f32). If an output's largest logit is above 10, 1e-5 of
+    it is allowed, because rounding grows with the logits: 5e-4 at 50. For f16 it's 5% of the
+    largest logit, and at least 0.05.
   - **Decisions** (orientation and usability) must be the same, unless PyTorch was within that
     tolerance of the threshold. Every changed decision is listed with its scores.
 - **Output:** `data/vehicles/mask/models/<id>/` with the files, `manifest.json` (run, thresholds,
@@ -797,7 +799,8 @@ uv run --group background huginn vehicles mask budget \
   is never mirrored.
 - **Parity:** after timing, every measured runtime but `torch-cpu` runs the frozen set's
   model inputs next to `torch-cpu`, in its own process: the largest difference per
-  output, and whether every image is within the runtime's tolerance (1e-4 for f32).
+  output, and whether every image is within the runtime's tolerance, the same as for
+  `mask export`.
 - **CPU:** the report records the CPU model, vendor, family, cores and flags. A host that
   isn't Zen 4 (AuthenticAMD, family 25, AVX-512) gets a warning at the top of the
   summary: its timings don't decide the budget.

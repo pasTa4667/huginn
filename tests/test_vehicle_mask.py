@@ -3185,15 +3185,37 @@ def test_every_runtime_matches_pytorch_within_its_tolerance(exported, name):
     assert np.abs(usability[0] - usability[1]).max() > 0.01  # the size input is not baked in
 
 
-def test_tolerances_are_absolute_for_f32_and_scaled_for_f16():
-    expected = np.array([10.0, -20.0], np.float32)
-    assert mask_runtime.within_tolerance(expected + 5e-5, expected, "f32")
-    assert not mask_runtime.within_tolerance(expected + 2e-4, expected, "f32")
-    assert mask_runtime.within_tolerance(expected + 1.0, expected, "f16")  # 5% of 20
-    assert not mask_runtime.within_tolerance(expected + 1.1, expected, "f16")
-    small = np.array([0.1], np.float32)
-    assert mask_runtime.within_tolerance(small + 0.04, small, "f16")  # scale at least 1
-    assert not mask_runtime.within_tolerance(small + 0.06, small, "f16")
+@pytest.mark.parametrize(
+    ("logits", "precision", "allowed"),
+    [
+        ([0.1, -0.2], "f32", 1e-4),
+        ([3.0, -10.0], "f32", 1e-4),  # fixed up to a largest magnitude of 10
+        ([3.0, -20.0], "f32", 2e-4),  # above it 1e-5 of the largest, whatever its sign
+        ([50.0, -20.0], "f32", 5e-4),
+        ([0.1, -0.2], "f16", 0.05),  # fixed up to 1, then 5%
+        ([10.0, -20.0], "f16", 1.0),
+    ],
+)
+def test_tolerances_grow_with_the_largest_logit(logits, precision, allowed):
+    expected = np.array(logits)
+    assert mask_runtime.tolerance(expected, precision) == pytest.approx(allowed)
+    for sign in (1, -1):
+        off = np.array([sign * allowed, 0.0])  # one logit is enough
+        assert mask_runtime.within_tolerance(expected + 0.95 * off, expected, precision)
+        assert not mask_runtime.within_tolerance(expected + 1.05 * off, expected, precision)
+
+
+def test_each_output_has_its_own_tolerance():
+    confident = _logits(mask=50.0)
+    assert _compared(confident, _logits(mask=50.0003))["passed"]  # 5e-4 for the mask
+    moved = _logits(orientation=(3.0, 0.0003), mask=50.0)  # still 1e-4 for orientation
+    assert not _compared(confident, moved)["within_tolerance"]
+
+
+def test_the_rule_in_the_reports_names_both_tolerances():
+    rule = mask_runtime.PARITY_RULE
+    assert "f32 1e-05 of the largest magnitude (at least 10)" in rule
+    assert "f16 5% of the largest magnitude (at least 1)" in rule
 
 
 @pytest.mark.parametrize("name", ["onnx-cpu", "coreml-cpu-f32"])
