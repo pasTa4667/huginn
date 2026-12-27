@@ -13,7 +13,8 @@ callable on numpy arrays, so PyTorch, ONNX Runtime and CoreML time the same work
 ``evaluate_items`` scores that path against reference alphas with the background
 benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
 ``summary.md`` and worst-image sheets under a new id, atomically. A trained run is evaluated
-by ``mask_runtime.evaluate_run``, on any runtime.
+by ``mask_runtime.evaluate_run``, on any runtime. ``missing_body`` measures holes in the
+vehicle, which no bar covers: they are reported next to the bars.
 
 ``train_mask`` trains one design's decoder on a frozen mask dataset and its composites, and
 publishes the epoch with the lowest loss on real validation images. ``load_mask_run`` is the
@@ -37,7 +38,7 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 from torch import nn
 from torch.nn import functional
 from torchvision.transforms.functional import normalize, to_tensor
@@ -55,8 +56,11 @@ from .background_eval import (
     MIN_GROUP_IOU,
     MIN_IOU,
     WARMUP,
+    WORST_COUNT,
     _json,
+    _mean,
     _new_id,
+    _pair,
     aggregate,
     alpha_mae,
     background_leakage,
@@ -64,6 +68,7 @@ from .background_eval import (
     environment,
     iou,
     latency_stats,
+    summarize,
     tags_for,
     worst,
     write_sheets,
@@ -352,6 +357,9 @@ MAX_P95_MS = 60.0
 GOAL_P95_MS = 30.0
 SHEET_IMAGES = 20  # worst images on dark/light sheets
 LATENCY_KEYS = (*STAGES, "total")
+SOLID_ALPHA = 250  # the label's solid body, windows included; soft edges are below
+LIGHT_PIXEL = 180  # darkest channel of a white or silver pixel; yellow is far below
+MISSING_LIMIT = 0.01  # an image that loses more of its body than this has a hole
 
 
 class Item(NamedTuple):
@@ -364,14 +372,38 @@ class Item(NamedTuple):
 
 @dataclass(frozen=True)
 class Evaluation:
-    """Per-image rows in item order, and the worst images' (row, RGBA source, alpha)."""
+    """Per-image rows in item order, and (row, RGBA source, alpha) of the worst images and of
+    those that lose the largest part of the body."""
 
     images: list[dict]
     worst: list[tuple[dict, Image.Image, Image.Image]]
+    missing: list[tuple[dict, Image.Image, Image.Image]]
 
 
 def _rank(row: dict) -> tuple:
     return row["iou"], -row["leakage"], row["name"]  # as background_eval.worst
+
+
+def _missing_rank(row: dict) -> tuple:
+    return -row["missing"], row["name"]
+
+
+def missing_body(alpha, reference, image: Image.Image) -> tuple[float, float]:
+    """Share of the vehicle's solid body that the mask makes see-through (alpha < 0.5), and the
+    part of that share where ``image``, seen on white, is white or silver.
+
+    The solid body is the reference at ``SOLID_ALPHA`` or more, without its outer
+    ``EDGE_BAND`` px. The second share separates see-through panels and white windows from lost
+    sills, shadowed underbodies and yellow areas.
+    """
+    alpha, reference = _pair(alpha, reference)
+    solid = Image.fromarray((reference >= SOLID_ALPHA).astype(np.uint8) * 255)
+    body = np.asarray(solid.filter(ImageFilter.MinFilter(2 * EDGE_BAND + 1))) > 0
+    if not body.any():
+        return 0.0, 0.0
+    lost = body & (alpha < 128)
+    light = np.asarray(flatten_on_white(image)).min(axis=2) >= LIGHT_PIXEL
+    return float(lost.sum() / body.sum()), float((lost & light).sum() / body.sum())
 
 
 def evaluate_items(
@@ -386,7 +418,8 @@ def evaluate_items(
     The output is at most ``MEASURED_SIZE`` px on the longer side, as in the budget.
 
     Each row has the background metrics (IoU, MAE, leakage, leakage beyond the 3 px band),
-    the group (``categorize``, ``tags_for``), the decisions and the per-stage times.
+    the missing part of the body (``missing_body``), the group (``categorize``,
+    ``tags_for``), the decisions and the per-stage times.
     """
     items = list(items)
     if not items:
@@ -399,11 +432,12 @@ def evaluate_items(
     }
     for item in items[:warmup]:
         predict(item.raw, forward, **options)
-    images, kept = [], []
+    images, kept, holed = [], [], []
     for item in items:
         result = predict(item.raw, forward, **options)
         image = decode_full(item.raw)  # outside the timed path
         alpha, reference = np.asarray(result.alpha), np.asarray(item.reference.convert("L"))
+        missing, missing_light = missing_body(alpha, reference, image)
         row = {
             "name": item.name,
             "category": categorize(image),
@@ -414,6 +448,8 @@ def evaluate_items(
             "mae": alpha_mae(alpha, reference),
             "leakage": background_leakage(alpha, reference),
             "edge_leakage": background_leakage(alpha, reference, band=EDGE_BAND),
+            "missing": missing,
+            "missing_light": missing_light,
             "empty": result.empty,
             "orientation": result.orientation["label"],
             "usability": result.usability["decision"],
@@ -422,9 +458,24 @@ def evaluate_items(
             "total_ms": result.total_ms,
         }
         images.append(row)
-        kept = sorted([*kept, (row, image, result.alpha)], key=lambda entry: _rank(entry[0]))
-        del kept[SHEET_IMAGES:]
-    return Evaluation(images, kept)
+        entry = (row, image, result.alpha)
+        kept = sorted([*kept, entry], key=lambda entry: _rank(entry[0]))[:SHEET_IMAGES]
+        if missing:
+            holed = sorted([*holed, entry], key=lambda entry: _missing_rank(entry[0]))
+            del holed[SHEET_IMAGES:]
+    return Evaluation(images, kept, holed)
+
+
+def mask_summary(rows: list[dict]) -> dict:
+    """``summarize``, the mean missing shares, and how many images have a hole: more than
+    ``MISSING_LIMIT`` of the body missing, on any pixels and on light ones alone."""
+    return {
+        **summarize(rows),
+        "missing": _mean([row["missing"] for row in rows]),
+        "missing_light": _mean([row["missing_light"] for row in rows]),
+        "holes": sum(row["missing"] > MISSING_LIMIT for row in rows),
+        "light_holes": sum(row["missing_light"] > MISSING_LIMIT for row in rows),
+    }
 
 
 def stage_latency(rows: list[dict]) -> dict:
@@ -467,8 +518,9 @@ def _number(value, pattern: str) -> str:
 
 
 def report(evaluation: Evaluation) -> dict:
-    """Aggregates, per-stage latency, the decision and the 10 worst images."""
-    quality = aggregate(evaluation.images)
+    """Aggregates, per-stage latency, the decision, the 10 worst images and the 10 that lose
+    the largest part of the body. The missing body never counts for the decision."""
+    quality = aggregate(evaluation.images, mask_summary)
     latency = stage_latency(evaluation.images)
     return {
         "count": len(evaluation.images),
@@ -476,24 +528,29 @@ def report(evaluation: Evaluation) -> dict:
         "latency_ms": latency,
         "decision": decide_mask(quality, latency),
         "worst": worst(evaluation.images),
+        "missing": {
+            "limit": MISSING_LIMIT,
+            "light_pixel": LIGHT_PIXEL,
+            "worst": [
+                {key: row[key] for key in ("name", "category", "tags", "missing", "missing_light")}
+                for row, _, _ in evaluation.missing[:WORST_COUNT]
+            ],
+            "sheets": {"path": "sheets-missing", "images": len(evaluation.missing)},
+        },
     }
 
 
 def composite_quality(rows: list[dict]) -> dict:
     """Mean metrics of scored composites: overall, per background, with and without a shadow.
     Each row also has its composite's ``background`` and ``shadow``."""
-
-    def mean(chosen):
-        return aggregate(chosen)["overall"]
-
     return {
-        "overall": mean(rows),
+        "overall": mask_summary(rows),
         "background": {
-            name: mean([row for row in rows if row["background"] == name])
+            name: mask_summary([row for row in rows if row["background"] == name])
             for name in dict.fromkeys(row["background"] for row in rows)
         },
         "shadow": {
-            name: mean([row for row in rows if row["shadow"] == shadow])
+            name: mask_summary([row for row in rows if row["shadow"] == shadow])
             for name, shadow in (("with", True), ("without", False))
         },
     }
@@ -508,12 +565,15 @@ def _quality_table(quality: dict) -> list[str]:
         for name, value in values.items()
     ]
     return [
-        "| group | count | IoU | leakage | edge leakage | MAE |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| group | count | IoU | leakage | edge leakage | MAE | missing | light | holes "
+        "| light holes |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         *(
             f"| {name} | {value['count']} | {_number(value['iou'], '.4f')} "
             f"| {_number(value['leakage'], '.2%')} | {_number(value['edge_leakage'], '.2%')} "
-            f"| {_number(value['mae'], '.4f')} |"
+            f"| {_number(value['mae'], '.4f')} | {_number(value['missing'], '.3%')} "
+            f"| {_number(value['missing_light'], '.3%')} | {value['holes']} "
+            f"| {value['light_holes']} |"
             for name, value in groups
         ),
     ]
@@ -541,6 +601,10 @@ def _summary(results: dict) -> str:
         f"## Quality (IoU / leakage / leakage beyond {EDGE_BAND} px / MAE)",
         "",
         *_quality_table(results["quality"]),
+        "",
+        "Missing: share of the vehicle's solid body that is see-through; light: the part of it on "
+        f"white or silver pixels. Holes: images above {results['missing']['limit']:.0%}. Reported, "
+        "not a bar.",
     ]
     if composites := results["composites"]:
         lines += [
@@ -570,6 +634,17 @@ def _summary(results: dict) -> str:
         lines.append(
             f"{rank}. `{row['name']}` {' '.join([row['category'], *row['tags']])}: IoU "
             f"{row['iou']:.3f}, leakage {row['leakage']:.2%}, edge {row['edge_leakage']:.2%}"
+        )
+    missing = results["missing"]
+    lines += ["", "## Largest missing parts of the body", ""]
+    if missing["worst"]:
+        lines += [f"Sheets in `{missing['sheets']['path']}/`.", ""]
+    else:
+        lines.append("Nothing is missing.")
+    for rank, row in enumerate(missing["worst"], start=1):
+        lines.append(
+            f"{rank}. `{row['name']}` {' '.join([row['category'], *row['tags']])}: missing "
+            f"{row['missing']:.2%}, light {row['missing_light']:.2%}"
         )
     env = results["environment"]
     lines += [
@@ -639,6 +714,17 @@ def publish_report(
                 for rank, (row, image, alpha) in enumerate(scored.worst, start=1)
             ]
             write_sheets(sheet_items, staged / part["sheets"]["path"])
+        if evaluation.missing:
+            holed = [
+                (
+                    f"{rank}  {row['name']}  {row['category']}  missing {row['missing']:.2%}  "
+                    f"light {row['missing_light']:.2%}",
+                    image,
+                    alpha,
+                )
+                for rank, (row, image, alpha) in enumerate(evaluation.missing, start=1)
+            ]
+            write_sheets(holed, staged / results["missing"]["sheets"]["path"])
         _json(staged / "report.json", results)
         (staged / "summary.md").write_text(_summary(results), encoding="utf-8")
         destination = root / report_id

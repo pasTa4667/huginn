@@ -248,7 +248,9 @@ class VehicleModel(nn.Module):
 4. **Final test,** once, on the frozen set:
    - IoU ≥ 0.97 overall, and ≥ 0.95 in every category and tag;
    - mean leakage ≤ 0.5% beyond 3 px;
-   - worst-image sheets reviewed by eye.
+   - worst-image sheets reviewed by eye;
+   - reported, not a bar: holes, meaning images that lose more than 1% of the vehicle's solid
+     body (decided 2026-12-27). 140 images hold too few of them for a verdict.
 5. **Latency.** End-to-end p95 ≤ 60 ms on the frozen set, from the source bytes to the
    finished WebP with at most 400 px on the longer side. It is measured with the fastest
    off-the-shelf runtime on the x86 target CPU, at 4 threads. 200 px is reported too.

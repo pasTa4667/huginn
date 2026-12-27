@@ -554,15 +554,13 @@ def _mean(values: list[float]) -> float | None:
     return float(np.mean(values)) if values else None
 
 
-def aggregate(images: list[dict]) -> dict:
-    """Mean IoU, MAE and leakage overall, per category and per tag."""
+def summarize(rows: list[dict]) -> dict:
+    """The number of images and their mean IoU, MAE and leakage."""
+    return {"count": len(rows), **{key: _mean([row[key] for row in rows]) for key in METRICS}}
 
-    def summary(rows):
-        return {
-            "count": len(rows),
-            **{key: _mean([row[key] for row in rows]) for key in METRICS},
-        }
 
+def aggregate(images: list[dict], summary=summarize) -> dict:
+    """``summary`` of the rows overall, per category and per tag."""
     return {
         "overall": summary(images),
         "category": {

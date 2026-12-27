@@ -483,6 +483,10 @@ def test_perfect_mask_scores_one_and_passes():
         "mae": None,
         "leakage": None,
         "edge_leakage": None,
+        "missing": None,
+        "missing_light": None,
+        "holes": 0,
+        "light_holes": 0,
     }
     assert report["decision"]["passed"] and report["decision"]["failures"] == []
 
@@ -502,6 +506,138 @@ def test_a_halo_within_the_band_leaks_but_not_beyond_it():
         assert row["leakage"] > 0.005 and row["edge_leakage"] == 0
     for row in _evaluate(halo=4).images:
         assert row["edge_leakage"] > 0
+
+
+def _body_scene(colour=(230, 230, 230), hole_alpha=0, hole=(10, 10, 15, 15)):
+    """A 40×40 source, its label with a solid 30×30 body, and an alpha with a hole.
+    The body without its 3 px edge is 24×24 = 576 px, from (8, 8) to (31, 31)."""
+    image = Image.new("RGBA", (40, 40), "white")
+    ImageDraw.Draw(image).rectangle((5, 5, 34, 34), fill=colour)
+    reference = Image.new("L", image.size, 0)
+    ImageDraw.Draw(reference).rectangle((5, 5, 34, 34), fill=255)
+    alpha = reference.copy()
+    ImageDraw.Draw(alpha).rectangle(hole, fill=hole_alpha)
+    return alpha, reference, image
+
+
+@pytest.mark.parametrize(
+    ("scene", "missing", "light"),
+    [
+        ({"hole": (0, 0, 0, 0)}, 0, 0),  # outside the body
+        ({}, 36, 36),
+        ({"hole_alpha": 127}, 36, 36),
+        ({"hole_alpha": 128}, 0, 0),  # still visible
+        ({"hole": (5, 5, 34, 7)}, 0, 0),  # only the outer 3 px
+        ({"hole": (5, 5, 34, 8)}, 24, 24),  # one row further in
+        ({"colour": (180, 180, 180)}, 36, 36),
+        ({"colour": (179, 255, 255)}, 36, 0),
+        ({"colour": (255, 209, 0)}, 36, 0),  # yellow is bright, but not white
+        ({"colour": (20, 20, 20)}, 36, 0),
+        ({"colour": (20, 20, 20, 0)}, 36, 36),  # transparent: the model sees white
+    ],
+)
+def test_missing_body_matches_hand_counted_pixels(scene, missing, light):
+    alpha, reference, image = _body_scene(**scene)
+    expected = (pytest.approx(missing / 576), pytest.approx(light / 576))
+    assert model.missing_body(alpha, reference, image) == expected
+
+
+def test_soft_or_tiny_labels_have_no_body_to_miss():
+    alpha, reference, image = _body_scene()
+    soft = reference.point(lambda value: min(value, 249))
+    assert model.missing_body(alpha, soft, image) == (0.0, 0.0)
+    assert model.missing_body(alpha, reference.point(lambda _: 0), image) == (0.0, 0.0)
+    with pytest.raises(ValueError, match="does not match"):
+        model.missing_body(alpha.crop((0, 0, 40, 39)), reference, image)
+
+
+def _with_holes(widths, height=30):
+    """The perfect stub with a hole per call, ``widths`` px wide, well inside the body."""
+    perfect, remaining = _segmenting(False), list(widths)
+
+    def forward(x, size):
+        orientation, usability, mask = perfect(x, size)
+        width = remaining.pop(0)
+        mask[:, :, 56 + 30 : 56 + 30 + height, 60 : 60 + width] = -30.0
+        return orientation, usability, mask
+
+    return forward
+
+
+BODY_CORE = (200 - 8 - 6) * (80 - 6)  # the scenes' body without its 3 px edge
+
+
+def test_holes_are_counted_but_are_not_a_bar(tmp_path):
+    forward = _with_holes([0, 4, 5, 10, 2])  # 30 px high: 0%, 0.87%, 1.09%, 2.18%, 0.44%
+    evaluation = model.evaluate_items(
+        _items(), forward, usability_threshold=0.5, clock=_ticks(), warmup=0
+    )
+    shares = [row["missing"] for row in evaluation.images]
+    assert shares == pytest.approx([width * 30 / BODY_CORE for width in (0, 4, 5, 10, 2)])
+    assert [row["missing_light"] for row in evaluation.images] == [0.0] * 5  # the body is red
+
+    path = model.publish_report(evaluation, output_root=tmp_path)
+    report = _strict_json(path / "report.json")
+    assert report["decision"]["passed"] and "missing" not in report["decision"]["rule"]
+    for group in (report["quality"]["overall"], report["quality"]["category"]["white"]):
+        assert group["missing"] == pytest.approx(sum(shares) / 5)
+        assert (group["holes"], group["light_holes"]) == (2, 0)
+    assert report["missing"]["limit"] == 0.01
+    names = ["scene-6.png", "scene-4.png", "scene-2.png", "scene-8.png"]  # none for no hole
+    assert [row["name"] for row in report["missing"]["worst"]] == names
+    assert report["missing"]["sheets"] == {"path": "sheets-missing", "images": 4}
+    assert [p.name for p in (path / "sheets-missing").iterdir()] == ["001.jpg"]
+    summary = (path / "summary.md").read_text(encoding="utf-8")
+    assert "not a bar" in summary and "`scene-6.png` white: missing 2.18%, light 0.00%" in summary
+
+
+def test_light_holes_are_counted_from_the_source_image():
+    items = []
+    for colour in ((230, 230, 230), (90, 90, 90)):
+        _, reference, image = _body_scene(colour)
+        items.append(model.Item(f"{colour[0]}.png", _bytes(image.convert("RGB")), reference))
+    mask = np.full((1, 1, 224, 224), 30.0, np.float32)
+    mask[:, :, 100:140, 100:140] = -30.0
+
+    def forward(x, size):
+        return (*_outputs()[:2], mask)
+
+    evaluation = model.evaluate_items(items, forward, usability_threshold=0.5, clock=_ticks())
+    light, dark = evaluation.images
+    assert light["missing"] == light["missing_light"] == dark["missing"] > 0.01
+    assert dark["missing_light"] == 0
+    overall = model.report(evaluation)["quality"]["overall"]
+    assert (overall["holes"], overall["light_holes"]) == (2, 1)
+
+
+def test_the_missing_sheets_show_the_largest_holes_only(monkeypatch):
+    monkeypatch.setattr(model, "SHEET_IMAGES", 2)
+    evaluation = model.evaluate_items(
+        _items(), _with_holes([3, 9, 0, 6, 1]), usability_threshold=0.5, clock=_ticks(), warmup=0
+    )
+    assert [row["name"] for row, _, _ in evaluation.missing] == ["scene-2.png", "scene-6.png"]
+
+
+def test_the_missing_sheets_get_their_own_images(tmp_path, monkeypatch):
+    drawn = {}
+
+    def spy(items, directory):
+        drawn[directory.name] = [label.split()[1] for label, _, _ in items]
+
+    monkeypatch.setattr(model, "write_sheets", spy)
+    evaluation = model.evaluate_items(
+        _items(), _with_holes([0, 9, 0, 6, 1]), usability_threshold=0.5, clock=_ticks(), warmup=0
+    )
+    model.publish_report(evaluation, output_root=tmp_path)
+    assert drawn["sheets-missing"] == ["scene-2.png", "scene-6.png", "scene-8.png"]
+    assert len(drawn["sheets"]) == 5
+
+
+def test_a_report_without_holes_has_no_missing_sheets(tmp_path):
+    path = model.publish_report(_evaluate(), output_root=tmp_path)
+    assert _strict_json(path / "report.json")["missing"]["sheets"]["images"] == 0
+    assert not (path / "sheets-missing").exists()
+    assert "Nothing is missing" in (path / "summary.md").read_text(encoding="utf-8")
 
 
 def test_the_report_times_the_same_size_as_the_budget(monkeypatch):
@@ -3676,6 +3812,7 @@ def test_composites_are_summarised_per_background_and_shadow():
     rows = [
         {"background": name, "shadow": shadow, "category": "other", "tags": [], "iou": value}
         | {"mae": 0.0, "leakage": 0.0, "edge_leakage": value / 10}
+        | {"missing": value / 20, "missing_light": 0.0}
         for (name, shadow), value in zip(KINDS, (0.1, 0.2, 0.3, 0.5, 0.9), strict=True)
     ]
     quality = model.composite_quality(rows)
@@ -3685,6 +3822,8 @@ def test_composites_are_summarised_per_background_and_shadow():
     ious = {k: (v["count"], v["iou"]) for k, v in quality["shadow"].items()}
     assert ious == {"with": (4, pytest.approx(0.45)), "without": (1, pytest.approx(0.2))}
     assert quality["shadow"]["without"]["edge_leakage"] == pytest.approx(0.02)
+    holes = {k: (v["holes"], v["light_holes"]) for k, v in quality["background"].items()}
+    assert holes == {"photo": (1, 0), "studio": (2, 0)}  # 0.5%, 1% and 4.5%; 1.5% and 2.5%
 
 
 def test_composites_never_count_for_the_bars(tmp_path):
