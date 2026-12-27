@@ -100,7 +100,9 @@ def main() -> None:
             pair["decision"] = "different"
             pair["reviewer"] = args.annotator_id
             pair["reviewed_at"] = stamped
-            pair["notes"] = "Agent default: treat perceptual suggestion as different unless byte/pixel."
+            pair["notes"] = (
+                "Agent default: treat perceptual suggestion as different unless byte/pixel."
+            )
 
     for row in by_id.values():
         row["duplicate_group"] = find(row["image_id"])
