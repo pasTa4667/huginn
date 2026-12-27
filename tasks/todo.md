@@ -1853,15 +1853,16 @@ and runtime, and whether the orientation and usability decisions agree.
 
 **Acceptance criteria:**
 - [x] The official `safetensors` reader loads our file, with identical tensors.
-- [ ] The folded model matches PyTorch within 1e-4 on the logits. **Open:** true for orientation
-      and usability, not for the mask (2.2e-4). See below.
+- [x] The folded model matches PyTorch within 1e-4 on the logits, or within 1e-5 of the largest
+      logit if that is above 10 (changed by Felix, 2026-12-27, see below).
 - [x] Decision disagreements on validation are listed with their scores. Only
       disagreements within the tolerance of a threshold are allowed.
 
-**Done, but for one decision by Felix** (2026-12-26, commit `d86e300`). `mask_runtime.export_run`,
-command `mask export <run>`. The new `w64e` is exported to
-`models/20261226T203601.526130Z-57539dd9bc3a44d4a35ea43bbda75cd8`; log and scripts in
-`checks/task13/`. Choices to review:
+**Done** (2026-12-26, commit `d86e300`; the f32 rule 2026-12-27, commit `1ef6f1f`).
+`mask_runtime.export_run`, command `mask export <run>`. The new `w64e` is exported to
+`models/20261227T122549.455885Z-204ce6ac6edd4bab8410f22bfae7fb7f` and **passes on every runtime**;
+log in `checks/task13b/`. Its model files are byte-identical to the first export's
+(`20261226T203601…`, under the old rule; log and scripts in `checks/task13/`). Choices to review:
 - **One directory per export,** `models/<id>/`: `model.safetensors`, `model.onnx`,
   `model-f32.mlpackage`, `model-f16.mlpackage`, `manifest.json`, `summary.md`.
 - **A mismatch is published too,** with `parity.passed` false and exit code 1, so that the report
@@ -1885,17 +1886,19 @@ All 1,250 validation images, largest difference to PyTorch; no runtime changes a
 | `coreml-cpu-gpu-f16` | 1.7e-02 | 1.1e-01 | 3.2e-01 | 3.6e-02 |
 | `coreml-cpu-f16` | 9.0e-02 | 4.7e-01 | 1.2e+00 | 9.2e-02 |
 
-- **Every f32 runtime misses 1e-4 on the mask,** on 1,091 to 1,197 of the images. The rule was
+- **Every f32 runtime missed the old 1e-4 on the mask,** on 1,091 to 1,197 of the images. The rule was
   set with random weights, whose logits are small; the trained mask's go up to 50, and rounding
   grows with them. One step of an 8-bit alpha is 3.9e-3, about 200 times the largest effect.
-- **Rule for f32, accepted by Felix (2026-12-27), not in the code yet:** 1e-4 up to a largest logit of 10, above that 1e-5 of it. All images
-  pass on every f32 runtime, the worst at 67% of what's allowed. It would also apply to the budget's
-  parity check.
+- **Rule for f32, accepted by Felix (2026-12-27):** 1e-4 up to a largest logit of 10, above that
+  1e-5 of it, per image and output. All images pass on every f32 runtime, the worst at 67% of
+  what's allowed. `mask evaluate` and the budget's parity check use the same rule. Usability's
+  logits go up to 25, so its tolerance grows there too, also for allowing a changed decision.
 - **f16 passes its rule, but the rule is loose for the mask:** on the CPU alone, single pixels are
   off by up to 9% alpha. Task 14 measures what that does to the quality.
 
 Tests: 17 new cases, written first. 24 rules broken by hand: 21 caught at once, two after a better
 test. The last can't be: a changed decision within the logits' tolerance is always near its threshold.
+For the f32 rule: 8 cases instead of one, 7 rules broken by hand, all caught.
 
 **Verification:** standard checks; then export each trained design.
 
@@ -1931,7 +1934,7 @@ budget report marks both.
 - **It's in `mask_runtime.py`,** not in `mask_model.py` as planned: it opens the runtimes, and
   `mask_runtime` already imports `mask_model`.
 - **Changed decisions don't count for the bars.** They are listed next to them, with the same
-  comparison as the export's. So Task 13's open f32 rule changes no verdict here.
+  comparison as the export's. So Task 13's f32 rule changes no verdict here.
 - **The exit code is 0 even if a bar is missed,** as for the background benchmark.
 - **A warning off Zen 4,** as in the budget: the verdict includes this machine's p95, but only the
   VM's counts.
@@ -1957,7 +1960,7 @@ on battery, so the times aren't official. Reports in `reports/`, scripts and tab
 - **No decision changes** on any runtime.
 - **f16 costs no quality** (Task 13's question), not even on the CPU alone.
 - **The f32 differences don't matter for the mask:** no image's IoU changes in the fourth decimal.
-  That supports the looser rule proposed in Task 13.
+  That supports Task 13's looser rule.
 - **Composites:** IoU 0.974, leakage 0.29%. With a shadow 0.970, without 0.979. Photos stay the
   weakest: 0.957 and 1.13%.
 - **Checked separately:** the PyTorch rows equal Task 12e's for all 1,850 images; the model is the
@@ -1985,10 +1988,10 @@ the chosen runtime.
 
 **Scope:** Medium
 
-### Decided by Felix (2026-12-27), both still to do
+### Decided by Felix (2026-12-27)
 
-- [ ] **The looser f32 rule** (Task 13) goes into the code, for the export and the budget. Then
-      `w64e` is exported again, which should close Task 13's open criterion.
+- [x] **The looser f32 rule** (Task 13) is in the code, for the export, the evaluation and the
+      budget. `w64e` is exported again and passes, which closes Task 13.
 - [ ] **Another quality round before the final test,** for the holes in white surfaces (Task 14).
       Not planned yet. No bar catches the holes, so the round also needs a way to measure them;
       `checks/task14/holes.py` is a first one. Adding or changing a bar needs asking first (spec,
