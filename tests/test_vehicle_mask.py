@@ -2177,6 +2177,7 @@ def test_freeze_command_needs_the_approval_and_reports_the_exclusions(
 
 RED = (255, 0, 0)
 BACKGROUNDS = ("off_white", "yellow_banner", "checkerboard", "white", "studio", "photo")
+BRIGHT = ("bright_white", "bright_off_white", "bright_studio")  # with brightened cars
 PHOTO = Image.effect_noise((400, 300), 60).convert("RGB")
 
 
@@ -2269,6 +2270,83 @@ def test_a_studio_is_smooth_and_sometimes_as_bright_as_the_car(grey):
     assert min(walls) < 45 and max(walls) > 160
 
 
+def _light_car(low=150, high=230) -> Image.Image:
+    """``_soft_car`` in light grey, brighter from left to right, with a dark sill."""
+    car = _soft_car()
+    pixels = np.asarray(car).copy()
+    pixels[:, :, :3] = np.linspace(low, high, car.width)[None, :, None]
+    pixels[92:, :, :3] = 30
+    return Image.fromarray(pixels)
+
+
+def _near_white(car, label) -> float:
+    pixels, alpha = np.asarray(car), np.asarray(label)
+    return float((pixels[alpha >= 250][:, :3].min(axis=1) >= 240).mean())
+
+
+@pytest.mark.parametrize("share", [0.2, 0.35])
+def test_a_brightened_car_has_near_white_panels_and_keeps_its_shading(share):
+    from huginn.vehicles import mask_synthetic
+
+    car = _light_car()
+    bright, gain = mask_synthetic.brighten(car, share)
+    before, after = (np.asarray(i).astype(int) for i in (car, bright))
+    assert (after[:, :, 3] == before[:, :, 3]).all()  # the label
+    assert _near_white(car, car.getchannel("A")) == 0
+    assert _near_white(bright, car.getchannel("A")) == pytest.approx(share, abs=0.02)
+    assert 1 < gain < 1.4 and (after >= before).all()
+    row = after[80, 45:255, 0]
+    assert (np.diff(row) >= 0).all() and 240 < row.max() < 255  # squeezed, not burnt out
+    assert after[95, 150, 0] == round(30 * gain)  # the sill stays dark
+
+
+def test_brightening_never_darkens_a_car_that_is_white_already():
+    from huginn.vehicles import mask_synthetic
+
+    car = _light_car(238, 255)
+    bright, gain = mask_synthetic.brighten(car, 0.2)
+    assert gain == 1 and bright.tobytes() == car.tobytes()
+
+
+def test_only_light_cars_are_brightened():
+    from huginn.vehicles import mask_synthetic
+
+    def light(low, high):
+        return mask_synthetic.is_light(_light_car(low, high))
+
+    assert light(150, 230) and light(238, 255) and light(175, 176)
+    assert not light(165, 166) and not light(30, 60)
+    assert not mask_synthetic.is_light(_soft_car())  # red: one bright channel isn't enough
+    glass = _light_car()
+    glass.putalpha(glass.getchannel("A").point(lambda value: min(value, 200)))
+    assert not mask_synthetic.is_light(glass)  # no solid body
+
+
+@pytest.mark.parametrize("variant", ["train", "validation"])
+@pytest.mark.parametrize("background", BRIGHT)
+def test_a_brightened_car_keeps_its_exact_label_on_every_background(background, variant):
+    shares, original = [], _light_car().getchannel("A")
+    for seed in range(8):
+        options = {"car": _light_car(), "variant": variant, "seed": seed}
+        image, label, params = _composite(background, **options)
+        shadowed, same, _ = _composite(background, shadow=True, **options)
+        assert label.crop(params["box"]).tobytes() == original.crop(original.getbbox()).tobytes()
+        assert same.tobytes() == label.tobytes() and shadowed.tobytes() != image.tobytes()
+        share, gain = params["bright"]["share"], params["bright"]["gain"]
+        assert 0.2 <= share <= 0.35 and gain > 1
+        assert _near_white(image, label) == pytest.approx(share, abs=0.02)
+        shares.append(share)
+        outside = np.asarray(image)[np.asarray(label) == 0]
+        if background == "bright_white":
+            assert (outside == 255).all()
+        elif background == "bright_off_white":
+            assert outside.min() >= 200 and len(np.unique(outside, axis=0)) > 5
+        else:
+            assert params["background"]["like_car"]
+    assert np.ptp(shares) > 0.05
+    assert "bright" not in _composite("white")[2]
+
+
 def test_a_photo_is_cropped_to_fit_and_keeps_its_horizon():
     from huginn.vehicles import mask_synthetic
 
@@ -2325,10 +2403,11 @@ def test_validation_uses_held_out_variants():
 
 @pytest.fixture
 def mask_dataset(tmp_path):
-    """A frozen dataset: three real alphas in train, two in validation, and teacher labels."""
+    """A frozen dataset: three real alphas in train, two in validation, and teacher labels.
+    One car in each split is light grey."""
     items = {}
     for index, roof in enumerate((0, 20, 40, 60)):
-        car = _car((180, 20 * index, 20), roof=roof)
+        car = _car((210, 210, 210) if index in (2, 3) else (180, 20 * index, 20), roof=roof)
         items[f"cutout-{index}.png"] = (car, car.getchannel("A"), index == 3)
     tall = _car((9, 120, 60), size=(300, 200))
     items["cutout-4.png"] = (tall, tall.getchannel("A"), True)
@@ -2392,15 +2471,29 @@ def _synthesize(dataset, tmp_path, **kwargs):
     return synthetic, items, json.loads((synthetic / "manifest.json").read_text())
 
 
+def _is_light_source(dataset, sha) -> bool:
+    from huginn.vehicles.background import decode_full
+    from huginn.vehicles.mask_data import load_mask_dataset
+
+    data = load_mask_dataset(dataset)
+    row = next(row for row in data.examples if row["sha256"] == sha)
+    pixels = np.asarray(decode_full(data.image(row)).convert("RGBA"))
+    return bool((pixels[pixels[:, :, 3] == 255][:, :3] == 210).all())
+
+
 def test_composites_use_only_their_splits_real_alphas(mask_dataset, tmp_path):
     dataset, real = mask_dataset
     synthetic, items, manifest = _synthesize(dataset, tmp_path)
-    assert len(items) == 6 * 6 + 6 * 4 and len({item["id"] for item in items}) == len(items)
+    assert len(items) == 9 * 6 + 9 * 4 and len({item["id"] for item in items}) == len(items)
     for split, count in (("train", 6), ("validation", 4)):
-        for name in BACKGROUNDS:
+        light = {sha for sha in real[split] if _is_light_source(dataset, sha)}
+        assert len(light) == 1 and manifest["bright"]["sources"][split] == 1
+        for name in (*BACKGROUNDS, *BRIGHT):
             part = [i for i in items if (i["split"], i["background"]) == (split, name)]
             assert len(part) == count
-            assert {item["source"] for item in part} == real[split]  # all of them, no other
+            # All of the split's cutouts and no other; brightened ones are all the light ones.
+            assert {i["source"] for i in part} == (light if name in BRIGHT else real[split])
+            assert all(("bright" in i["params"]) == (name in BRIGHT) for i in part)
             assert sum(item["params"]["shadow"] is not None for item in part) == count // 2
     assert not real["train"] & real["validation"]
 
@@ -2429,7 +2522,16 @@ def test_composites_use_only_their_splits_real_alphas(mask_dataset, tmp_path):
     sheets = {
         str(p.relative_to(synthetic / "sheets")) for p in (synthetic / "sheets").rglob("*.jpg")
     }
-    assert sheets == {f"{s}/{b}/001.jpg" for s in real for b in BACKGROUNDS}
+    assert sheets == {f"{s}/{b}/001.jpg" for s in real for b in (*BACKGROUNDS, *BRIGHT)}
+
+
+def test_brightened_composites_need_a_light_car_in_each_split(mask_dataset, tmp_path, monkeypatch):
+    from huginn.vehicles import mask_synthetic
+
+    monkeypatch.setattr(mask_synthetic, "MAX_GAIN", 1.1)  # the light cars need 1.15
+    with pytest.raises(ValueError, match="no light car in train"):
+        _synthesize(mask_dataset[0], tmp_path)
+    assert not list((tmp_path / "synthetic").glob("*"))
 
 
 def test_photos_never_cross_splits_and_rejected_ones_are_never_used(mask_dataset, tmp_path):
@@ -2452,7 +2554,7 @@ def test_photos_never_cross_splits_and_rejected_ones_are_never_used(mask_dataset
     assert manifest["backgrounds_review_sha256"] == _sha(photos / "review.csv")
 
 
-def test_half_of_the_studio_and_photo_composites_are_jpegs_with_exact_labels(
+def test_half_of_the_studio_photo_and_brightened_composites_are_jpegs_with_exact_labels(
     mask_dataset, tmp_path
 ):
     from huginn.vehicles.usability_data import jpeg_quality
@@ -2465,14 +2567,14 @@ def test_half_of_the_studio_and_photo_composites_are_jpegs_with_exact_labels(
             stored, quality = image.format, jpeg_quality(image)
         with Image.open(synthetic / item["label"]) as label:
             assert label.format == "PNG" and label.size == image.size
-        if item["background"] not in ("studio", "photo"):
+        if item["background"] not in ("studio", "photo", *BRIGHT):
             assert stored == "PNG" and "jpeg_quality" not in item
             continue
         assert item["jpeg_quality"] == quality and (quality is None or 70 <= quality <= 95)
         assert item["image"].endswith(".jpg" if stored == "JPEG" else ".png")
         key = item["split"], item["background"]
         kinds.setdefault(key, []).append((stored, item["params"]["shadow"] is not None))
-    assert len(kinds) == 4
+    assert len(kinds) == 10
     for (split, _), found in kinds.items():  # with and without a shadow, in both formats
         each = 2 if split == "train" else 1
         assert Counter(found) == {(f, s): each for f in ("PNG", "JPEG") for s in (False, True)}
@@ -2582,8 +2684,8 @@ def test_synthesize_command_reports_the_composites(mask_dataset, tmp_path, capsy
     (synthetic,) = root.iterdir()
     out = capsys.readouterr().out
     assert str(synthetic) in out and "sheets" in out
-    assert "train: 18 composites, 6 with a shadow" in out
-    assert "validation: 12 composites, 6 with a shadow" in out
+    assert "train: 27 composites, 9 with a shadow" in out
+    assert "validation: 18 composites, 9 with a shadow" in out
     assert main([*command, "--per-background", "0"]) == 1
     assert "vehicles mask synthesize: " in capsys.readouterr().err
 
@@ -2977,7 +3079,8 @@ def training_inputs(mask_dataset, heads, tmp_path, monkeypatch):
     manifest = json.loads((dataset / "manifest.json").read_text())
     manifest["usability_manifest_sha256"] = _sha(usability / "manifest.json")
     _write_json(dataset / "manifest.json", manifest)
-    options = {"per_background": 2, "validation_per_background": 1}
+    # One batch per epoch: with a small second one, the last digits differ from run to run.
+    options = {"per_background": 1, "validation_per_background": 1}
     synthetic, _, _ = _synthesize(dataset, tmp_path, **options)
     return {"dataset": dataset, "synthetic": synthetic, "usability_run": usability}
 
@@ -3015,8 +3118,8 @@ def test_training_publishes_a_decoder_and_leaves_everything_else_alone(
     examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
     splits = [row["split"] for row in examples]
     assert manifest["counts"] == {
-        "train": {"real": splits.count("train"), "composites": 12},
-        "validation": {"real": splits.count("validation"), "composites": 6},
+        "train": {"real": splits.count("train"), "composites": 9},
+        "validation": {"real": splits.count("validation"), "composites": 9},
     }
 
     assert [entry["epoch"] for entry in history] == [1, 2, 3]

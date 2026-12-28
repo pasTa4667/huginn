@@ -580,6 +580,7 @@ def load_teacher_run(path: str | Path) -> tuple[dict, list[dict], dict]:
 # --- review batch: rules --------------------------------------------------------------
 
 VEHICLE = 128  # alpha at least this is vehicle, as in ``background_eval.iou``
+SOLID_ALPHA = 250  # the label's solid body, windows included; soft edges are below
 FULL_FRAME = 0.95  # share of the image
 MANY_BORDERS = 3
 CHECKS = ("empty", "full_frame", "borders")

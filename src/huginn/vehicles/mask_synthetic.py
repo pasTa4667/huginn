@@ -5,15 +5,21 @@ checkerboard, plain white, a drawn studio or a photo (``mask_backgrounds``). The
 are only moved, never scaled, so its alpha is the exact label. A ground shadow changes the
 background, never the label.
 
+Real cars with panels as white as their background are rare, and the mask gets holes there. So
+the ``BRIGHT`` backgrounds show light cars with more exposure (``brighten``); their labels stay
+the same.
+
 ``synthesize`` publishes composites of a frozen mask dataset's ``real_alpha`` images; the
 other clean alphas include a ground shadow of their own. Each split uses only its own images
 and its own ``VARIANTS`` and places, so validation measures unseen colours, texts, patterns
-and photos. Plain white is the exception: there is only one. Half of the studio and photo
-composites are saved as JPEG, as real photos are; their labels never are.
+and photos. Plain white is the exception: there is only one. Half of the studio, photo and
+``BRIGHT`` composites are saved as JPEG, as real photos are; their labels never are.
 """
 
+import math
 import random
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,6 +30,7 @@ from .background import decode_full
 from .background_eval import _new_id, write_sheets
 from .mask_backgrounds import load_backgrounds
 from .mask_data import (
+    SOLID_ALPHA,
     SPLITS,
     VEHICLE,
     MaskDataset,
@@ -38,7 +45,8 @@ from .usability_synthetic import _fit_text, _gradient
 
 SYNTHETIC_ROOT = "data/vehicles/mask/synthetic"
 SHEET_ITEMS = 16  # per split and background
-AS_JPEG = ("studio", "photo")  # half of these composites
+BRIGHT = ("bright_white", "bright_off_white", "bright_studio")  # with brightened cars
+AS_JPEG = ("studio", "photo", *BRIGHT)  # half of these composites
 JPEG_QUALITY = (70, 95)  # most of the real JPEGs
 
 VARIANTS = {
@@ -67,6 +75,43 @@ VARIANTS = {
         "tints": ((0.98, 1, 1.01), (0.9, 1.02, 1.04), (0.85, 0.95, 1.1)),
     },
 }
+
+
+# --- brightened cars ------------------------------------------------------------------------
+
+NEAR_WHITE = 240  # every channel at least this: as white as a white background
+BRIGHT_SHARE = (0.2, 0.35)  # of the solid body that becomes near-white
+MAX_GAIN = 1.4  # with more, whole outlines disappear on white, and the label would be a guess
+KNEE = 235  # brighter values are squeezed below 255, so panels keep a trace of their shading
+
+
+def _gain(car: Image.Image, share: float) -> float:
+    """The exposure that makes ``share`` of the car's solid body near-white; at least 1."""
+    pixels = np.asarray(car)
+    body = pixels[pixels[:, :, 3] >= SOLID_ALPHA][:, :3].min(axis=1)
+    if not body.size:
+        return math.inf
+    room = 255 - KNEE
+    exposed = KNEE - room * math.log1p((KNEE - NEAR_WHITE) / room)  # NEAR_WHITE once squeezed
+    level = np.percentile(body, 100 * (1 - share))
+    return 1.0 if level >= NEAR_WHITE else float(exposed / max(level, 1))
+
+
+def is_light(car: Image.Image) -> bool:
+    """Whether ``MAX_GAIN`` is enough for the largest near-white share."""
+    return _gain(car, BRIGHT_SHARE[1]) <= MAX_GAIN
+
+
+def brighten(car: Image.Image, share: float) -> tuple[Image.Image, float]:
+    """The RGBA cutout with ``share`` of its solid body near-white, and the exposure used. No
+    pixel gets darker, and the alpha stays."""
+    gain, pixels = _gain(car, share), np.asarray(car).copy()
+    colours = pixels[:, :, :3].astype(float)
+    exposed, room = colours * gain, 255 - KNEE
+    squeezed = KNEE + room * (1 - np.exp(-np.maximum(exposed - KNEE, 0) / room))
+    exposed = np.maximum(np.where(exposed > KNEE, squeezed, exposed), colours)
+    pixels[:, :, :3] = np.rint(exposed)
+    return Image.fromarray(pixels), gain
 
 
 # --- backgrounds: (rng, size, variant, car) -> (RGB image, params) --------------------------
@@ -107,12 +152,12 @@ def _white(rng, size, variant, car):
     return Image.new("RGB", size, "white"), {}
 
 
-def _studio(rng, size, variant, car):
-    """A wall and a floor with a soft horizon, a light spot and darker corners. About a third
-    have the car's own brightness, where its outline is hardest to see."""
+def _studio(rng, size, variant, car, like_car=1 / 3):
+    """A wall and a floor with a soft horizon, a light spot and darker corners. A share of
+    ``like_car`` has the car's own brightness, where its outline is hardest to see."""
     pixels = np.asarray(car)
     own = float(np.median(np.asarray(car.convert("L"))[pixels[:, :, 3] >= VEHICLE]))
-    like_car, wall = rng.random() < 1 / 3, rng.uniform(*rng.choice(variant["walls"]))
+    like_car, wall = rng.random() < like_car, rng.uniform(*rng.choice(variant["walls"]))
     wall = max(own, 5.0) if like_car else wall
     tint, horizon = rng.choice(variant["tints"]), rng.uniform(0.35, 0.7)
     floor, softness = rng.uniform(0.7, 1.25), rng.uniform(0.02, 0.1)
@@ -144,6 +189,9 @@ BACKGROUNDS = {
     "white": _white,
     "studio": _studio,
     "photo": _photo,
+    "bright_white": _white,
+    "bright_off_white": _off_white,
+    "bright_studio": partial(_studio, like_car=1),
 }
 
 # --- ground shadow --------------------------------------------------------------------------
@@ -189,12 +237,17 @@ def _shadow(label: Image.Image, height: int, fade: tuple[float, float]) -> Image
 def composite(
     rng: random.Random, car: Image.Image, background: str, variant: dict, *, shadow: bool
 ) -> tuple[Image.Image, Image.Image, dict]:
-    """The RGBA cutout ``car`` on a background: RGB image, label and what was drawn.
+    """The RGBA cutout ``car`` on a background: RGB image, label and what was drawn. On the
+    ``BRIGHT`` backgrounds the car is brightened first.
 
     The random choices don't depend on ``shadow``: with the same ``rng`` state, it is the only
     difference between two composites. ``photo`` needs its view as ``variant["photo"]``.
     """
-    car = car.crop(car.getchannel("A").getbbox())
+    car, bright = car.crop(car.getchannel("A").getbbox()), None
+    if background in BRIGHT:
+        share = rng.uniform(*BRIGHT_SHARE)
+        car, gain = brighten(car, share)
+        bright = {"share": share, "gain": gain}
     left, right = (round(car.width * rng.uniform(0.04, 0.2)) + 1 for _ in range(2))
     above = round(car.height * rng.uniform(0.1, 0.45)) + 1
     below = round(car.height * rng.uniform(0.1, 0.3)) + 1
@@ -212,7 +265,15 @@ def composite(
         "background": drawn,
         "shadow": {"fade": list(fade)} if shadow else None,
     }
+    if bright:
+        params["bright"] = bright
     return Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB"), label, params
+
+
+def _cutout(data: MaskDataset, row: dict) -> Image.Image:
+    car = decode_full(data.image(row))
+    car.putalpha(data.label(row))
+    return car
 
 
 def synthesize(
@@ -229,7 +290,8 @@ def synthesize(
     Publishes ``items.json`` (per composite: split, background, source image, what was drawn),
     ``images/``, ``labels/``, sample ``sheets/`` and a manifest. Every second composite has a
     ground shadow. Every source and every photo is used once per background before any is used
-    again. An item depends only on the seed, its split, its background and its index.
+    again; the ``BRIGHT`` backgrounds only use the light cars (``is_light``). An item depends
+    only on the seed, its split, its background and its index.
 
     ``backgrounds`` are published photo views (``mask_backgrounds``), checked by a person.
     """
@@ -248,6 +310,10 @@ def synthesize(
     for split in SPLITS:
         if not sources[split]:
             raise ValueError(f"no real alpha in {split}: {data.path}")
+    light = {s: [row for row in sources[s] if is_light(_cutout(data, row))] for s in SPLITS}
+    for split in SPLITS:
+        if not light[split]:
+            raise ValueError(f"no light car in {split}: {data.path}")
     photos_manifest, accepted = load_backgrounds(photos)
     views = {split: [row for row in accepted if row["split"] == split] for split in SPLITS}
     for split in SPLITS:
@@ -264,13 +330,13 @@ def synthesize(
         for split in SPLITS:
             for background in BACKGROUNDS:
                 key = f"{seed}:{split}:{background}"
-                order = random.Random(key).sample(sources[split], len(sources[split]))
+                cars = (light if background in BRIGHT else sources)[split]
+                order = random.Random(key).sample(cars, len(cars))
                 pool = random.Random(f"{key}:photos").sample(views[split], len(views[split]))
                 shown = []
                 for index in range(counts[split]):
                     row = order[index % len(order)]
-                    car = decode_full(data.image(row))
-                    car.putalpha(data.label(row))
+                    car = _cutout(data, row)
                     rng, variant = random.Random(f"{key}:{index}"), VARIANTS[split]
                     if background == "photo":
                         photo = pool[index % len(pool)]
@@ -332,6 +398,13 @@ def synthesize(
                     "seed": seed,
                     "variants": VARIANTS,
                     "sources": {split: len(rows) for split, rows in sources.items()},
+                    "bright": {
+                        "near_white": NEAR_WHITE,
+                        "share": list(BRIGHT_SHARE),
+                        "max_gain": MAX_GAIN,
+                        "knee": KNEE,
+                        "sources": {split: len(rows) for split, rows in light.items()},
+                    },
                     "photos": {split: len(rows) for split, rows in views.items()},
                     "counts": totals,
                     "file_sha256": {"items.json": _sha256(staged / "items.json")},

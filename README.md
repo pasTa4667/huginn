@@ -659,13 +659,18 @@ uv run huginn vehicles mask synthesize data/vehicles/mask/datasets/<dataset-id> 
 ```
 
 It puts the dataset's real cutouts (label source `real_alpha`) on six hard backgrounds:
-off-white gradients, yellow banners, baked-in checkerboards, plain white, studios and photos. The
+off-white gradients, yellow banners, baked-in checkerboards, plain white, studios and photos. Three
+more (`bright_white`, `bright_off_white` and `bright_studio`) show brightened cars. The
 car's pixels are moved but never scaled, so its alpha is the exact label.
 
 - **Studio:** a wall and a floor with a soft horizon, a light spot and darker corners. About a
   third have the car's own brightness.
 - **Photo:** the accepted views from above.
-- **JPEG:** half of the studio and photo composites are saved as JPEG (quality 70–95), as real
+- **Brightened cars:** more exposure until 20–35% of the body is near-white (every channel at 240 or
+  more), because real cars like that are rare and the mask gets holes there. Highlights are squeezed,
+  not clipped. Only light cars are used: those that need a gain of at most 1.4. Their studio always
+  has the car's own brightness.
+- **JPEG:** half of the studio, photo and brightened composites are saved as JPEG (quality 70–95), as real
   photos are. Labels are always PNG.
 - **Ground shadow:** every second composite gets one, solid black from tyre to tyre and fading
   outwards. It's never part of the label.
@@ -673,7 +678,7 @@ car's pixels are moved but never scaled, so its alpha is the exact label.
   fonts, patterns, shadow fades (`VARIANTS` in `mask_synthetic.py`) and places, except on plain
   white.
 - **Output:** `data/vehicles/mask/synthetic/<synthetic-id>/` with `items.json` (split,
-  background, source image, position, shadow), `images/`, `labels/`, `manifest.json` and
+  background, source image, position, shadow, exposure), `images/`, `labels/`, `manifest.json` and
   `sheets/<split>/<background>/`: the first 16 composites, each with its cutout on dark and on
   light. The same seed gives the same images and labels.
 
@@ -697,7 +702,8 @@ answers changes by a single bit.
   label get the same padded 224 frame. All of it is loaded into memory first (about 2 GB).
 - **Loss:** binary cross-entropy on the soft alpha plus 1 − soft IoU, per image.
 - **Settings:** AdamW, batches of 32, learning rate 0.002 falling to 0 along a cosine, seed 42.
-  The same seed gives the same decoder on the same machine and thread count.
+  The same seed gives the same start, order and mirroring. The weights can still differ in the
+  last digits from run to run, also with one thread, so two long runs may not end up identical.
 - **Selection:** the earliest epoch with the lowest loss on real validation images. The loss on
   validation composites is recorded next to it, but doesn't choose.
 - **Watching it:** every epoch prints a line with the training loss and, for real validation

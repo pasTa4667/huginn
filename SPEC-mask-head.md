@@ -56,7 +56,8 @@ Done when:
      mask. Many of these alphas include a ground shadow (Task 9).
    - They are also composited onto synthetic backgrounds: off-white gradients, yellow
      banners, baked-in checkerboards, some with a dark ground shadow that isn't part of the
-     label. Only the body is composited, so the harder
+     label. Some light cars are brightened until their panels are nearly as white as the
+     background (Task 14d). Only the body is composited, so the harder
      backgrounds get exact labels.
 3. **Train the decoder only.** It reads the encoder's maps at every scale (56×56 down to
    7×7) through skip connections, top-down as in FPN or U-Net. The model is selected on

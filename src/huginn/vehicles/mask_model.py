@@ -73,7 +73,7 @@ from .background_eval import (
     worst,
     write_sheets,
 )
-from .mask_data import SPLITS, UNFINISHED, _checked, _read, load_mask_dataset
+from .mask_data import SOLID_ALPHA, SPLITS, UNFINISHED, _checked, _read, load_mask_dataset
 from .mask_synthetic import load_composites
 from .source import _code_provenance, _publish, _safe_absolute, _sha256
 from .training import CLASS_ORDER, CONFIG, decide
@@ -357,7 +357,6 @@ MAX_P95_MS = 60.0
 GOAL_P95_MS = 30.0
 SHEET_IMAGES = 20  # worst images on dark/light sheets
 LATENCY_KEYS = (*STAGES, "total")
-SOLID_ALPHA = 250  # the label's solid body, windows included; soft edges are below
 LIGHT_PIXEL = 180  # darkest channel of a white or silver pixel; yellow is far below
 MISSING_LIMIT = 0.01  # an image that loses more of its body than this has a hole
 

@@ -973,9 +973,10 @@ def _add_mask_commands(vehicles) -> None:
         help="composite the dataset's real cutouts onto hard backgrounds, with exact labels",
         description=(
             "Backgrounds: off-white gradients, yellow banners, baked-in checkerboards, plain "
-            "white, studios and photos. Every second composite gets a ground shadow, which is "
-            "never part of the label. Each split uses only its own images and photos. The "
-            "dataset is never modified."
+            "white, studios and photos. Light cars are also brightened until their panels are "
+            "nearly as white as the background. Every second composite gets a ground shadow, "
+            "which is never part of the label. Each split uses only its own images and photos. "
+            "The dataset is never modified."
         ),
     )
     synthesize.add_argument("dataset", help="frozen mask dataset directory")
