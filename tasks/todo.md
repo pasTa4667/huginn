@@ -2165,6 +2165,22 @@ are too rare (Task 14c), and Felix agreed to brighten pasted cars.
 `datasets/20261228T174819.494972Z-4e45d3e0f1814733be37da2479d46c21`, 7,134 train and 1,250 validation
 images. Exactly the five are gone; every other row and mask is identical.
 
+**Status** (2026-12-28): code done (commit `38b7d35`), composites made. **Open: Felix approves the
+sheets** `checks/task14d/bright_white.jpg`, `bright_off_white.jpg` and `bright_studio.jpg`.
+- **Composites:** `synthetic/20261228T182850.466979Z-e286d0768fac43c5b0eada48708d48cb`, 4,500 train and
+  900 validation. 1,515 of the train ones are at least 20% near-white (40 of 3,000 before).
+- **Checked:** every label is exact, and no car or near-duplicate group is in both splits. The 600
+  validation composites of the six old backgrounds are byte for byte the same, so both runs can be
+  compared on them. In train, 2,703 of the 3,000 old ones changed: two of the
+  rejected images were pasted cars, so the draw is another one from the other 676.
+- **The studio is the easier one:** its wall has the brightness of the whole car, tyres and windows
+  included, so it's darker than the near-white panels. White and off-white are the hard cases.
+- **Tests:** 11 new cases, written first. 20 rules broken by hand, all caught.
+- **Found on the way: the same seed doesn't always give the same weights.** The last digits differ
+  from run to run, in the old code too, if an epoch ends with a small batch; also with one thread.
+  The cause isn't known. The README said otherwise and is corrected. For Task 14e it means that
+  part of a small difference between two runs can be chance.
+
 **Dependencies:** Task 14c. **Files:** `mask_model.py` or `mask_synthetic.py`, `cli.py`, tests,
 `README.md`. **Scope:** Small to medium
 
