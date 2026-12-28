@@ -2079,13 +2079,14 @@ order:
 
 **Acceptance criteria:**
 - [x] The three answers are recorded here, with sheets in `checks/task14c/`.
-- [ ] Decision for Task 14d:
+- [x] Decision for Task 14d: the data (Felix, 2026-12-28). The rules were:
   - wrong labels: Felix checks them, then they are rejected as in Task 12c, whatever else is done;
   - train images show light holes at least half as often as validation (1.0%): the loss;
   - clearly less often: more light vehicles in the data;
   - the fresh decoder still makes holes: stop and talk, because neither would help.
 
-**Result** (2026-12-27): **the rules point to the data.** Open: Felix checks five labels (below).
+**Result** (2026-12-27): **the rules point to the data.** Felix checked the five labels below on
+2026-12-28 and rejected all of them.
 Scripts, logs and sheets: `checks/task14c/`. Today's `w64e` on `onnx-cpu`; the validation numbers
 equal Task 14b's for every image.
 
@@ -2093,8 +2094,8 @@ equal Task 14b's for every image.
 vehicle or bitten out of its upper edge, and looked at the hits above 0.3–0.6% on sheets.
 Nearly all are windows, spokes, racks and antennas. In about 320 train labels the source's own
 transparency has see-through windows; the review guide allows windows either way.
-For Felix, all in train, `suspects.jpg`:
-- **I'd reject three:** 1 (`2b783f3d`, the front of a white box is cut out), 2 (`c1220c39`, a white
+All in train, `suspects.jpg`, all rejected by Felix:
+- **Clear:** 1 (`2b783f3d`, the front of a white box is cut out), 2 (`c1220c39`, a white
   van full of holes, already in the source) and 3 (`1faa2b64`, the whole car half transparent; also
   pasted into 2 composites).
 - **Doubtful:** 4 (`dae99dd4`, slightly transparent all over) and 5 (`14403408`, number plate cut out).
@@ -2128,7 +2129,8 @@ the body is as white as the background (every channel at 240 or more; white wind
 - **The composites barely have them:** 40 of 3,000 reach 20%, 16 of them on white or off-white.
 - **More composites alone won't fix that:** only 9 of the 678 train cars with a real alpha reach
   20%, so they would repeat the same few cars. Proposal for 14d: brighten pasted cars until their
-  panels are near-white. The labels stay exact, and every car can be used.
+  panels are near-white. The labels stay exact, and every car can be used. Accepted by Felix
+  (2026-12-28); Task 14d limits it to light cars.
 
 **Dependencies:** Task 14b. **Scope:** Small
 
@@ -2141,10 +2143,27 @@ what helped:
   about the car's own brightness.
 
 **Acceptance criteria:**
-- [ ] The choice and its reason are recorded here before the code is written.
+- [x] The choice and its reason are recorded here before the code is written.
 - [ ] Loss: with the extra weight at 0, it's today's loss exactly. Runs record the weight.
 - [ ] Data: the rules of Tasks 11 and 12d still hold (exact labels, same seed gives the same
       bytes, no car or place in both splits), and Felix approves the sheets.
+
+**Choice** (2026-12-28, before the code): **the data; the loss stays as it is.** Near-white panels
+are too rare (Task 14c), and Felix agreed to brighten pasted cars.
+- **Three more backgrounds for `mask synthesize`,** next to the six: brightened cars on plain white,
+  on off-white and in a studio of about the car's own brightness. 500 each for train and 100 for
+  validation, half with a shadow and half as JPEG. The six old ones stay as they are.
+- **Brightening is an exposure gain** that makes 20–35% of the body near-white (every channel at 240
+  or more). Highlights are squeezed, not clipped, so panels keep a trace of their shading.
+- **Only light cars:** those that need a gain of at most 1.4, 235 of 676 in train and 41 of 118 in
+  validation. Repainting dark or coloured cars isn't needed: today only 9 train cars are this white.
+- **Why these limits:** with them, brightened cars on white hide 10% of their outline (median), real
+  near-white cars 7%. Clipping hides 19%, and with stronger gains whole roofs disappear, so the
+  label would teach guessing. Scripts and sheets: `checks/task14d/`.
+
+**New dataset** without the five rejected labels:
+`datasets/20261228T174819.494972Z-4e45d3e0f1814733be37da2479d46c21`, 7,134 train and 1,250 validation
+images. Exactly the five are gone; every other row and mask is identical.
 
 **Dependencies:** Task 14c. **Files:** `mask_model.py` or `mask_synthetic.py`, `cli.py`, tests,
 `README.md`. **Scope:** Small to medium
