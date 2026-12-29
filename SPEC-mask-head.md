@@ -69,7 +69,8 @@ Done when:
    1. decode, flatten on white, and pad to 224 (the classifier's v1 preprocessing, from
       the same decode);
    2. one forward pass;
-   3. crop the padding off the mask and resize it to the source size;
+   3. fill holes in the vehicle (`fill_holes`: see-through areas that it encloses and that don't
+      look like the background), crop the padding off the mask and resize it to the source size;
    4. take the minimum with the original alpha;
    5. crop to the vehicle, shrink into the requested size (never enlarge), mirror it if the
       vehicle faces left, and encode as WebP with transparency.

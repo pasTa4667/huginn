@@ -764,7 +764,9 @@ frozen test set is never opened.
 - **Bars,** on the real validation images of the run's dataset only: IoU of 0.97 or more overall
   and 0.95 in every category and tag, at most 0.5% leakage beyond 3 px, p95 of at most 60 ms.
   The goal of 30 ms is reported, but missing it fails nothing.
-- **Holes:** how much of the vehicle's solid body is see-through, and how much of that is white or
+- **Filled holes:** see-through areas that the vehicle encloses are made solid, unless they look like
+  the background, as see-through windows do. The report counts those images as `filled`.
+- **Holes:** what is left of them: how much of the vehicle's solid body is see-through, and how much of that is white or
   silver. An image that loses more than 1% counts as a hole. Reported, not a bar.
 - **Composites:** the held-out ones are a group of their own, per background and with or without
   a ground shadow. They never count for the bars.

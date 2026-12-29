@@ -14,7 +14,7 @@ callable on numpy arrays, so PyTorch, ONNX Runtime and CoreML time the same work
 benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
 ``summary.md`` and worst-image sheets under a new id, atomically. A trained run is evaluated
 by ``mask_runtime.evaluate_run``, on any runtime. ``missing_body`` measures holes in the
-vehicle, which no bar covers: they are reported next to the bars.
+vehicle that ``fill_holes`` left, which no bar covers: they are reported next to the bars.
 
 ``train_mask`` trains one design's decoder on a frozen mask dataset and its composites, and
 publishes the epoch with the lowest loss on real validation images. ``load_mask_run`` is the
@@ -39,6 +39,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 from PIL import Image, ImageFilter, ImageOps
+from scipy import ndimage
 from torch import nn
 from torch.nn import functional
 from torchvision.transforms.functional import normalize, to_tensor
@@ -226,6 +227,41 @@ def mask_alpha(logits: np.ndarray, size: tuple[int, int]) -> Image.Image:
     return Image.fromarray(np.rint(resized * 255).clip(0, 255).astype(np.uint8))
 
 
+GAP_COLOUR = 32  # of 255 in the worst channel: closer to the background is a gap, not a hole
+HOLE_RIM = 2  # px in the 224 frame: how far a filled hole reaches over its soft edge
+_AROUND = np.ones((3, 3), dtype=bool)  # a pixel and its eight neighbours
+
+
+def fill_holes(logits: np.ndarray, x: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """The 224×224 mask logits with holes in the vehicle made solid; ``logits`` itself if
+    there are none.
+
+    A hole is a see-through area (alpha < 0.5) that the vehicle encloses and that mostly
+    differs from the background's median colour. An area that doesn't is a gap that shows the
+    background, such as a see-through window or the space between spokes, and stays open. The
+    colours come from ``x``, the (3, 224, 224) classifier input of a ``size`` source.
+    """
+    areas, count = ndimage.label(logits < 0, _AROUND)
+    border = np.concatenate([areas[0], areas[-1], areas[:, 0], areas[:, -1]])
+    enclosed = np.setdiff1d(np.arange(1, count + 1), border)
+    left, top, right, bottom = padding_box(size)
+    background = np.zeros_like(areas, dtype=bool)  # without the padding, which is always white
+    background[top:bottom, left:right] = np.isin(areas[top:bottom, left:right], border[border > 0])
+    if not enclosed.size or not background.any():
+        return logits
+    spec = CONFIG["preprocessing"]
+    mean, std = (np.float32(spec[key])[:, None, None] for key in ("mean", "std"))
+    rgb = x * std + mean
+    colour = np.median(rgb[:, background], axis=1)[:, None, None]
+    differs = np.abs(rgb - colour).max(axis=0) > GAP_COLOUR / 255
+    holes = np.isin(areas, enclosed[ndimage.mean(differs, areas, enclosed) > 0.5])
+    if not holes.any():
+        return logits
+    inside = ndimage.binary_erosion((logits >= 0) | holes, _AROUND, iterations=HOLE_RIM)
+    rim = ndimage.binary_dilation(holes, _AROUND, iterations=HOLE_RIM) & inside
+    return np.where(holes | rim, np.float32(20), logits)  # alpha 255
+
+
 def fit(image: Image.Image, width: int | None = None, height: int | None = None) -> Image.Image:
     """An RGBA cutout shrunk to fit ``width`` × ``height`` (None: no limit but WebP's own);
     never enlarged. Colours under alpha 0 come out black.
@@ -260,6 +296,7 @@ class Prediction:
     webp: bytes | None  # the cropped vehicle in the requested size, facing right if known
     # L, at the source size and never mirrored, after min with the original alpha; scored
     alpha: Image.Image
+    filled: bool  # whether ``fill_holes`` changed the mask
     times_ms: dict[str, float]  # per STAGES; they sum to total_ms
     total_ms: float
 
@@ -302,9 +339,9 @@ def predict(
     decides what to do with them.
 
     decode: one full decode (EXIF applied, RGBA); preprocess: the classifier's v1 input
-    from that decode; forward: the runtime call only; mask: decisions, alpha cropped from
-    the padding, resized to the source and ``min``-ed with the original alpha; encode:
-    crop to the visible alpha, shrink, mirror a vehicle labelled ``left``, and WebP.
+    from that decode; forward: the runtime call only; mask: decisions, holes filled, alpha
+    cropped from the padding, resized to the source and ``min``-ed with the original alpha;
+    encode: crop to the visible alpha, shrink, mirror a vehicle labelled ``left``, and WebP.
     """
     if any(side is not None and side < 1 for side in (width, height)):
         raise ValueError(f"the requested size must be at least 1 px: {width} × {height}")
@@ -316,7 +353,9 @@ def predict(
     orientation, usability, mask = forward(x, size)
     marks.append(clock())
     answers = _answers(orientation[0], usability[0], usability_threshold)
-    alpha = combine_alpha(mask_alpha(mask[0, 0], image.size), image)
+    logits = mask[0, 0]
+    solid = fill_holes(logits, x[0], image.size)
+    alpha = combine_alpha(mask_alpha(solid, image.size), image)
     marks.append(clock())
     try:
         output = fit(cutout(image, alpha), width, height)
@@ -328,7 +367,8 @@ def predict(
     marks.append(clock())
     steps = zip(STAGES, zip(marks, marks[1:], strict=False), strict=True)
     times = {stage: (end - start) * 1000 for stage, (start, end) in steps}
-    return Prediction(*answers, webp, alpha, times, (marks[-1] - marks[0]) * 1000)
+    filled = solid is not logits
+    return Prediction(*answers, webp, alpha, filled, times, (marks[-1] - marks[0]) * 1000)
 
 
 def torch_forward(model: VehicleModel, device: str = "cpu") -> Forward:
@@ -449,6 +489,7 @@ def evaluate_items(
             "edge_leakage": background_leakage(alpha, reference, band=EDGE_BAND),
             "missing": missing,
             "missing_light": missing_light,
+            "filled": result.filled,
             "empty": result.empty,
             "orientation": result.orientation["label"],
             "usability": result.usability["decision"],
@@ -467,13 +508,15 @@ def evaluate_items(
 
 def mask_summary(rows: list[dict]) -> dict:
     """``summarize``, the mean missing shares, and how many images have a hole: more than
-    ``MISSING_LIMIT`` of the body missing, on any pixels and on light ones alone."""
+    ``MISSING_LIMIT`` of the body missing, on any pixels and on light ones alone. ``filled``
+    counts the images that ``fill_holes`` changed."""
     return {
         **summarize(rows),
         "missing": _mean([row["missing"] for row in rows]),
         "missing_light": _mean([row["missing_light"] for row in rows]),
         "holes": sum(row["missing"] > MISSING_LIMIT for row in rows),
         "light_holes": sum(row["missing_light"] > MISSING_LIMIT for row in rows),
+        "filled": sum(row["filled"] for row in rows),
     }
 
 
@@ -565,14 +608,14 @@ def _quality_table(quality: dict) -> list[str]:
     ]
     return [
         "| group | count | IoU | leakage | edge leakage | MAE | missing | light | holes "
-        "| light holes |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| light holes | filled |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         *(
             f"| {name} | {value['count']} | {_number(value['iou'], '.4f')} "
             f"| {_number(value['leakage'], '.2%')} | {_number(value['edge_leakage'], '.2%')} "
             f"| {_number(value['mae'], '.4f')} | {_number(value['missing'], '.3%')} "
             f"| {_number(value['missing_light'], '.3%')} | {value['holes']} "
-            f"| {value['light_holes']} |"
+            f"| {value['light_holes']} | {value['filled']} |"
             for name, value in groups
         ),
     ]
@@ -603,7 +646,7 @@ def _summary(results: dict) -> str:
         "",
         "Missing: share of the vehicle's solid body that is see-through; light: the part of it on "
         f"white or silver pixels. Holes: images above {results['missing']['limit']:.0%}. Reported, "
-        "not a bar.",
+        "not a bar. Filled: images in which an enclosed hole was made solid.",
     ]
     if composites := results["composites"]:
         lines += [

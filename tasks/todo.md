@@ -2262,41 +2262,59 @@ sheets: `checks/task14e/`.
 
 **Dependencies:** Task 14d. **Scope:** Small, plus the training
 
-## Task 14f: Fill enclosed light holes
+## Task 14f: Fill enclosed holes
 
-**Description:** A rule after the forward pass, not training. A see-through area that the vehicle fully
-encloses becomes solid if most of it is light and opaque in the source. The quality round's rule was
-that such a step comes back to Felix first; it did on 2026-12-29. Not started.
-
-**Measured with a throwaway script** (`checks/task14e/fill3.py`, 1,249 validation images, PyTorch):
-
-| | light holes | with the rule | IoU | with the rule |
-|---|---:|---:|---:|---:|
-| old `w64e` | 12 | 5 | 0.98585 | 0.98598 |
-| new `w64e` | 7 | **2** | 0.98586 | 0.98598 |
-
-- **Leakage doesn't change.** With the new run, 23 images gain more than 0.001 IoU and 4 lose more
-  than that, 0.006 at most (`5d54f9f7`).
-- **Why only light and opaque areas:** filling every hole (`fill.py`) also closed real see-through
-  windows in 79 images, and IoU fell to 0.9842. Most are transparent in the source or show a yellow
-  banner.
-- **What's left:** `bf636a7a` (5.5%), whose hole is open to the background, and `456dec23` (1.3%).
-- **These numbers flatter the rule:** it was chosen on the same validation images.
+**Description:** A rule after the forward pass, not training: `mask_model.fill_holes`. A see-through
+area that the vehicle fully encloses becomes solid, unless it looks like the background. The quality
+round's rule was that such a step comes back to Felix first; he agreed on 2026-12-29.
 
 **Acceptance criteria:**
-- [ ] The rule is part of the timed path's mask step, so the budget, validation and the final test all
-      use it. Light means the same as in `missing_body`.
-- [ ] The report says how many images it changed. Every changed validation image is on a sheet, and
-      Felix approves them.
-- [ ] At most 6 validation images have a light hole, no category's IoU drops, and leakage doesn't rise.
-- [ ] Its time is reported on this Mac. Task 8g measures it on the x86 target.
-- [ ] Decided: SciPy as a direct dependency (today it only comes with scikit-learn) or our own
-      labelling. `vision` will need the same rule in Rust.
+- [x] The rule is part of the timed path's mask step, so the budget, validation and the final test all
+      use it.
+- [ ] The report says how many images it changed (`filled`). Every changed validation image is on a
+      sheet, and Felix approves them: `checks/task14f/filled-1.jpg` to `filled-6.jpg`, 60 images.
+- [x] At most 6 validation images have a light hole, no category's IoU drops, and leakage doesn't rise.
+- [x] Its time is reported on this Mac: 0.5 ms more on average, 1.1 ms at p95. Task 8g measures it on
+      the x86 target.
+- [x] Decided: SciPy becomes a direct dependency. scikit-learn installs it anyway. `vision` will need
+      the same rule in Rust; it's written down in `docs/vehicle-mask-export.md`.
+
+**Result** (2026-12-29, the CPU run, source size, PyTorch). Train images weren't used to choose the
+first version of the rule; the decoder was trained on them, so they have fewer holes:
+
+| | validation, before | after | train, before | after |
+|---|---:|---:|---:|---:|
+| images | 1,249 | | 7,121 | |
+| with a light hole | 7 | **4** | 18 | 17 |
+| with any hole | 15 | 10 | 45 | 41 |
+| IoU | 0.98586 | 0.98597 | 0.98688 | 0.98691 |
+| leakage | 0.263% | 0.263% | 0.213% | 0.213% |
+| filled | - | 60 | - | 245 |
+| IoU better / worse by more than 0.001 | - | 17 / 1 | - | 63 / 4 |
+
+- **The agreed rule was wrong: light isn't what tells a hole from a gap.** It filled "enclosed and
+  light" areas. On validation it left 2 light holes, but on train it hurt 33 images, by up to 0.061
+  IoU: white see-through windows, motorcycle wheels, open cars. On a white background a gap is light
+  too.
+- **What tells them apart is the background's colour.** A gap shows it exactly, a panel has some
+  shading. The limit of 32 (of 255) was chosen on train; at 16 the result is nearly the same.
+- **The price: a panel as white as the background stays open,** for example most of the hole in a white
+  Fiat's bonnet (`3e7bb02c`, 1.12% to 0.84%).
+- **It's a small, safe repair, not a cure.** The box truck (`577aa5e2`, 6.2% to 0%) and the Jimny
+  (`2cb70d4f`, 2.3% to 0.3%) are fixed. Of the four left, two are white windscreens (`74d9368a`,
+  `2b602a70`) and two are open to the background (`bf636a7a`, `456dec23`). On train only one of 18
+  goes away.
+- **The mask is filled in the 224 frame,** before the source's own alpha bounds it, so windows that are
+  transparent in the source stay so.
+
+Scripts, numbers and sheets: `checks/task14f/`. Tests: 13 new cases, written first, and five
+adjusted. 11 rules broken by hand: nine caught at once, the other two after two tests were made
+stricter.
 
 **Verification:** standard checks; then Task 14e's last criterion, the export and all ten runtimes.
 
-**Dependencies:** Task 14e. **Files:** `mask_model.py`, tests, `README.md`, `SPEC-mask-head.md`.
-**Scope:** Small
+**Dependencies:** Task 14e. **Files:** `mask_model.py`, tests, `README.md`, `SPEC-mask-head.md`,
+`docs/vehicle-mask-export.md`, `pyproject.toml`. **Scope:** Small
 
 ## Task 14g: Does training on the GPU give the same quality?
 

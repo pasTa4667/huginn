@@ -390,6 +390,103 @@ def test_original_alpha_bounds_the_mask_and_an_empty_mask_has_no_output():
     assert tuple(empty.times_ms) == model.STAGES
 
 
+def _car_with_an_opening(paint, background="white", box=(90, 90, 110, 110)):
+    """A 224×112 source whose mask has one see-through opening, painted in ``paint``. In the
+    224 frame there are 56 px of padding above and below it."""
+    image = Image.new("RGB", (224, 112), background)
+    image.paste("navy", (40, 20, 180, 90))
+    left, top, right, bottom = box
+    image.paste(paint, (left, top - 56, right, bottom - 56))
+    mask = np.full((1, 1, 224, 224), -6.0, dtype=np.float32)
+    mask[..., 76:146, 40:180] = 6.0
+    mask[..., top:bottom, left:right] = -2.0
+    return image, mask
+
+
+def _filled(image, mask):
+    result = model.predict(
+        _png(image), lambda x, size: (*_outputs()[:2], mask), usability_threshold=0.5
+    )
+    return result, np.asarray(result.alpha)
+
+
+@pytest.mark.parametrize("background", ["white", "gold"])
+@pytest.mark.parametrize("paint", ["silver", "black"])
+def test_a_hole_in_the_vehicle_is_filled(paint, background):
+    image, mask = _car_with_an_opening(paint, background)
+    mask[..., 88:112, 88:112] = np.minimum(mask[..., 88:112, 88:112], 1.0)  # a soft edge
+    result, alpha = _filled(image, mask)
+    assert result.filled and alpha[20:90, 40:180].min() >= 254
+    unchanged = np.asarray(model.mask_alpha(mask[0, 0], image.size)).copy()
+    unchanged[32:56, 88:112] = alpha[32:56, 88:112]  # the hole and 2 px around it
+    assert np.array_equal(alpha, unchanged)
+
+
+@pytest.mark.parametrize(
+    ("paint", "background"),
+    [("white", "white"), ("gold", "gold"), ((235, 235, 235), "white")],
+)
+def test_a_gap_that_shows_the_background_stays_open(paint, background):
+    result, alpha = _filled(*_car_with_an_opening(paint, background))
+    assert not result.filled and alpha[34:54, 90:110].max() < 128
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        (90, 60, 110, 110),  # through the roof
+        (170, 90, 200, 110),  # through the side
+    ],
+)
+def test_an_opening_that_reaches_the_background_stays_open(box):
+    image, mask = _car_with_an_opening("silver", box=box)
+    result, alpha = _filled(image, mask)
+    assert not result.filled
+    assert np.array_equal(alpha, np.asarray(model.mask_alpha(mask[0, 0], image.size)))
+
+
+def test_an_opening_may_reach_the_background_diagonally():
+    image, mask = _car_with_an_opening("silver", box=(90, 77, 110, 97))
+    mask[..., 76, 110] = -2.0  # touches the opening's corner and the background above
+    assert not _filled(image, mask)[0].filled
+
+
+def test_a_window_that_is_transparent_in_the_source_stays_transparent():
+    image, mask = _car_with_an_opening("silver")
+    image.putalpha(255)
+    image.paste((192, 192, 192, 0), (90, 34, 110, 54))
+    alpha = _filled(image, mask)[1]
+    assert alpha[34:54, 90:110].max() == 0 and alpha[20:30, 40:180].min() >= 254
+
+
+@pytest.mark.filterwarnings("error")  # numpy's, for the median of nothing
+def test_a_mask_without_any_background_is_left_alone():
+    image, mask = _car_with_an_opening("silver")
+    mask[..., 56:168, :] = 6.0  # the vehicle fills the source; only padding is left outside
+    mask[..., 90:110, 90:110] = -2.0
+    assert not _filled(image, mask)[0].filled
+
+
+def test_the_report_counts_the_filled_images(tmp_path):
+    scenes = [_car_with_an_opening(paint) for paint in ("silver", "white", "black")]
+    masks = iter([scenes[0][1], *(mask for _, mask in scenes)])  # one warm-up
+    label = Image.new("L", (224, 112), 0)
+    label.paste(255, (40, 20, 180, 90))
+    items = [model.Item(f"{i}.png", _png(image), label) for i, (image, _) in enumerate(scenes)]
+    evaluation = model.evaluate_items(
+        items,
+        lambda x, size: (*_outputs()[:2], next(masks)),
+        usability_threshold=0.5,
+        warmup=1,
+    )
+    assert [row["filled"] for row in evaluation.images] == [True, False, True]
+    path = model.publish_report(evaluation, output_root=tmp_path)
+    assert json.loads((path / "report.json").read_text())["quality"]["overall"]["filled"] == 2
+    summary = (path / "summary.md").read_text()
+    assert "| light holes | filled |" in summary
+    assert next(li for li in summary.splitlines() if li.startswith("| overall")).endswith(" 2 |")
+
+
 def test_torch_forward_runs_the_combined_model(heads):
     encoder, head = heads
     combined = model.VehicleModel(encoder, head, model.decoder("w16"))
@@ -487,6 +584,7 @@ def test_perfect_mask_scores_one_and_passes():
         "missing_light": None,
         "holes": 0,
         "light_holes": 0,
+        "filled": 0,
     }
     assert report["decision"]["passed"] and report["decision"]["failures"] == []
 
@@ -564,10 +662,16 @@ def _with_holes(widths, height=30):
     return forward
 
 
+@pytest.fixture
+def unfilled(monkeypatch):
+    """Leaves holes in the mask, so that a test can score them."""
+    monkeypatch.setattr(model, "fill_holes", lambda logits, x, size: logits)
+
+
 BODY_CORE = (200 - 8 - 6) * (80 - 6)  # the scenes' body without its 3 px edge
 
 
-def test_holes_are_counted_but_are_not_a_bar(tmp_path):
+def test_holes_are_counted_but_are_not_a_bar(tmp_path, unfilled):
     forward = _with_holes([0, 4, 5, 10, 2])  # 30 px high: 0%, 0.87%, 1.09%, 2.18%, 0.44%
     evaluation = model.evaluate_items(
         _items(), forward, usability_threshold=0.5, clock=_ticks(), warmup=0
@@ -610,7 +714,7 @@ def test_light_holes_are_counted_from_the_source_image():
     assert (overall["holes"], overall["light_holes"]) == (2, 1)
 
 
-def test_the_missing_sheets_show_the_largest_holes_only(monkeypatch):
+def test_the_missing_sheets_show_the_largest_holes_only(monkeypatch, unfilled):
     monkeypatch.setattr(model, "SHEET_IMAGES", 2)
     evaluation = model.evaluate_items(
         _items(), _with_holes([3, 9, 0, 6, 1]), usability_threshold=0.5, clock=_ticks(), warmup=0
@@ -618,7 +722,7 @@ def test_the_missing_sheets_show_the_largest_holes_only(monkeypatch):
     assert [row["name"] for row, _, _ in evaluation.missing] == ["scene-2.png", "scene-6.png"]
 
 
-def test_the_missing_sheets_get_their_own_images(tmp_path, monkeypatch):
+def test_the_missing_sheets_get_their_own_images(tmp_path, monkeypatch, unfilled):
     drawn = {}
 
     def spy(items, directory):
@@ -3937,7 +4041,7 @@ def test_composites_are_summarised_per_background_and_shadow():
     rows = [
         {"background": name, "shadow": shadow, "category": "other", "tags": [], "iou": value}
         | {"mae": 0.0, "leakage": 0.0, "edge_leakage": value / 10}
-        | {"missing": value / 20, "missing_light": 0.0}
+        | {"missing": value / 20, "missing_light": 0.0, "filled": name == "photo"}
         for (name, shadow), value in zip(KINDS, (0.1, 0.2, 0.3, 0.5, 0.9), strict=True)
     ]
     quality = model.composite_quality(rows)
@@ -3949,6 +4053,7 @@ def test_composites_are_summarised_per_background_and_shadow():
     assert quality["shadow"]["without"]["edge_leakage"] == pytest.approx(0.02)
     holes = {k: (v["holes"], v["light_holes"]) for k, v in quality["background"].items()}
     assert holes == {"photo": (1, 0), "studio": (2, 0)}  # 0.5%, 1% and 4.5%; 1.5% and 2.5%
+    assert [v["filled"] for v in quality["background"].values()] == [3, 0]
 
 
 def test_composites_never_count_for_the_bars(tmp_path):

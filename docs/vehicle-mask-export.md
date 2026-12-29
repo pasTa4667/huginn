@@ -25,8 +25,17 @@ The numbers are in `manifest.json` under `preprocessing`.
 - **Orientation:** softmax. The larger score wins if it reaches `thresholds.orientation`; otherwise,
   and for a tie, the answer is `unknown`.
 - **Usability:** sigmoid. The image is unusable if the last output reaches `thresholds.usability`.
-- **Mask:** sigmoid, crop the padding off, resize to the source (bilinear), and take the minimum
-  with the source's own alpha.
+- **Mask:** fill the holes, sigmoid, crop the padding off, resize to the source (bilinear), and take
+  the minimum with the source's own alpha.
+- **Filling holes** (`mask_model.fill_holes`), in the 224 frame. Areas are pixels with a negative
+  logit, joined across all eight neighbours.
+  - An area that doesn't touch the frame's border is enclosed. The others are background.
+  - The background's colour is the median of its pixels inside the padding, per channel. Without
+    such pixels nothing is filled.
+  - An enclosed area is a hole if more than half of its pixels differ from that colour by more than
+    32 of 255 in some channel. Otherwise it's a gap, such as a see-through window, and stays open.
+  - A hole gets alpha 1, and so do the pixels up to 2 px around it that are at least 3 px inside the
+    vehicle.
 
 ## Tensors in `model.safetensors`
 
