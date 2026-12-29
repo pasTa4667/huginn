@@ -129,7 +129,7 @@ final test, once ─────────────────────
 | 2. Labels | 4–5 | the first teacher session has run |
 | 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: designs and runtime chosen (done 2026-12-24) |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
-| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14g | C: one run and its runtime selected; what speed work comes before the test |
+| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14h | C: one run and its runtime selected; what speed work comes before the test |
 | 6. Latency of the trained model, final test | 8g, 15 | D: the test has run once; outcome recorded |
 
 ## Working agreement per task
@@ -161,7 +161,6 @@ final test, once ─────────────────────
 | A forgotten VM keeps costing (~$11 a day) | Med | It deletes itself after 3 hours; $5 alert; a check for leftovers after `destroy` |
 | The AWS key leaks | Med | Only in 1Password; narrow policy; deactivated between uses |
 | Laptop timing noise | Med | Isolated processes, warm-up, mains power with other apps closed. Two budget runs; a third if they differ by more than 10% |
-| f16 changes decisions near a threshold | Low | Agreement with PyTorch is measured on validation; disagreements are listed with their scores |
 
 ## Open Questions
 

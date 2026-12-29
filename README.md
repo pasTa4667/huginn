@@ -751,8 +751,8 @@ uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/
 It scores a trained run on one runtime, through the same timed path as the latency budget. The
 frozen test set is never opened.
 
-- **Runtimes:** `onnx-cpu`, which suits production, and `torch-cpu`, the reference. The name is always required, because quality counts on the runtime that
-  will be deployed.
+- **Runtimes:** `onnx-cpu`, which suits production, and `torch-cpu`, the reference. The name is
+  always required, because quality counts on the runtime that will be deployed.
 - **Bars,** on the real validation images of the run's dataset only: IoU of 0.97 or more overall
   and 0.95 in every category and tag, at most 0.5% leakage beyond 3 px, p95 of at most 60 ms.
   The goal of 30 ms is reported, but missing it fails nothing.

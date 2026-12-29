@@ -2387,9 +2387,38 @@ photos, which leak slightly more on the GPU.
 
 **Dependencies:** Task 14e. Doesn't block Checkpoint C. **Scope:** Small
 
+## Task 14h: Remove Core ML
+
+**Description:** Production is x86, so the code for Core ML goes, with everything that was only there
+to handle ten runtimes (Felix, 2026-12-29). `onnx-cpu` and `torch-cpu` stay.
+
+**Acceptance criteria:**
+- [x] No code, test or dependency for Core ML is left. The results of finished tasks stay.
+- [x] The exports don't change: `model.onnx` and `model.safetensors` of the new `w64e`, converted
+      again, are byte for byte the published ones.
+- [x] No unused code is left behind.
+
+**Done** (2026-12-29):
+- **Removed:** the Core ML exports and the seven Core ML runtimes, `torch-mps` as a runtime, the f16
+  tolerance, `mask teacher-check` and `mask teacher --runtime`, and `coremltools` with the two
+  packages only it needed.
+- **Training on the Mac's GPU stays** (`mask train --device mps`); it's PyTorch, not Core ML.
+- **An export now needs ONNX Runtime.** Before, a missing runtime was only listed. With one runtime
+  left, that would publish an unchecked `model.onnx`.
+- **Old teacher runs** still load, and their settings keep the `runtime` entry.
+- **Unused code:** searched with `vulture` and `ruff`. Two unused constants from before are gone too
+  (`LATENCY_KEYS`, `LAYER4`). What the search still lists is used by frameworks, migrations or by hand.
+- **Checked on real data:** the export on 1,249 images and a budget run with `w64e` on both runtimes.
+
+Tests: the budget's cases for failing, hanging and crashing pairs used Core ML names and now go by
+design. 14 rules broken by hand: 13 caught. The other, `model.eval()` before the ONNX export, changes
+nothing, because the exporter uses batch norm's eval behaviour anyway; it stays, as PyTorch recommends.
+
+**Dependencies:** Task 14e. **Scope:** Small
+
 ### Checkpoint C: Selection
 
-Waits for Tasks 14b–14f.
+Tasks 14b–14h are done.
 
 - [ ] Validation reports reviewed for every trained design.
 - [ ] One run and its runtime selected, its exports verified, and the choice recorded
