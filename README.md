@@ -540,12 +540,6 @@ dHash near-duplicate of it; test-split images are kept but marked `train_exclude
 Everything runs on this machine.
 
 ```sh
-# Before the first session: CPU vs ONNX Runtime's CoreML EP on 20 seeded images.
-# Use --runtime coreml only if every IoU >= 0.99 and it is 2x faster.
-uv run --group background huginn vehicles mask teacher-check \
-  data/vehicles/sources/<snapshot-id> \
-  --exclude data/vehicles/background/eval-sets/<frozen-id> \
-  --usability-run data/vehicles/usability/runs/<run-id> --threads 8
 # First session: a new run, stopped after 6 hours.
 uv run --group background huginn vehicles mask teacher data/vehicles/sources/<snapshot-id> \
   --exclude data/vehicles/background/eval-sets/<frozen-id> \
@@ -731,8 +725,9 @@ uv run --group background huginn vehicles mask export data/vehicles/mask/runs/<r
 
 It writes a trained run in the forms other software can run, and checks each one against PyTorch.
 
-- **Files:** `model.safetensors` for `vision`, `model.onnx`, and `model-f32.mlpackage` and
-  `model-f16.mlpackage` for CoreML. Each holds the encoder, both existing heads and the decoder.
+- **Files:** `model.safetensors` for `vision` and `model.onnx` for ONNX Runtime. Each holds the
+  encoder, both existing heads and the decoder. The command still writes two Core ML files
+  (`.mlpackage`) as well; they aren't needed, because production is x86.
   [Inputs, outputs and tensor names](docs/vehicle-mask-export.md).
 - **safetensors:** our own writer. Batch norm is folded into the convolutions, so whoever runs the
   file needs no batch norm.
@@ -746,7 +741,7 @@ It writes a trained run in the forms other software can run, and checks each one
 - **Output:** `data/vehicles/mask/models/<id>/` with the files, `manifest.json` (run, thresholds,
   checksums, the full comparison) and `summary.md`. If something doesn't match, it's published
   all the same, `parity.passed` is false and the exit code is 1.
-- Runtimes that this machine doesn't have (CoreML on Linux) are listed as unavailable. Smoke runs
+- Runtimes that this machine doesn't have are listed as unavailable. Smoke runs
   are refused.
 
 ## Vehicle mask head: evaluation on validation
@@ -759,8 +754,9 @@ uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/
 It scores a trained run on one runtime, through the same timed path as the latency budget. The
 frozen test set is never opened.
 
-- **Runtimes:** the ten of the latency budget below. The name is always required, because quality
-  counts on the runtime and precision that will be deployed.
+- **Runtimes:** evaluate on `onnx-cpu`, which suits production, and on `torch-cpu`, the reference.
+  The others aren't needed. The name is always required, because quality counts on the runtime that
+  will be deployed.
 - **Bars,** on the real validation images of the run's dataset only: IoU of 0.97 or more overall
   and 0.95 in every category and tag, at most 0.5% leakage beyond 3 px, p95 of at most 60 ms.
   The goal of 30 ms is reported, but missing it fails nothing.
@@ -772,8 +768,7 @@ frozen test set is never opened.
   a ground shadow. They never count for the bars.
 - **Next to PyTorch:** every orientation or usability decision that changes on this runtime is
   listed with its scores, as in the export. It doesn't count for the bars either.
-- **Isolation:** a fresh process with torch and ONNX Runtime limited to `--threads`. CoreML has
-  no thread setting.
+- **Isolation:** a fresh process with torch and ONNX Runtime limited to `--threads`.
 - **Latency** only decides on the x86 target. Any other CPU gets a warning in the report.
 - **Output:** `data/vehicles/mask/reports/<id>/` with `report.json` (every image's scores and stage
   times), `summary.md`, the 20 worst images in `sheets/` and `sheets-composites/`, and the 20 with
@@ -790,16 +785,15 @@ never opened and nothing is scored.
 uv run --group background huginn vehicles mask budget \
   data/vehicles/background/eval-sets/<frozen-id> \
   --usability-run data/vehicles/usability/runs/<run-id> --threads 1,4,8 \
-  [--size 400] [--designs w16 w32e …] [--runtimes torch-cpu onnx-cpu …]
+  --runtimes torch-cpu onnx-cpu [--size 400] [--designs w16 w32e …]
 ```
 
-- **Runtimes:** `torch-cpu`, `torch-mps`, `onnx-cpu`, `onnx-coreml` and
-  `coreml-{all,cpu-gpu,cpu}-{f32,f16}`; all ten by default. Missing ones (CoreML and MPS
-  on Linux) are recorded as unavailable. Exports are cached in
+- **Runtimes:** `torch-cpu` and `onnx-cpu` are the two that count. Always name them: without
+  `--runtimes` the command also measures the Mac-only ones, which aren't needed. Exports are cached in
   `data/vehicles/mask/exports/<key>/`, so only the first run converts.
 - **Isolation:** each design × runtime × thread count runs in a fresh spawned process
-  with torch's intra- and inter-op threads and ONNX Runtime's limited to the count;
-  CoreML has no thread setting, only compute units. 3 warm-up images, then one timed
+  with torch's intra- and inter-op threads and ONNX Runtime's limited to the count.
+  3 warm-up images, then one timed
   call per image. A pair that fails, crashes or gives no result within `--timeout`
   (900 s) is recorded and the rest still run.
 - **Output:** the finished image, as the CDN will cache it: a WebP with transparency

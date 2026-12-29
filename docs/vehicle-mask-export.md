@@ -1,8 +1,9 @@
 # The exported vehicle model
 
-`huginn vehicles mask export` writes a trained run in three forms. All of them take the same
-inputs and give the same outputs. This page describes them, and the names in the safetensors file
-for anyone who runs the model without PyTorch, such as `vision`.
+`huginn vehicles mask export` writes a trained run as safetensors, for `vision`, and as ONNX,
+for ONNX Runtime. Both take the same inputs and give the same outputs. It still writes two Core ML
+files too, which aren't needed: production is x86. This page describes the inputs and outputs, and
+the names in the safetensors file for anyone who runs the model without PyTorch, such as `vision`.
 
 ## Inputs and outputs
 
@@ -11,7 +12,7 @@ One image at a time, in NCHW order.
 | | name | shape | type | content |
 |---|---|---|---|---|
 | in | `x` | 1×3×224×224 | f32 | RGB, prepared as below |
-| in | `size` | 1×2 | i64 (CoreML: i32) | width and height of the source image, after EXIF rotation |
+| in | `size` | 1×2 | i64 | width and height of the source image, after EXIF rotation |
 | out | `orientation` | 1×2 | f32 | logits, in the order of `class_order` |
 | out | `usability` | 1×6 | f32 | logits, in the order of `usability_outputs` |
 | out | `mask` | 1×1×224×224 | f32 | logits of the vehicle's alpha |

@@ -33,8 +33,8 @@ Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
   - warm, batch 1, p95 over the frozen background evaluation set (140 images);
   - **the number that counts:** x86 production-like CPU (Zen 4, see Decision 3), CPU
     only, 4 threads, in a linux/amd64 container. 1 and 8 threads are reported too;
-  - the M3 Pro, on any compute unit including CoreML and the Neural Engine, is reported
-    for comparison only.
+  - the M3 Pro only gives a first estimate, with the same runtimes. Core ML and the Neural
+    Engine aren't measured (Decision 4).
 
   Each stage is reported separately: decode, preprocess, model, mask post-processing
   and encode.
@@ -53,8 +53,8 @@ Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
 ## Decisions
 
 1. **Anything that makes it faster is allowed.** That includes libraries, whole runtimes
-   (ONNX Runtime, CoreML), the GPU and the Neural Engine. The fastest option goes to
-   production.
+   such as ONNX Runtime, and the GPU, but not Core ML (Decision 4). The fastest option goes
+   to production.
 2. **Bigger components get one implementation of our own.** Examples are safetensors
    loading, GPU kernels and embeddings. We write the fast design directly, not a ladder
    from slowest to fastest as with matmul, and measure it against the library it would
@@ -73,6 +73,10 @@ Definitions (confirmed 2026-12-18; output changed from PNG to WebP 2026-12-22):
 
    Whether the service runs on the Swarm isn't decided. That doesn't change the target
    CPU.
+4. **No Core ML** (Felix, 2026-12-29). It only runs on Apple hardware, and production is x86. So
+   no new exports, measurements, checks or acceptance criteria for it. Two runtimes count:
+   `onnx-cpu`, which suits production, and `torch-cpu`, the reference. Training on the Mac's GPU
+   uses PyTorch's MPS, which isn't Core ML, and stays. Older results with Core ML stay as a record.
 4. **The model may be specialised for the task.** Options include a shared encoder, the
    input size, the decoder design, distillation and quantisation, as long as the quality
    bars hold.

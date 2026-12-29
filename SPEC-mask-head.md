@@ -43,8 +43,8 @@ Done when:
    - **The number that counts:** PyTorch CPU and ONNX Runtime CPU in a linux/amd64
      container on our hosted Zen 4 VM, at 1 and 4 threads, and at 8 if the VM has 8
      vCPUs (decided 2026-12-22).
-   - **For comparison, on the M3 Pro:** PyTorch CPU and MPS; ONNX Runtime on the CPU and
-     with the CoreML EP; CoreML directly, on all compute units, CPU + GPU, and CPU only.
+   - **On the M3 Pro:** the same two runtimes, as a first estimate. Core ML was compared too, and
+     was dropped on 2026-12-29 (Resolved question 14).
 
    Only designs within the 60 ms bar on the x86 target get trained. If several pass the
    quality bars, the fastest of them wins.
@@ -76,10 +76,9 @@ Done when:
       vehicle faces left, and encode as WebP with transparency.
 
    Quality is scored on the alpha of step 4, at the source size and never mirrored.
-5. **Export** the selected model three ways, each checked against PyTorch:
+5. **Export** the selected model two ways, each checked against PyTorch:
    - safetensors, for `vision`;
-   - ONNX, for ONNX Runtime;
-   - an `.mlpackage`, for CoreML.
+   - ONNX, for ONNX Runtime.
 
 ## Decisions
 
@@ -120,9 +119,9 @@ Done when:
    - Re-parameterised decoder blocks (train with extra branches, merge them into one conv
      for inference) only if the budget is tight.
    - int8 and other speed work belong to `vision`.
-9. **Dependencies:** `coremltools` (BSD-3-Clause) and `onnxscript` (MIT, for the
-   `torch.export`-based ONNX exporter) join the optional `background` group, next to
-   `onnx` and `onnxruntime`. Nothing new in the main install. New code uses no
+9. **Dependencies:** `onnxscript` (MIT, for the `torch.export`-based ONNX exporter) joins the
+   optional `background` group, next to `onnx` and `onnxruntime`. `coremltools` is still in it,
+   but isn't needed any more (Resolved question 14). Nothing new in the main install. New code uses no
    deprecated APIs. Safetensors files
    are written by a small writer of our own; the `safetensors` package, already
    installed with `transformers`, checks them in tests.
@@ -130,7 +129,7 @@ Done when:
 ## Commands
 
 ```sh
-uv sync --group background                    # onnx, onnxruntime, rembg, coremltools
+uv sync --group background                    # onnx, onnxruntime, rembg
 
 # Labels: eligibility and the teacher, once; resumable
 uv run --group background huginn vehicles mask teacher data/vehicles/sources/<snapshot-id> \
@@ -138,7 +137,7 @@ uv run --group background huginn vehicles mask teacher data/vehicles/sources/<sn
   --usability-run data/vehicles/usability/runs/<run-id> --threads 8
 # A. latency budget: untrained designs × runtimes, per stage (images only, no scoring)
 uv run --group background huginn vehicles mask budget \
-  data/vehicles/background/eval-sets/<frozen-id> --threads 4
+  data/vehicles/background/eval-sets/<frozen-id> --threads 4 --runtimes torch-cpu onnx-cpu
 # B. checks, splits and review pool → review → freeze → composites
 uv run huginn vehicles mask prepare data/vehicles/mask/teacher/<teacher-id>
 uv run huginn vehicles mask freeze data/vehicles/mask/labeling/<batch-id> --approve-review
@@ -149,10 +148,10 @@ uv run huginn vehicles mask train data/vehicles/mask/datasets/<dataset-id> \
   --usability-run data/vehicles/usability/runs/<run-id> --design <name> --approve-checkpoint-b
 uv run --group background huginn vehicles mask export data/vehicles/mask/runs/<run-id>
 uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
-  --runtime <runtime> --threads 4
+  --runtime onnx-cpu --threads 4                # and torch-cpu, the reference
 # Final test, once, after separate approval
 uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
-  --split test --runtime <runtime> --approve-checkpoint-c --approve-final-test
+  --split test --runtime onnx-cpu --approve-checkpoint-c --approve-final-test
 
 uv run pytest tests/test_vehicle_mask.py
 uv run ruff check . && uv run ruff format --check .
@@ -163,7 +162,7 @@ uv run ruff check . && uv run ruff format --check .
 ```
 src/huginn/vehicles/
 ├── mask_model.py      designs, combined model, timed path, scoring and reports, training
-├── mask_runtime.py    exports (safetensors, ONNX, CoreML), runtime sessions, evaluation,
+├── mask_runtime.py    exports (safetensors, ONNX), runtime sessions, evaluation,
 │                      budget
 ├── mask_data.py       eligibility, teacher run, checks, splits, review pool, freeze
 └── mask_synthetic.py  composites of real-alpha cutouts on hard backgrounds
@@ -258,8 +257,8 @@ class VehicleModel(nn.Module):
    off-the-shelf runtime on the x86 target CPU, at 4 threads. 200 px is reported too.
    Each stage is reported separately, and the M3 Pro numbers sit alongside. The report also
    says whether the goal of 30 ms is reached; missing it isn't a failure.
-6. **Exports.** The safetensors, ONNX and CoreML exports match PyTorch within tolerance,
-   and orientation and usability decisions agree on validation.
+6. **Exports.** The safetensors and ONNX exports match PyTorch within tolerance, and
+   orientation and usability decisions agree on validation.
 
 ## Risks
 
@@ -284,7 +283,7 @@ class VehicleModel(nn.Module):
 2. **The frozen set** is a once-only test.
 3. **Shadows:** body only. Shadows are a follow-up.
 4. **Teacher review:** 200 sampled masks plus everything the checks flag.
-5. **`coremltools`** joins the optional `background` group.
+5. **`coremltools`** joined the optional `background` group (replaced by 14).
 6. **Target CPU:** x86 Zen 4 (EPYC 9554), CPU only, 4 threads. The M3 Pro is for
    comparison only.
 7. **Independent of `ac-mono`:** nothing is added to `ac-mono` or
@@ -321,3 +320,6 @@ class VehicleModel(nn.Module):
     and anything faster is welcome. The separate 15 ms goal is dropped. Quality still comes
     first. No design is ruled out: with ONNX Runtime at 4 threads all six measured 39–45 ms on
     the VM, with the larger PNG output (Task 8d).
+14. **No Core ML** (Felix, 2026-12-29). It only runs on Apple hardware, and production is x86. Exports,
+    evaluations and the budget count on `onnx-cpu` and `torch-cpu` only. Training on the Mac's GPU
+    uses PyTorch's MPS and isn't affected.

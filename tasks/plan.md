@@ -37,7 +37,10 @@ final test, once ─────────────────────
 - **One timed path.** The budget, validation and the test all call the same function,
   so a latency number means the same thing everywhere. It returns per-stage times:
   decode, preprocess, forward, mask, encode. The forward step is a pluggable callable;
-  PyTorch, ONNX Runtime and CoreML each provide one.
+  PyTorch and ONNX Runtime each provide one.
+- **Two runtimes count: `onnx-cpu` and `torch-cpu`** (Felix, 2026-12-29). The first suits the x86
+  production server, the second is the reference. "Every runtime" in an open task means these two.
+  Core ML only runs on Apple hardware, so it gets no new exports, measurements or criteria.
 - **We render the finished image** (decided 2026-12-22, Task 8f): the timed path ends with a
   WebP in the requested size that the CDN can cache as it is. PHP only passes it on. The
   whole job counts, not our share of it.
@@ -76,16 +79,15 @@ final test, once ─────────────────────
   they don't look like the background.
 - **Measurement** follows the `u2net-aspect` benchmark:
   - each (design, runtime) pair runs in a fresh spawned process with explicit thread
-    limits: torch threads, ONNX Runtime intra- and inter-op threads, CoreML compute
-    units;
+    limits: torch threads, ONNX Runtime intra- and inter-op threads;
   - 3 warm-up images, then one timed call per image.
 - **Two machines.**
   - The x86 target (Zen 4, CPU only, 4 threads) decides latency. It is measured in a
     linux/amd64 container of this repository, started by hand on our hosted Zen 4 VM,
     a cloud instance from the same EPYC generation (for example AWS c7a or m7a). The VM
     runs only while we measure. Only the frozen set's 140 images and the exports go there.
-  - The M3 Pro is the development machine. It scores quality, and its numbers, CoreML
-    included, are for comparison.
+  - The M3 Pro is the development machine. It scores quality, and its latency is
+    only a first estimate.
   - Nothing goes into `ac-mono` or `ac-mono-environment`.
 - **The VM as code** (`infra/mask-budget/`, Tasks 8b–8d). More than one short run needs;
   chosen to learn the tools.
@@ -111,7 +113,6 @@ final test, once ─────────────────────
 - **Exports:**
   - ONNX via `torch.onnx.export(..., dynamo=True)`, the `torch.export`-based exporter
     (`onnxscript`); no deprecated APIs;
-  - CoreML via `coremltools`, as an ML program in f32 and f16;
   - safetensors via a small writer of our own (an 8-byte header length, a JSON header,
     raw little-endian data). Batch norm is folded in, so `vision` needs no batch-norm
     op. The `safetensors` package reads the file back in tests.
@@ -150,8 +151,7 @@ final test, once ─────────────────────
 | Photo and studio backgrounds leak, and the final test has more of them than validation | High: about 41% risk of missing the leakage bar (rough) | Tasks 12b–12e (proposed): check that the decoder can learn them, correct wrong labels, add such composites, train again |
 | White panels turn see-through, and no bar catches it | High: visible in dark mode, on 12 of 1,250 validation images | Tasks 14b–14e: measured, more near-white cars in the data, trained again: 7 images. Task 14f fills enclosed holes that differ from the background: 4 images. Reported in the final test, not a bar |
 | Pasted cars look different from real photos | Med: better composites, but no better real images | Real photo and studio images decide in Task 12e, composites only support |
-| The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
-| CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
+| The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside |
 | No design reaches the 30 ms goal | Med: happened (Task 8d, best 39 ms) | It doesn't block training: the bar is 60 ms. Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f). The trained model is measured in 8g, then faster parts and `vision` |
 | Speed work after the once-only test changes the mask | High: the test result would no longer apply | Checkpoint C decides which speed work comes before the test |
 | What PHP needs from us changes before integrating | Med | Size, mirroring and format are parameters of one function; agree on the open points below before integrating |

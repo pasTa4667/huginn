@@ -47,8 +47,8 @@ PyTorch eager, CPU, 4 threads, Apple M3 Pro:
 | 320×320 | 18.5 ms | 39.6 ms |
 | 256×448 | 18.4 ms | 44.2 ms |
 
-The decoder adds about 0.1M parameters (11.2M → 11.3M total). ONNX Runtime or
-CoreML export should make it faster still. These are timing numbers only; mask
+The decoder adds about 0.1M parameters (11.2M → 11.3M total). An ONNX Runtime
+export should make it faster still. These are timing numbers only; mask
 quality is unproven until the decoder is trained.
 
 ### Baseline to beat

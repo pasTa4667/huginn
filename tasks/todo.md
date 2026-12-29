@@ -12,6 +12,9 @@ uv run ruff check . && uv run ruff format --check .
 
 Tasks 5–8 and 13–15 need the optional group: `uv sync --group background`.
 
+**Two runtimes count: `onnx-cpu` and `torch-cpu`** (Felix, 2026-12-29). Production is x86, so Core ML
+isn't needed: don't add it to new tasks, checks or criteria. Finished tasks below keep their results.
+
 **Every task ends** with a commit (`feat(vehicles): mask …` / `docs(vehicles): …`), a
 short summary of what changed and why, and a **stop for review**.
 
@@ -2215,9 +2218,11 @@ training losses can't be compared if the loss changed.
       Otherwise today's stays.
 - [x] The goal: at most 6 images with a light hole. If it's missed: stop and talk before another
       round. **Missed by one (7);** talked about on 2026-12-29, see below.
-- [ ] A new run is exported and evaluated as in Tasks 13 and 14, and passes on every runtime.
+- [x] A new run is exported and evaluated as in Tasks 13 and 14, and passes on `torch-cpu` and
+      `onnx-cpu`. It said "every runtime"; changed by Felix on 2026-12-29, because production is x86.
       **Exported** (2026-12-29): `models/20261229T185844.368235Z-4ae8c361df0a467abc53429569e4f169`; all
-      nine runtimes match PyTorch within tolerance, no decision changes. The evaluation is still open.
+      nine runtimes match PyTorch within tolerance, no decision changes. **Evaluated** (2026-12-29),
+      see below.
 
 **Limits:** 12 images are few, so a small change can be chance. Only a clear drop counts as proof
 that the fix works, and the sheets matter as much as the count.
@@ -2260,6 +2265,21 @@ sheets: `checks/task14e/`.
 - **Slightly worse:** ground shadows on white; the worst is a Hertz van (`b83fcf15`, 5.1% to 9.7%).
 - **No second round with the loss.** Filling the holes after the forward pass does more and needs no
   training (Task 14f).
+
+**Evaluated with the filled holes** (2026-12-29): **passes every bar on both runtimes.** 1,249 real
+images, 4 threads, on the Mac on battery, so the times aren't official. Reports:
+`reports/20261229T195553.572998Z-367f6e77e1df45a794df4e84044a61db` (`torch-cpu`) and
+`reports/20261229T195817.355885Z-b7d4f5b8a16744418a7478ce964ada4a` (`onnx-cpu`):
+
+| runtime | IoU | IoU, `other` | leakage | light holes | any hole | filled | p50 / p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `torch-cpu` | 0.9860 | 0.9767 | 0.26% | 4 | 10 | 60 | 19.7 / 29.2 |
+| `onnx-cpu` | 0.9860 | 0.9767 | 0.26% | 4 | 10 | 60 | 21.8 / 32.0 |
+
+- **No decision changes,** and no image's IoU changes by more than 0.00001 between the two.
+- **Composites:** IoU 0.976, leakage 0.23%. Photos stay the weakest: 0.960 and 1.01%.
+- **Checked** (`checks/task14e/check.py`): both reports use the exported model, and none of the 1,249
+  images is in the frozen set.
 
 **Dependencies:** Task 14d. **Scope:** Small, plus the training
 
@@ -2314,7 +2334,7 @@ Scripts, numbers and sheets: `checks/task14f/`. Tests: 13 new cases, written fir
 adjusted. 11 rules broken by hand: nine caught at once, the other two after two tests were made
 stricter.
 
-**Verification:** standard checks; then Task 14e's last criterion, the export and all ten runtimes.
+**Verification:** standard checks; then Task 14e's last criterion, the export and the evaluation.
 
 **Dependencies:** Task 14e. **Files:** `mask_model.py`, tests, `README.md`, `SPEC-mask-head.md`,
 `docs/vehicle-mask-export.md`, `pyproject.toml`. **Scope:** Small
