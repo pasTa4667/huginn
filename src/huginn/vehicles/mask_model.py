@@ -8,7 +8,7 @@ both existing heads stay in eval mode without gradients, even in ``train()``.
 
 ``predict`` is the one timed path from encoded bytes to the answers and the finished WebP,
 shared by the latency budget, validation and the test. Its forward step is a pluggable
-callable on numpy arrays, so PyTorch, ONNX Runtime and CoreML time the same work.
+callable on numpy arrays, so PyTorch and ONNX Runtime time the same work.
 
 ``evaluate_items`` scores that path against reference alphas with the background
 benchmark's metrics, groups and bars; ``publish_report`` writes ``report.json``,
@@ -396,7 +396,6 @@ def torch_forward(model: VehicleModel, device: str = "cpu") -> Forward:
 MAX_P95_MS = 60.0
 GOAL_P95_MS = 30.0
 SHEET_IMAGES = 20  # worst images on dark/light sheets
-LATENCY_KEYS = (*STAGES, "total")
 LIGHT_PIXEL = 180  # darkest channel of a white or silver pixel; yellow is far below
 MISSING_LIMIT = 0.01  # an image that loses more of its body than this has a hole
 

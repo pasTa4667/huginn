@@ -26,7 +26,6 @@ huginn = "huginn.cli:main"
 
 [dependency-groups]
 background = [
-    "coremltools>=9.0",
     "onnx>=1.23.2",
     "onnxscript>=0.7.2",
     "rembg[cpu]==2.0.88",

@@ -1,9 +1,9 @@
 # The exported vehicle model
 
 `huginn vehicles mask export` writes a trained run as safetensors, for `vision`, and as ONNX,
-for ONNX Runtime. Both take the same inputs and give the same outputs. It still writes two Core ML
-files too, which aren't needed: production is x86. This page describes the inputs and outputs, and
-the names in the safetensors file for anyone who runs the model without PyTorch, such as `vision`.
+for ONNX Runtime. Both take the same inputs and give the same outputs. This page describes
+them, and the names in the safetensors file for anyone who runs the model without PyTorch, such as
+`vision`.
 
 ## Inputs and outputs
 

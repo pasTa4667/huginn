@@ -1131,7 +1131,7 @@ def _teach(inputs, remover=None, **kwargs):
 
     snapshot, frozen, run, _, root = inputs
     if "resume" not in kwargs:
-        kwargs = {"threads": 2, "runtime": "cpu", **kwargs}
+        kwargs = {"threads": 2, **kwargs}
         args = (snapshot, frozen, run)
     else:
         args = ()
@@ -1220,7 +1220,7 @@ def test_an_unfinished_run_is_never_taken_for_a_finished_one(teacher_inputs):
     manifest, labels, eligibility = mask_data.load_teacher_run(result.path)
     assert manifest["kind"] == "mask-teacher" and len(labels) == 5
     assert manifest["counts"] == eligibility["counts"]
-    assert manifest["teacher_sha256"] == "stub-sha" and manifest["runtime"] == "cpu"
+    assert manifest["teacher_sha256"] == "stub-sha"
     with pytest.raises(ValueError, match="already finished"):
         _teach(teacher_inputs, resume=first.teacher_id)
     (result.path / "masks" / labels[0]["mask"]).write_bytes(b"edited")
@@ -1228,14 +1228,10 @@ def test_an_unfinished_run_is_never_taken_for_a_finished_one(teacher_inputs):
         mask_data.load_teacher_run(result.path)
 
 
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [({"threads": 4}, "threads"), ({"runtime": "coreml"}, "runtime")],
-)
-def test_a_resume_with_different_settings_is_refused(teacher_inputs, change, message):
+def test_a_resume_with_different_settings_is_refused(teacher_inputs):
     first = _teach(teacher_inputs, limit=1)
-    with pytest.raises(ValueError, match=message):
-        _teach(teacher_inputs, resume=first.teacher_id, **change)
+    with pytest.raises(ValueError, match="threads"):
+        _teach(teacher_inputs, resume=first.teacher_id, threads=4)
     assert _teach(teacher_inputs, resume=first.teacher_id, threads=2).finished
 
 
@@ -1306,50 +1302,6 @@ def test_a_run_in_use_by_another_session_is_refused(teacher_inputs):
     with mask_data._locked(first.path):
         with pytest.raises(ValueError, match="in use"):
             _teach(teacher_inputs, resume=first.teacher_id)
-
-
-def test_unknown_runtime_is_refused():
-    from huginn.vehicles import background
-
-    with pytest.raises(ValueError, match="runtime"):
-        background.providers("gpu")
-    assert background.providers("coreml")[-1] == "CPUExecutionProvider"
-
-
-@pytest.mark.parametrize(
-    ("ious", "cpu", "coreml", "use"),
-    [
-        ([1.0, 0.99], 4.0, 2.0, True),
-        ([1.0, 0.989], 4.0, 1.0, False),  # one mask too far from the CPU's
-        ([1.0, 1.0], 4.0, 2.01, False),  # not 2x faster
-    ],
-)
-def test_coreml_is_used_only_if_every_mask_matches_and_it_is_twice_as_fast(ious, cpu, coreml, use):
-    from huginn.vehicles import mask_data
-
-    assert mask_data.runtime_decision(ious, cpu, coreml)["use_coreml"] is use
-
-
-def test_runtime_check_compares_the_same_images_on_both_runtimes(teacher_inputs):
-    from huginn.vehicles import mask_data
-
-    snapshot, frozen, run, _, _ = teacher_inputs
-    seen = {"cpu": [], "coreml": []}
-
-    def factory(*, threads, runtime):
-        def remover(image):
-            seen[runtime].append(hashlib.sha256(image.tobytes()).hexdigest())
-            mask = _stub_mask(image)
-            return mask if runtime == "cpu" else mask.point(lambda v: 255 - v)
-
-        return remover
-
-    check = mask_data.compare_runtimes(snapshot, frozen, run, threads=2, count=3, factory=factory)
-    assert seen["cpu"] == seen["coreml"] and len(seen["cpu"]) == 4  # one warm-up, three timed
-    assert len(check["images"]) == 3 and check["eligible"] == 5
-    assert check["decision"]["use_coreml"] is False
-    assert check["decision"]["min_iou"] < 0.99
-    assert set(check["projection_hours"]) == {"cpu", "coreml"}
 
 
 def test_keep_awake_holds_caffeinate_for_this_process_only(monkeypatch):
@@ -3531,43 +3483,51 @@ def _parity_inputs():
     ]
 
 
-@pytest.mark.parametrize("name", list(mask_runtime.RUNTIMES))
-def test_every_runtime_matches_pytorch_within_its_tolerance(exported, name):
+@pytest.mark.parametrize("name", mask_runtime.RUNTIMES)
+def test_every_runtime_matches_pytorch_within_the_tolerance(exported, name):
     if reason := mask_runtime.unavailable(name):
         pytest.skip(reason)
     vehicle, cache = exported
     forward = mask_runtime.session(vehicle, name, threads=2, cache_root=cache)
-    reference = model.torch_forward(vehicle)
-    precision = mask_runtime.RUNTIMES[name].precision
+    reference = model.torch_forward(copy.deepcopy(vehicle))
     usability = []
     for x, size in _parity_inputs():
         expected, actual = reference(x, size), forward(x, size)
         assert len(actual) == 3
         for got, want in zip(actual, expected, strict=True):
             assert got.shape == want.shape and got.dtype == np.float32
-            assert mask_runtime.within_tolerance(got, want, precision)
+            assert mask_runtime.within_tolerance(got, want)
+            assert name != "torch-cpu" or np.array_equal(got, want)
         usability.append(actual[1])
     assert np.abs(usability[0] - usability[1]).max() > 0.01  # the size input is not baked in
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+def test_pytorch_gives_the_same_answers_on_the_gpu(exported):
+    """Training scores its epochs there."""
+    vehicle, _ = exported
+    for x, size in _parity_inputs():
+        actual = model.torch_forward(vehicle, "mps")(x, size)
+        for got, want in zip(actual, model.torch_forward(vehicle)(x, size), strict=True):
+            assert got.shape == want.shape and mask_runtime.within_tolerance(got, want)
+
+
 @pytest.mark.parametrize(
-    ("logits", "precision", "allowed"),
+    ("logits", "allowed"),
     [
-        ([0.1, -0.2], "f32", 1e-4),
-        ([3.0, -10.0], "f32", 1e-4),  # fixed up to a largest magnitude of 10
-        ([3.0, -20.0], "f32", 2e-4),  # above it 1e-5 of the largest, whatever its sign
-        ([50.0, -20.0], "f32", 5e-4),
-        ([0.1, -0.2], "f16", 0.05),  # fixed up to 1, then 5%
-        ([10.0, -20.0], "f16", 1.0),
+        ([0.1, -0.2], 1e-4),
+        ([3.0, -10.0], 1e-4),  # fixed up to a largest magnitude of 10
+        ([3.0, -20.0], 2e-4),  # above it 1e-5 of the largest, whatever its sign
+        ([50.0, -20.0], 5e-4),
     ],
 )
-def test_tolerances_grow_with_the_largest_logit(logits, precision, allowed):
+def test_the_tolerance_grows_with_the_largest_logit(logits, allowed):
     expected = np.array(logits)
-    assert mask_runtime.tolerance(expected, precision) == pytest.approx(allowed)
+    assert mask_runtime.tolerance(expected) == pytest.approx(allowed)
     for sign in (1, -1):
         off = np.array([sign * allowed, 0.0])  # one logit is enough
-        assert mask_runtime.within_tolerance(expected + 0.95 * off, expected, precision)
-        assert not mask_runtime.within_tolerance(expected + 1.05 * off, expected, precision)
+        assert mask_runtime.within_tolerance(expected + 0.95 * off, expected)
+        assert not mask_runtime.within_tolerance(expected + 1.05 * off, expected)
 
 
 def test_each_output_has_its_own_tolerance():
@@ -3577,24 +3537,20 @@ def test_each_output_has_its_own_tolerance():
     assert not _compared(confident, moved)["within_tolerance"]
 
 
-def test_the_rule_in_the_reports_names_both_tolerances():
-    rule = mask_runtime.PARITY_RULE
-    assert "f32 1e-05 of the largest magnitude (at least 10)" in rule
-    assert "f16 5% of the largest magnitude (at least 1)" in rule
+def test_the_rule_in_the_reports_names_the_tolerance():
+    assert ": 1e-05 of the largest magnitude (at least 10)" in mask_runtime.PARITY_RULE
 
 
-@pytest.mark.parametrize("name", ["onnx-cpu", "coreml-cpu-f32"])
-def test_a_model_in_train_mode_is_exported_as_in_eval(exported, tmp_path, name):
-    if reason := mask_runtime.unavailable(name):
-        pytest.skip(reason)
+def test_a_model_in_train_mode_is_exported_as_in_eval(exported, tmp_path):
+    pytest.importorskip("onnxscript")
     vehicle, _ = exported
     with torch.no_grad():
         vehicle.mask.smooth[1].running_mean.add_(0.5)  # train-mode batch norm would ignore it
     try:
-        forward = mask_runtime.session(vehicle.train(), name, threads=1, cache_root=tmp_path)
+        forward = mask_runtime.session(vehicle.train(), "onnx-cpu", threads=1, cache_root=tmp_path)
         x, size = _parity_inputs()[0]
         for got, want in zip(forward(x, size), model.torch_forward(vehicle)(x, size), strict=True):
-            assert mask_runtime.within_tolerance(got, want, "f32")
+            assert mask_runtime.within_tolerance(got, want)
     finally:
         with torch.no_grad():
             vehicle.mask.smooth[1].running_mean.sub_(0.5)
@@ -3658,51 +3614,29 @@ def test_exporting_raises_no_deprecation_warnings(name, tmp_path):
         warnings.simplefilter("error", DeprecationWarning)
         warnings.simplefilter("error", FutureWarning)
         mask_runtime.export(vehicle, "onnx", cache_root=tmp_path)
-        if name == "w16e" and not mask_runtime.unavailable("coreml-cpu-f32"):
-            mask_runtime.export(vehicle, "coreml-f32", cache_root=tmp_path)
-
-
-def test_a_deprecated_call_of_ours_during_coreml_conversion_still_shows(
-    exported, monkeypatch, tmp_path
-):
-    coremltools = pytest.importorskip("coremltools")
-
-    def convert(*args, **kwargs):
-        warnings.warn("ours", DeprecationWarning, stacklevel=1)
-        raise AssertionError("the warning was swallowed")
-
-    monkeypatch.setattr(coremltools, "convert", convert)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        with pytest.raises(DeprecationWarning, match="ours"):
-            mask_runtime.export(exported[0], "coreml-f32", cache_root=tmp_path)
 
 
 def test_unavailable_runtimes_are_reported_and_never_run(exported, monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="unknown mask runtime"):
         mask_runtime.session(exported[0], "tensorrt", threads=1, cache_root=tmp_path)
-    monkeypatch.setattr(mask_runtime.sys, "platform", "linux")
-    coreml = [name for name, spec in mask_runtime.RUNTIMES.items() if spec.units]
-    assert len(coreml) == 7
-    assert all(mask_runtime.unavailable(name) == "CoreML runs only on macOS" for name in coreml)
-    with pytest.raises(RuntimeError, match="coreml-all-f32 is unavailable"):
-        mask_runtime.session(exported[0], "coreml-all-f32", threads=1, cache_root=tmp_path)
-    assert not tmp_path.exists() or not any(tmp_path.iterdir())
 
     def missing(module):
         raise RuntimeError(f"{module} is missing; install the optional group")
 
     monkeypatch.setattr(mask_runtime, "_require", missing)
-    assert "onnxruntime is missing" in mask_runtime.unavailable("onnx-cpu")
+    assert mask_runtime.unavailable("torch-cpu") is None
+    with pytest.raises(RuntimeError, match="onnx-cpu is unavailable: onnxruntime is missing"):
+        mask_runtime.session(exported[0], "onnx-cpu", threads=1, cache_root=tmp_path)
+    assert not any(tmp_path.iterdir())
 
 
 def test_runtimes_need_only_the_optional_group():
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert not any(d.startswith("coremltools") for d in project["project"]["dependencies"])
-    assert any(d.startswith("coremltools") for d in project["dependency-groups"]["background"])
+    assert not any(d.startswith("onnx") for d in project["project"]["dependencies"])
+    assert any(d.startswith("onnxscript") for d in project["dependency-groups"]["background"])
     code = (
         "import sys, huginn.vehicles.mask_runtime; "
-        "print(sorted(m for m in ('onnx', 'onnxruntime', 'coremltools') if m in sys.modules))"
+        "print(sorted(m for m in ('onnx', 'onnxruntime') if m in sys.modules))"
     )
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
@@ -3743,7 +3677,7 @@ def test_folding_removes_every_batch_norm_and_keeps_the_answers(trained_like):
     for x, size in _parity_inputs():
         expected = model.torch_forward(trained_like)(x, size)
         for got, want in zip(model.torch_forward(folded)(x, size), expected, strict=True):
-            assert mask_runtime.within_tolerance(got, want, "f32")
+            assert mask_runtime.within_tolerance(got, want)
 
 
 def test_the_official_reader_loads_our_safetensors_with_identical_tensors(trained_like, tmp_path):
@@ -3777,9 +3711,9 @@ def _logits(orientation=(3.0, 0.0), unusable=-3.0, mask=0.0):
     )
 
 
-def _compared(expected, actual, precision="f32", threshold=0.7):
+def _compared(expected, actual, threshold=0.7):
     items = [("car.jpg", np.zeros((1, 3, 224, 224), np.float32), np.array([[300, 200]]))]
-    forwards = {"stub": (precision, lambda x, size: actual)}
+    forwards = {"stub": lambda x, size: actual}
     (check,) = mask_runtime.compare(
         items, lambda x, size: expected, forwards, usability_threshold=threshold
     )
@@ -3809,13 +3743,12 @@ CONFIDENT = math.log(0.6 / 0.4)  # the logit difference at the orientation thres
 
 
 @pytest.mark.parametrize(
-    ("head", "expected", "actual", "precision", "decisions", "allowed"),
+    ("head", "expected", "actual", "decisions", "allowed"),
     [
         (
             "usability",
             {"unusable": UNUSABLE - 4e-5},
             {"unusable": UNUSABLE + 4e-5},
-            "f32",
             ("usable", "unusable"),
             True,
         ),
@@ -3823,7 +3756,6 @@ CONFIDENT = math.log(0.6 / 0.4)  # the logit difference at the orientation thres
             "usability",
             {"unusable": UNUSABLE - 1.5e-4},  # one logit decides, so not twice the tolerance
             {"unusable": UNUSABLE + 4e-5},
-            "f32",
             ("usable", "unusable"),
             False,
         ),
@@ -3831,23 +3763,13 @@ CONFIDENT = math.log(0.6 / 0.4)  # the logit difference at the orientation thres
             "usability",
             {"unusable": UNUSABLE - 3e-4},
             {"unusable": UNUSABLE + 4e-5},
-            "f32",
             ("usable", "unusable"),
             False,
-        ),
-        (
-            "usability",
-            {"unusable": UNUSABLE - 0.04},
-            {"unusable": UNUSABLE + 0.001},
-            "f16",
-            ("usable", "unusable"),
-            True,
         ),
         (
             "orientation",
             {"orientation": (0.0, CONFIDENT + 1.5e-4)},  # each logit may move by 1e-4
             {"orientation": (0.0, CONFIDENT - 4e-5)},
-            "f32",
             (training.CLASS_ORDER[1], "unknown"),
             True,
         ),
@@ -3855,16 +3777,15 @@ CONFIDENT = math.log(0.6 / 0.4)  # the logit difference at the orientation thres
             "orientation",
             {"orientation": (CONFIDENT + 3e-4, 0.0)},
             {"orientation": (CONFIDENT - 4e-5, 0.0)},
-            "f32",
             (training.CLASS_ORDER[0], "unknown"),
             False,
         ),
     ],
 )
 def test_a_changed_decision_is_allowed_only_within_tolerance_of_its_threshold(
-    head, expected, actual, precision, decisions, allowed
+    head, expected, actual, decisions, allowed
 ):
-    check = _compared(_logits(**expected), _logits(**actual), precision)
+    check = _compared(_logits(**expected), _logits(**actual))
     (found,) = check["disagreements"]
     assert (found["name"], found["head"], found["allowed"]) == ("car.jpg", head, allowed)
     assert (found["expected"]["decision"], found["actual"]["decision"]) == decisions
@@ -3879,38 +3800,21 @@ def test_nonfinite_logits_fail_the_comparison():
         _compared(_logits(), _logits(mask=float("nan")))
 
 
-@pytest.fixture
-def one_runtime(monkeypatch):
-    """Only ONNX Runtime on the CPU, and no CoreML conversion: enough for the bundle's rules."""
-    pytest.importorskip("onnxscript")
-    pytest.importorskip("coremltools")
-    monkeypatch.setattr(mask_runtime, "RUNTIMES", {"onnx-cpu": mask_runtime.RUNTIMES["onnx-cpu"]})
-
-    def package(model_, target, precision):
-        (target / "Data").mkdir(parents=True)
-        (target / "Data/weights.bin").write_text(precision)
-
-    monkeypatch.setattr(mask_runtime, "_export_coreml", package)
-
-
 def _export_run(run, tmp_path, **kwargs):
     roots = {"output_root": tmp_path / "models", "cache_root": tmp_path / "cache"}
     bundle = mask_runtime.export_run(run, **{**roots, **kwargs})
     return bundle, _strict_json(bundle / "manifest.json")
 
 
-def test_a_trained_run_is_exported_in_every_form_and_checked_on_every_runtime(
-    training_inputs, tmp_path
-):
+def test_a_trained_run_is_exported_in_both_forms_and_checked(training_inputs, tmp_path):
     pytest.importorskip("onnxscript")
-    pytest.importorskip("coremltools")
     run, _, trained = _train(training_inputs, tmp_path, epochs=1)
     before = {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()}
     lines = []
     bundle, manifest = _export_run(run, tmp_path, log=lines.append)
     assert {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()} == before
 
-    models = {"model.safetensors", "model.onnx", "model-f32.mlpackage", "model-f16.mlpackage"}
+    models = {"model.safetensors", "model.onnx"}
     assert {path.name for path in bundle.iterdir()} == models | {"manifest.json", "summary.md"}
     assert list(bundle.parent.iterdir()) == [bundle]  # no staging directory left behind
     assert manifest["kind"] == "mask-export" and manifest["export_id"] == bundle.name
@@ -3920,8 +3824,7 @@ def test_a_trained_run_is_exported_in_every_form_and_checked_on_every_runtime(
     assert manifest["thresholds"] == {"orientation": 0.6, "usability": 0.7}
     assert manifest["class_order"] == list(training.CLASS_ORDER)
     assert set(manifest["files"]) == models
-    hashed = {str(p.relative_to(bundle)) for p in bundle.rglob("*") if p.is_file()}
-    assert set(manifest["file_sha256"]) == hashed - {"manifest.json", "summary.md"}
+    assert set(manifest["file_sha256"]) == models
     assert all(_sha(bundle / name) == sha for name, sha in manifest["file_sha256"].items())
     _, vehicle, _ = model.load_mask_run(run)
     assert manifest["model_sha256"] == mask_runtime.model_sha256(vehicle)
@@ -3929,23 +3832,17 @@ def test_a_trained_run_is_exported_in_every_form_and_checked_on_every_runtime(
     examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
     images = sum(row["split"] == "validation" for row in examples)
     parity = manifest["parity"]
-    exported = [name for name, spec in mask_runtime.RUNTIMES.items() if spec.export]
-    assert [check["runtime"] for check in parity["checks"]] == ["safetensors", *exported]
-    for check in parity["checks"]:
-        if check["status"] == "ok":
-            assert check["images"] == images > 0 and check["passed"]
-            assert check["file"] in models
-        else:
-            assert check["error"] == mask_runtime.unavailable(check["runtime"])
+    checked = [(check["runtime"], check["file"]) for check in parity["checks"]]
+    assert checked == [("safetensors", "model.safetensors"), ("onnx-cpu", "model.onnx")]
+    assert all(check["images"] == images > 0 and check["passed"] for check in parity["checks"])
     assert parity["passed"] is True
     assert sum("safetensors" in line for line in lines) == 1
     summary = (bundle / "summary.md").read_text()
-    assert all(f"| {name} |" in summary for name in ("safetensors", *exported))
+    assert all(f"| {name} | `{file}` | {images} |" in summary for name, file in checked)
 
 
-def test_the_checked_safetensors_weights_come_from_the_file(
-    training_inputs, one_runtime, tmp_path, monkeypatch
-):
+def test_the_checked_safetensors_weights_come_from_the_file(training_inputs, tmp_path, monkeypatch):
+    pytest.importorskip("onnxscript")
     run, _, _ = _train(training_inputs, tmp_path, epochs=1)
     real = mask_runtime.write_safetensors
 
@@ -3960,19 +3857,7 @@ def test_the_checked_safetensors_weights_come_from_the_file(
     assert manifest["parity"]["passed"] is False
 
 
-def test_runtimes_missing_here_are_listed_but_do_not_fail_the_export(
-    training_inputs, one_runtime, tmp_path, monkeypatch
-):
-    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
-    monkeypatch.setattr(mask_runtime, "unavailable", lambda name: "not on this machine")
-    bundle, manifest = _export_run(run, tmp_path)
-    _, onnx = manifest["parity"]["checks"]
-    assert (onnx["status"], onnx["error"]) == ("unavailable", "not on this machine")
-    assert manifest["parity"]["passed"] is True  # the safetensors were checked
-    assert "not on this machine" in (bundle / "summary.md").read_text()
-
-
-def test_smoke_runs_and_changed_datasets_are_never_exported(training_inputs, one_runtime, tmp_path):
+def test_smoke_runs_and_changed_datasets_are_never_exported(training_inputs, tmp_path):
     smoke, _, _ = _train(training_inputs, tmp_path, smoke_steps=2)
     with pytest.raises(ValueError, match="smoke run"):
         _export_run(smoke, tmp_path)
@@ -3984,7 +3869,8 @@ def test_smoke_runs_and_changed_datasets_are_never_exported(training_inputs, one
     assert not (tmp_path / "models").exists()
 
 
-def test_a_failed_export_publishes_nothing(training_inputs, one_runtime, tmp_path, monkeypatch):
+def test_a_failed_export_publishes_nothing(training_inputs, tmp_path, monkeypatch):
+    pytest.importorskip("onnxscript")
     run, _, _ = _train(training_inputs, tmp_path, epochs=1)
 
     def broken(*args, **kwargs):
@@ -3997,8 +3883,9 @@ def test_a_failed_export_publishes_nothing(training_inputs, one_runtime, tmp_pat
 
 
 def test_export_command_reports_the_bundle_and_fails_on_a_mismatch(
-    training_inputs, one_runtime, tmp_path, monkeypatch, capsys
+    training_inputs, tmp_path, monkeypatch, capsys
 ):
+    pytest.importorskip("onnxscript")
     from huginn.cli import main
 
     run, _, _ = _train(training_inputs, tmp_path, epochs=1)
@@ -4008,7 +3895,7 @@ def test_export_command_reports_the_bundle_and_fails_on_a_mismatch(
     assert main(command) == 0
     (first,) = root.iterdir()
     assert f"mask export: {first}" in capsys.readouterr().out
-    assert len(list((tmp_path / "cache").iterdir())) == 4  # not the default cache
+    assert len(list((tmp_path / "cache").iterdir())) == 2  # not the default cache
 
     real = mask_runtime.onnx_forward
 
@@ -4086,7 +3973,6 @@ def _evaluate_run(run, tmp_path, name="torch-cpu", **kwargs):
 
 def test_a_trained_run_is_evaluated_on_every_runtime(training_inputs, tmp_path):
     pytest.importorskip("onnxscript")
-    pytest.importorskip("coremltools")
     run, _, trained = _train(training_inputs, tmp_path, epochs=1)
     before = {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()}
     examples = json.loads((training_inputs["dataset"] / "examples.json").read_text())
@@ -4095,8 +3981,6 @@ def test_a_trained_run_is_evaluated_on_every_runtime(training_inputs, tmp_path):
     held_out = [item for item in items if item["split"] == "validation"]
     ious = {}
     for name in mask_runtime.RUNTIMES:
-        if mask_runtime.unavailable(name):
-            continue
         path, report = _evaluate_run(run, tmp_path, name)
         context = report["context"]
         assert (context["runtime"], context["threads"], context["split"]) == (name, 2, "validation")
@@ -4118,7 +4002,7 @@ def test_a_trained_run_is_evaluated_on_every_runtime(training_inputs, tmp_path):
             assert agreement["reference"] == "torch-cpu" and agreement["passed"]
             assert agreement["max_abs"]["mask"] > 0  # PyTorch itself didn't run in its place
             assert "changed decisions" in (path / "summary.md").read_text()
-    assert {"torch-cpu", "onnx-cpu"} <= set(ious)
+    assert set(ious) == {"torch-cpu", "onnx-cpu"}
     assert any((tmp_path / "cache").iterdir())  # not the default cache
     assert all(value == pytest.approx(ious["torch-cpu"], abs=0.01) for value in ious.values())
     assert {name: _tree(path) for name, path in {**training_inputs, "run": run}.items()} == before
@@ -4245,33 +4129,6 @@ def test_evaluate_command_reports_the_verdict(training_inputs, tmp_path, monkeyp
 # --- latency budget --------------------------------------------------------------------
 
 
-def test_runtimes_include_pytorch_cpu_and_mps_without_an_export():
-    assert tuple(mask_runtime.RUNTIMES)[:2] == ("torch-cpu", "torch-mps")
-    assert len(mask_runtime.RUNTIMES) == 10
-    assert [s.export for s in mask_runtime.RUNTIMES.values()][:3] == [None, None, "onnx"]
-    assert mask_runtime.unavailable("torch-cpu") is None
-    if not torch.backends.mps.is_available():
-        assert "MPS" in mask_runtime.unavailable("torch-mps")
-
-
-@pytest.mark.parametrize("name", ["torch-cpu", "torch-mps"])
-def test_pytorch_runtimes_run_the_combined_model(exported, name):
-    if reason := mask_runtime.unavailable(name):
-        pytest.skip(reason)
-    vehicle, cache = exported
-    forward = mask_runtime.session(vehicle, name, threads=1, cache_root=cache)
-    for x, size in _parity_inputs():
-        expected = model.torch_forward(copy.deepcopy(vehicle))(x, size)
-        actual = forward(x, size)
-        for got, want in zip(actual, expected, strict=True):
-            assert isinstance(got, np.ndarray) and got.shape == want.shape
-            if name == "torch-cpu":
-                assert np.array_equal(got, want)
-            else:
-                assert mask_runtime.within_tolerance(got, want, "f32")
-    assert not any(cache.glob("*/model.pt"))  # nothing exported for PyTorch
-
-
 def _frozen_images(root: Path, count=5) -> Path:
     """A frozen set with images and a manifest only: no references on disk at all."""
     frozen = root / "frozen-set"
@@ -4295,21 +4152,26 @@ def _frozen_images(root: Path, count=5) -> Path:
 
 
 class _StubRuntimes:
-    """Budget runtimes by name: one fails to convert, one hangs, one crashes, one is
-    missing here; every other one segments the input by colour."""
+    """Budget pairs by design: one fails to convert, one hangs, one crashes; every other one
+    segments the input by colour."""
 
     def unavailable(self, name):
-        return "stub: not on this machine" if name == "coreml-cpu-gpu-f32" else None
+        return None
 
     def __call__(self, design, name, threads):
-        if name == "onnx-coreml":  # and which torch limits the process had
+        if design == "w16e":  # and which torch limits the process had
             limits = torch.get_num_threads(), torch.get_num_interop_threads()
             raise RuntimeError(f"conversion failed with torch threads {limits}")
-        if name == "coreml-all-f16":
+        if design == "w64":
             time.sleep(60)
-        if name == "coreml-cpu-f16":
+        if design == "w64e":
             os._exit(3)
         return _segmenting(False)
+
+
+class _WithoutOnnx(_StubRuntimes):
+    def unavailable(self, name):
+        return "stub: not on this machine" if name == "onnx-cpu" else None
 
 
 def _budget(tmp_path, **kwargs):
@@ -4497,33 +4359,28 @@ def test_the_budget_verifies_the_images_it_times(tmp_path):
     assert not (tmp_path / "budget").exists() or not any((tmp_path / "budget").iterdir())
 
 
-def test_failing_runtimes_are_recorded_and_the_others_still_run(tmp_path):
-    runtimes = [
-        "onnx-coreml",
-        "coreml-all-f16",
-        "coreml-cpu-f16",
-        "coreml-cpu-gpu-f32",
-        "torch-cpu",
-    ]
+def test_failing_pairs_are_recorded_and_the_others_still_run(tmp_path):
     destination = mask_runtime.budget(
         _frozen_images(tmp_path),
-        _StubRuntimes(),
-        designs=["w16"],
-        runtimes=runtimes,
+        _WithoutOnnx(),
+        designs=["w16e", "w64", "w64e", "w16"],
+        runtimes=["torch-cpu", "onnx-cpu"],
         threads=[2],
         usability_threshold=0.5,
         output_root=tmp_path / "budget",
         timeout=8,
     )
     report = _strict_json(destination / "report.json")
-    failed, hung, crashed, missing, ok = report["runs"]
+    failed, hung, crashed, ok = report["runs"][::2]
     assert failed["status"] == "failed"
     assert failed["error"] == "RuntimeError: conversion failed with torch threads (2, 2)"
     assert hung["status"] == "failed" and "no result after 8 s" in hung["error"]
     assert crashed["status"] == "failed" and "exited with code 3" in crashed["error"]
-    assert missing["status"] == "unavailable" and missing["error"] == "stub: not on this machine"
+    for missing in report["runs"][1::2]:
+        assert missing["runtime"] == "onnx-cpu" and missing["status"] == "unavailable"
+        assert missing["error"] == "stub: not on this machine"
     assert ok["status"] == "ok" and ok["isolated"] is True
-    assert ok["thread_limits"] == {"torch": 2, "onnxruntime": None, "coreml_units": None}
+    assert ok["thread_limits"] == {"torch": 2, "onnxruntime": None}
     assert ok["peak_rss_bytes"] > 10_000_000 and ok["setup_s"] > 0
     for row in ok["images"]:  # timed in the child with the real clock
         assert sum(row["times_ms"].values()) == pytest.approx(row["total_ms"], abs=1e-6)
@@ -4532,16 +4389,8 @@ def test_failing_runtimes_are_recorded_and_the_others_still_run(tmp_path):
 
 
 def test_thread_limits_follow_the_runtime():
-    assert mask_runtime.thread_limits("onnx-coreml", 4) == {
-        "torch": 4,
-        "onnxruntime": 4,
-        "coreml_units": "ALL",
-    }
-    assert mask_runtime.thread_limits("coreml-cpu-f32", 1) == {
-        "torch": 1,
-        "onnxruntime": None,
-        "coreml_units": "CPU_ONLY",
-    }
+    assert mask_runtime.thread_limits("onnx-cpu", 4) == {"torch": 4, "onnxruntime": 4}
+    assert mask_runtime.thread_limits("torch-cpu", 1) == {"torch": 1, "onnxruntime": None}
 
 
 def test_budget_command_passes_designs_runtimes_and_threads(tmp_path, monkeypatch, capsys):
@@ -4582,6 +4431,7 @@ def test_budget_command_passes_designs_runtimes_and_threads(tmp_path, monkeypatc
     assert seen["context"] == {"usability_run": "run"} and seen["size"] == 400
     assert "budget report:" in capsys.readouterr().out
     assert main([*args, "--size", "200"]) == 0 and seen["size"] == 200
+    assert seen["runtimes"] == ["torch-cpu", "onnx-cpu"]  # by default too
     capsys.readouterr()
     assert main([*args, "--runtimes", "tensorrt"]) == 1
     assert "unknown mask runtime" in capsys.readouterr().err
@@ -4647,25 +4497,23 @@ def _segmenting_off_by(orientation=0.0, mask=0.0, on_call=None):
 
 
 class _ParityRuntimes(_StubRuntimes):
-    """onnx-cpu off by 5e-5 everywhere (within 1e-4), coreml-all-f32 off by 2e-4 on the
-    third image only, coreml-all-f16 off by 1.0 on mask logits of ±30 (within 5%)."""
+    """onnx-cpu off by 5e-5 everywhere (within 1e-4) for w16, and by 2e-4 on the third image
+    only for w32."""
 
     def __call__(self, design, name, threads):
-        if name == "onnx-cpu":
+        if (design, name) == ("w16", "onnx-cpu"):
             return _segmenting_off_by(mask=5e-5)
-        if name == "coreml-all-f32":
+        if (design, name) == ("w32", "onnx-cpu"):
             return _segmenting_off_by(orientation=2e-4, on_call=3)
-        if name == "coreml-all-f16":
-            return _segmenting_off_by(mask=1.0)
         return super().__call__(design, name, threads)
 
 
-def _parity_budget(tmp_path, runtimes, **kwargs):
+def _parity_budget(tmp_path, designs, **kwargs):
     return mask_runtime.budget(
         _frozen_images(tmp_path),
         _ParityRuntimes(),
-        designs=["w16"],
-        runtimes=runtimes,
+        designs=designs,
+        runtimes=["onnx-cpu", "torch-cpu"],
         threads=[4, 1],
         usability_threshold=0.5,
         output_root=tmp_path / "budget",
@@ -4676,35 +4524,31 @@ def _parity_budget(tmp_path, runtimes, **kwargs):
     )
 
 
-def test_every_measured_runtime_is_checked_against_pytorch_cpu(tmp_path):
+def test_every_measured_design_is_checked_against_pytorch_cpu(tmp_path):
     lines = []
-    runtimes = ["onnx-cpu", "coreml-all-f32", "coreml-all-f16", "torch-cpu"]
-    destination = _parity_budget(tmp_path, runtimes, log=lines.append)
+    destination = _parity_budget(tmp_path, ["w16", "w32"], log=lines.append)
     parity = _strict_json(destination / "report.json")["parity"]
     assert parity["reference"] == "torch-cpu"
-    checks = {check["runtime"]: check for check in parity["checks"]}
-    assert list(checks) == ["onnx-cpu", "coreml-all-f32", "coreml-all-f16"]  # not itself
-    onnx, f32, f16 = checks.values()
-    assert onnx["status"] == "ok" and onnx["design"] == "w16" and onnx["threads"] == 4
-    assert onnx["images"] == 5 and onnx["precision"] == "f32"
-    assert onnx["max_abs"]["mask"] == pytest.approx(5e-5, rel=0.1)
-    assert onnx["max_abs"]["orientation"] == 0 and onnx["max_abs"]["usability"] == 0
-    assert onnx["within_tolerance"] is True
-    assert f32["max_abs"]["orientation"] == pytest.approx(2e-4, rel=0.1)
-    assert f32["within_tolerance"] is False  # one image is enough
-    assert f16["precision"] == "f16" and f16["within_tolerance"] is True
+    close, off = parity["checks"]
+    pairs = [(check["design"], check["runtime"]) for check in (close, off)]
+    assert pairs == [("w16", "onnx-cpu"), ("w32", "onnx-cpu")]  # PyTorch not against itself
+    assert close["status"] == "ok" and close["threads"] == 4 and close["images"] == 5
+    assert close["max_abs"]["mask"] == pytest.approx(5e-5, rel=0.1)
+    assert close["max_abs"]["orientation"] == 0 and close["max_abs"]["usability"] == 0
+    assert close["within_tolerance"] is True
+    assert off["max_abs"]["orientation"] == pytest.approx(2e-4, rel=0.1)
+    assert off["within_tolerance"] is False  # one image is enough
     assert parity["within_tolerance"] is False
-    assert any(line.startswith("[parity] w16 × coreml-all-f32") for line in lines)
+    assert any(line.startswith("[parity] w32 × onnx-cpu") for line in lines)
     summary = (destination / "summary.md").read_text(encoding="utf-8")
     assert "## Parity with torch-cpu" in summary
-    assert "| w16 | coreml-all-f32 | 4 | 5 |" in summary and "**no**" in summary
+    assert "| w32 | onnx-cpu | 4 | 5 |" in summary and "**no**" in summary
 
 
-def test_parity_skips_runtimes_that_were_not_measured(tmp_path):
-    runtimes = ["onnx-coreml", "coreml-cpu-gpu-f32", "onnx-cpu"]  # failed, unavailable, ok
-    destination = _parity_budget(tmp_path, runtimes)
+def test_parity_skips_pairs_that_were_not_measured(tmp_path):
+    destination = _parity_budget(tmp_path, ["w16e", "w16"])  # the first fails
     parity = _strict_json(destination / "report.json")["parity"]
-    assert [check["runtime"] for check in parity["checks"]] == ["onnx-cpu"]
+    assert [check["design"] for check in parity["checks"]] == ["w16"]
     assert parity["within_tolerance"] is True
 
 

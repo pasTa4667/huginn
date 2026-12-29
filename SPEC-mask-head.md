@@ -120,8 +120,7 @@ Done when:
      for inference) only if the budget is tight.
    - int8 and other speed work belong to `vision`.
 9. **Dependencies:** `onnxscript` (MIT, for the `torch.export`-based ONNX exporter) joins the
-   optional `background` group, next to `onnx` and `onnxruntime`. `coremltools` is still in it,
-   but isn't needed any more (Resolved question 14). Nothing new in the main install. New code uses no
+   optional `background` group, next to `onnx` and `onnxruntime`. Nothing new in the main install. New code uses no
    deprecated APIs. Safetensors files
    are written by a small writer of our own; the `safetensors` package, already
    installed with `transformers`, checks them in tests.
@@ -137,7 +136,7 @@ uv run --group background huginn vehicles mask teacher data/vehicles/sources/<sn
   --usability-run data/vehicles/usability/runs/<run-id> --threads 8
 # A. latency budget: untrained designs × runtimes, per stage (images only, no scoring)
 uv run --group background huginn vehicles mask budget \
-  data/vehicles/background/eval-sets/<frozen-id> --threads 4 --runtimes torch-cpu onnx-cpu
+  data/vehicles/background/eval-sets/<frozen-id> --threads 4
 # B. checks, splits and review pool → review → freeze → composites
 uv run huginn vehicles mask prepare data/vehicles/mask/teacher/<teacher-id>
 uv run huginn vehicles mask freeze data/vehicles/mask/labeling/<batch-id> --approve-review
@@ -204,7 +203,7 @@ class VehicleModel(nn.Module):
     composites keeping image and label aligned; the automatic mask checks;
   - model: preprocessing equal to `image_tensor(raw)` bit for bit; orientation logits
     bit-identical with and without the decoder; decoder output shape;
-  - exports matching PyTorch within tolerance, tight for f32 and looser for f16;
+  - exports matching PyTorch within tolerance;
   - workflow: manifests, checksums, approval flags, and reserving the test once.
 - Real-data runs happen at the checkpoints, not in tests.
 
@@ -322,4 +321,5 @@ class VehicleModel(nn.Module):
     the VM, with the larger PNG output (Task 8d).
 14. **No Core ML** (Felix, 2026-12-29). It only runs on Apple hardware, and production is x86. Exports,
     evaluations and the budget count on `onnx-cpu` and `torch-cpu` only. Training on the Mac's GPU
-    uses PyTorch's MPS and isn't affected.
+    uses PyTorch's MPS and isn't affected. The code and `coremltools` were removed the same day
+    (Task 14h).

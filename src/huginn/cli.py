@@ -593,7 +593,6 @@ def _mask_teacher(args: argparse.Namespace) -> int:
                 args.exclude,
                 args.usability_run,
                 threads=args.threads,
-                runtime=args.runtime,
                 resume=args.resume,
                 output_root=args.output_root,
                 limit=args.limit,
@@ -752,37 +751,6 @@ def _mask_train(args: argparse.Namespace) -> int:
     return 0
 
 
-def _mask_teacher_check(args: argparse.Namespace) -> int:
-    import json
-    from pathlib import Path
-
-    from huginn.vehicles.background_eval import _new_id
-    from huginn.vehicles.mask_data import compare_runtimes
-
-    def log(line: str) -> None:
-        print(line, file=sys.stderr, flush=True)
-
-    try:
-        with _keep_awake():
-            check = compare_runtimes(
-                args.snapshot,
-                args.exclude,
-                args.usability_run,
-                threads=args.threads,
-                count=args.count,
-                log=log,
-            )
-        path = Path(args.output_root) / f"{_new_id()[1]}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(check, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
-        print(f"vehicles mask teacher-check: {exc}", file=sys.stderr)
-        return 1
-    print(json.dumps({key: check[key] for key in ("mean_seconds", "projection_hours", "decision")}))
-    print(f"report: {path}")
-    return 0
-
-
 def _thread_counts(value: str) -> list[int]:
     try:
         counts = [int(part) for part in value.split(",")]
@@ -812,7 +780,7 @@ def _mask_export(args: argparse.Namespace) -> int:
     print(f"mask export: {bundle}")
     parity = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["parity"]
     if not parity["passed"]:
-        failed = [c["runtime"] for c in parity["checks"] if not c.get("passed", True)]
+        failed = [c["runtime"] for c in parity["checks"] if not c["passed"]]
         print(f"doesn't match PyTorch, see summary.md: {', '.join(failed)}", file=sys.stderr)
     return 0 if parity["passed"] else 1
 
@@ -851,7 +819,7 @@ def _mask_budget(args: argparse.Namespace) -> int:
     runtimes = args.runtimes or list(mask_runtime.RUNTIMES)
     try:
         for name in runtimes:
-            mask_runtime.runtime(name)  # fail before loading anything
+            mask_runtime.check_runtime(name)  # fail before loading anything
         factory, threshold, context = mask_runtime.budget_model(
             args.usability_run, cache_root=args.export_cache
         )
@@ -894,7 +862,7 @@ def _add_mask_commands(vehicles) -> None:
     budget.add_argument("--usability-run", required=True, help="frozen encoder and heads")
     budget.add_argument("--threads", type=_thread_counts, default=[1, 4, 8], help="e.g. 1,4,8")
     budget.add_argument("--designs", nargs="+", help="default: all six")
-    budget.add_argument("--runtimes", nargs="+", help="default: all ten; missing ones recorded")
+    budget.add_argument("--runtimes", nargs="+", help="default: torch-cpu and onnx-cpu")
     budget.add_argument(
         "--size", type=int, default=400, help="longer side of the output in px (default 400)"
     )
@@ -915,7 +883,6 @@ def _add_mask_commands(vehicles) -> None:
     teacher.add_argument("--exclude", help="frozen background evaluation set (new run)")
     teacher.add_argument("--usability-run", help="usability run for the test splits (new run)")
     teacher.add_argument("--threads", type=int, help="ORT threads (default 8)")
-    teacher.add_argument("--runtime", choices=("cpu", "coreml"), help="default cpu")
     teacher.add_argument("--resume", metavar="TEACHER_ID", help="continue an unfinished run")
     teacher.add_argument("--hours", type=float, help="end the session after this long")
     teacher.add_argument("--limit", type=int, help="end the session after this many images")
@@ -1018,11 +985,10 @@ def _add_mask_commands(vehicles) -> None:
     train.set_defaults(func=_mask_train)
     export = mask.add_parser(
         "export",
-        help="export a trained run as safetensors, ONNX and CoreML, checked against PyTorch",
+        help="export a trained run as safetensors and ONNX, checked against PyTorch",
         description=(
-            "Runs every export on all validation images next to PyTorch, on each runtime this "
-            "machine has. The export is published even if one doesn't match; then the exit "
-            "code is 1."
+            "Runs both files on all validation images next to PyTorch. The export is published "
+            "even if one doesn't match; then the exit code is 1."
         ),
     )
     export.add_argument("run", help="trained mask run directory")
@@ -1040,23 +1006,11 @@ def _add_mask_commands(vehicles) -> None:
         ),
     )
     evaluate.add_argument("run", help="trained mask run directory")
-    evaluate.add_argument("--runtime", required=True, help="e.g. onnx-cpu or torch-cpu")
+    evaluate.add_argument("--runtime", required=True, help="onnx-cpu or torch-cpu")
     evaluate.add_argument("--threads", type=int, default=4, help="default 4, as on the target")
     evaluate.add_argument("--output-root", default="data/vehicles/mask/reports")
     evaluate.add_argument("--export-cache", default="data/vehicles/mask/exports")
     evaluate.set_defaults(func=_mask_evaluate)
-    check = mask.add_parser(
-        "teacher-check",
-        help="compare the teacher on the CPU and the CoreML EP on seeded eligible images",
-        description="Use the CoreML EP only if every IoU >= 0.99 and it is 2x faster.",
-    )
-    check.add_argument("snapshot", help="source snapshot")
-    check.add_argument("--exclude", required=True, help="frozen background evaluation set")
-    check.add_argument("--usability-run", required=True, help="usability run")
-    check.add_argument("--threads", type=int, default=8)
-    check.add_argument("--count", type=int, default=20)
-    check.add_argument("--output-root", default="data/vehicles/mask/checks/teacher-runtime")
-    check.set_defaults(func=_mask_teacher_check)
 
 
 def _add_usability_commands(vehicles) -> None:

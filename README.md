@@ -726,23 +726,20 @@ uv run --group background huginn vehicles mask export data/vehicles/mask/runs/<r
 It writes a trained run in the forms other software can run, and checks each one against PyTorch.
 
 - **Files:** `model.safetensors` for `vision` and `model.onnx` for ONNX Runtime. Each holds the
-  encoder, both existing heads and the decoder. The command still writes two Core ML files
-  (`.mlpackage`) as well; they aren't needed, because production is x86.
+  encoder, both existing heads and the decoder.
   [Inputs, outputs and tensor names](docs/vehicle-mask-export.md).
 - **safetensors:** our own writer. Batch norm is folded into the convolutions, so whoever runs the
   file needs no batch norm.
-- **Check:** every file runs on all validation images of the run's dataset next to PyTorch on the
-  CPU, on every runtime this machine has. The safetensors file is read back with the official reader.
-  - **Logits** must match within 1e-4 (f32). If an output's largest logit is above 10, 1e-5 of
-    it is allowed, because rounding grows with the logits: 5e-4 at 50. For f16 it's 5% of the
-    largest logit, and at least 0.05.
+- **Check:** both files run on all validation images of the run's dataset next to PyTorch on the
+  CPU: `model.onnx` in ONNX Runtime, the safetensors file read back with the official reader.
+  - **Logits** must match within 1e-4. If an output's largest logit is above 10, 1e-5 of
+    it is allowed, because rounding grows with the logits: 5e-4 at 50.
   - **Decisions** (orientation and usability) must be the same, unless PyTorch was within that
     tolerance of the threshold. Every changed decision is listed with its scores.
 - **Output:** `data/vehicles/mask/models/<id>/` with the files, `manifest.json` (run, thresholds,
   checksums, the full comparison) and `summary.md`. If something doesn't match, it's published
   all the same, `parity.passed` is false and the exit code is 1.
-- Runtimes that this machine doesn't have are listed as unavailable. Smoke runs
-  are refused.
+- Smoke runs are refused.
 
 ## Vehicle mask head: evaluation on validation
 
@@ -754,8 +751,7 @@ uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/
 It scores a trained run on one runtime, through the same timed path as the latency budget. The
 frozen test set is never opened.
 
-- **Runtimes:** evaluate on `onnx-cpu`, which suits production, and on `torch-cpu`, the reference.
-  The others aren't needed. The name is always required, because quality counts on the runtime that
+- **Runtimes:** `onnx-cpu`, which suits production, and `torch-cpu`, the reference. The name is always required, because quality counts on the runtime that
   will be deployed.
 - **Bars,** on the real validation images of the run's dataset only: IoU of 0.97 or more overall
   and 0.95 in every category and tag, at most 0.5% leakage beyond 3 px, p95 of at most 60 ms.
@@ -785,11 +781,10 @@ never opened and nothing is scored.
 uv run --group background huginn vehicles mask budget \
   data/vehicles/background/eval-sets/<frozen-id> \
   --usability-run data/vehicles/usability/runs/<run-id> --threads 1,4,8 \
-  --runtimes torch-cpu onnx-cpu [--size 400] [--designs w16 w32e …]
+  [--size 400] [--designs w16 w32e …] [--runtimes torch-cpu onnx-cpu]
 ```
 
-- **Runtimes:** `torch-cpu` and `onnx-cpu` are the two that count. Always name them: without
-  `--runtimes` the command also measures the Mac-only ones, which aren't needed. Exports are cached in
+- **Runtimes:** `torch-cpu` and `onnx-cpu`, both by default. Exports are cached in
   `data/vehicles/mask/exports/<key>/`, so only the first run converts.
 - **Isolation:** each design × runtime × thread count runs in a fresh spawned process
   with torch's intra- and inter-op threads and ONNX Runtime's limited to the count.

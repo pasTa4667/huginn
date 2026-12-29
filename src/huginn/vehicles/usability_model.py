@@ -33,7 +33,6 @@ from .usability_data import LABELS, OUTPUTS, REASONS, _write_csv, write_large_sh
 from .usability_synthetic import split_variant
 
 PREPROCESSING_VERSION = CONFIG["preprocessing"]["version"]
-LAYER4 = (512, 7, 7)
 SIZE_CENTER = 8.0  # log2 source size is centred here (256 px) before entering the head
 
 

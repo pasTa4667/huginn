@@ -247,8 +247,6 @@ def eligible_sources(
 TEACHER_ROOT = "data/vehicles/mask/teacher"
 UNFINISHED = ".unfinished"
 TEACHER_RULE = "combine_alpha(teacher(flatten_on_white(image)), image), one PNG per SHA-256"
-MIN_RUNTIME_IOU = 0.99  # every CoreML mask against the CPU's
-MIN_RUNTIME_SPEEDUP = 2.0
 
 
 @dataclass(frozen=True)
@@ -311,12 +309,11 @@ def _check_teacher(frozen_set: Path, teacher: dict) -> None:
         )
 
 
-def _settings(snapshot, frozen_set, usability_run, threads, runtime, teacher, eligibility):
+def _settings(snapshot, frozen_set, usability_run, threads, teacher, eligibility):
     """Everything that decides a mask; every session of a run must agree on it."""
     return {
         "teacher": background.TEACHER,
         **teacher,
-        "runtime": runtime,
         "threads": threads,
         "snapshot": str(snapshot),
         "snapshot_manifest_sha256": _sha256(snapshot / "manifest.json"),
@@ -440,7 +437,6 @@ def run_teacher(
     usability_run: str | Path | None = None,
     *,
     threads: int | None = None,
-    runtime: str | None = None,
     resume: str | None = None,
     output_root: str | Path = TEACHER_ROOT,
     limit: int | None = None,
@@ -478,9 +474,7 @@ def run_teacher(
         frozen_set = frozen_set or first["frozen_set"]
         usability_run = usability_run or first["usability_run"]
         threads = threads or first["threads"]
-        runtime = runtime or first["runtime"]
-    threads, runtime = threads or 8, runtime or "cpu"
-    background.providers(runtime)
+    threads = threads or 8
     snapshot, frozen_set = _safe_absolute(snapshot), _safe_absolute(frozen_set)
     usability_run = _safe_absolute(usability_run)
     if teacher is None:
@@ -488,13 +482,11 @@ def run_teacher(
     _check_teacher(frozen_set, teacher)
     eligibility = eligible_sources(snapshot, frozen_set, usability_run)
     eligibility_raw = _json_bytes(dataclasses.asdict(eligibility))
-    settings = _settings(
-        snapshot, frozen_set, usability_run, threads, runtime, teacher, eligibility_raw
-    )
+    settings = _settings(snapshot, frozen_set, usability_run, threads, teacher, eligibility_raw)
     if config is None:
         # Load the teacher before creating anything, so a failed start leaves no run.
         if remover is None:
-            remover = background.create_remover(background.TEACHER, threads, runtime)
+            remover = background.create_remover(background.TEACHER, threads)
         config = {"teacher_id": teacher_id, "created_at": _now(), "settings": settings}
         (work / "masks").mkdir(parents=True)
         (work / "eligibility.json").write_bytes(eligibility_raw)
@@ -506,7 +498,7 @@ def run_teacher(
         eligible = eligibility.eligible
         done = _finished_masks(work, {row["sha256"] for row in eligible})
         if remover is None:  # a resume: load the teacher once the run is known to match
-            remover = background.create_remover(background.TEACHER, threads, runtime)
+            remover = background.create_remover(background.TEACHER, threads)
         _, unique = _snapshot_inventory(snapshot)
         session = 1 + sum(e["event"] == "start" for e in _lines(work / "sessions.jsonl"))
         _append(
@@ -1168,83 +1160,3 @@ def load_mask_dataset(path: str | Path) -> MaskDataset:
     snapshot = _safe_absolute(manifest["snapshot"])
     _checked(snapshot, "manifest.json", manifest["snapshot_manifest_sha256"])
     return MaskDataset(path, manifest, examples, snapshot, _snapshot_inventory(snapshot)[1])
-
-
-# --- CoreML EP check ----------------------------------------------------------------
-
-
-def runtime_decision(ious: list[float], cpu_seconds: float, coreml_seconds: float) -> dict:
-    """Use the CoreML EP only if every mask matches the CPU's and it is 2x faster."""
-    speedup = cpu_seconds / coreml_seconds
-    return {
-        "min_iou": min(ious),
-        "speedup": speedup,
-        "use_coreml": min(ious) >= MIN_RUNTIME_IOU and speedup >= MIN_RUNTIME_SPEEDUP,
-        "rule": f"every IoU >= {MIN_RUNTIME_IOU} and at least {MIN_RUNTIME_SPEEDUP:g}x faster",
-    }
-
-
-def compare_runtimes(
-    snapshot: str | Path,
-    frozen_set: str | Path,
-    usability_run: str | Path,
-    *,
-    threads: int,
-    count: int = 20,
-    seed: int = 42,
-    factory=None,
-    log: Callable[[str], None] | None = None,
-    clock: Callable[[], float] = time.perf_counter,
-) -> dict:
-    """Teacher masks on the CPU and the CoreML EP for ``count`` seeded eligible images.
-
-    One untimed warm-up call per runtime (CoreML compiles on the first one), then one
-    timed call per image. Projections scale the mean to every eligible image.
-    """
-    snapshot = _safe_absolute(snapshot)
-    eligibility = eligible_sources(snapshot, frozen_set, usability_run)
-    rows = random.Random(seed).sample(eligibility.eligible, min(count, len(eligibility.eligible)))
-    _, unique = _snapshot_inventory(snapshot)
-    images = [decode_full(_snapshot_bytes(snapshot, unique[row["sha256"]])) for row in rows]
-    if factory is None:
-
-        def factory(*, threads, runtime):
-            return background.create_remover(background.TEACHER, threads, runtime)
-
-    masks, seconds = {}, {}
-    for runtime in ("cpu", "coreml"):
-        remover = factory(threads=threads, runtime=runtime)
-        background.model_mask(images[0], remover)
-        masks[runtime], seconds[runtime] = [], []
-        for row, image in zip(rows, images, strict=True):
-            start = clock()
-            masks[runtime].append(background.model_mask(image, remover))
-            seconds[runtime].append(clock() - start)
-            if log is not None:
-                log(f"{runtime} {row['name']} {seconds[runtime][-1]:.2f} s")
-        del remover
-    ious = [iou(a, b) for a, b in zip(masks["coreml"], masks["cpu"], strict=True)]
-    mean = {runtime: float(np.mean(values)) for runtime, values in seconds.items()}
-    return {
-        "kind": "mask-teacher-runtime-check",
-        "created_at": _now(),
-        "teacher": background.TEACHER,
-        "threads": threads,
-        "seed": seed,
-        "eligible": len(eligibility.eligible),
-        "images": [
-            {
-                "name": row["name"],
-                "iou": ious[i],
-                "cpu_seconds": seconds["cpu"][i],
-                "coreml_seconds": seconds["coreml"][i],
-            }
-            for i, row in enumerate(rows)
-        ],
-        "mean_seconds": mean,
-        "projection_hours": {
-            runtime: value * len(eligibility.eligible) / 3600 for runtime, value in mean.items()
-        },
-        "decision": runtime_decision(ious, mean["cpu"], mean["coreml"]),
-        **_code_provenance(),
-    }

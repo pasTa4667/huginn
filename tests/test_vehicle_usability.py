@@ -819,7 +819,7 @@ def test_one_pass_keeps_orientation_logits_bit_identical(encoder):
             x, torch.tensor([[300, 200]] * 3)
         )
     assert torch.equal(logits, expected) and torch.equal(orientation, expected)
-    assert layer4.shape == (3, *model.LAYER4)
+    assert layer4.shape == (3, 512, 7, 7)
     assert usability.shape == (3, len(data.OUTPUTS))
 
 

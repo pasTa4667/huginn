@@ -1,18 +1,19 @@
-"""Exports of the combined vehicle model and the runtimes that run them.
+"""Exports of the combined vehicle model and the two runtimes that run it.
 
-A ``VehicleModel`` is exported to ONNX (``torch.onnx.export`` on ``torch.export``) and to
-CoreML as an ML program in f32 and f16 (``coremltools``). Each runtime wraps one export
-as a ``Forward`` callable for the timed path (``mask_model.predict``): numpy in,
-(orientation, usability, mask) logits out, with PyTorch's shapes.
+A ``VehicleModel`` runs in PyTorch, the reference, or is exported to ONNX
+(``torch.onnx.export`` on ``torch.export``) for ONNX Runtime on the CPU, which suits
+production. Each runtime is a ``Forward`` callable for the timed path
+(``mask_model.predict``): numpy in, (orientation, usability, mask) logits out, with
+PyTorch's shapes.
 
 Exports are cached by content: the key hashes the model's state dict, the export kind and
 the exporter versions, so the same weights are never converted twice and a changed
-weight or exporter always gives a new export. ``onnx``, ``onnxscript``, ``onnxruntime``
-and ``coremltools`` come from the optional ``background`` group and are imported lazily.
+weight or exporter always gives a new export. ``onnx``, ``onnxscript`` and
+``onnxruntime`` come from the optional ``background`` group and are imported lazily.
 
 For ``vision``, the model is also written as safetensors, with batch norm folded into the
-convolutions (docs/vehicle-mask-export.md). ``export_run`` publishes a trained run in every
-form, each checked against PyTorch on the validation images. ``evaluate_run`` scores a trained
+convolutions (docs/vehicle-mask-export.md). ``export_run`` publishes a trained run in both
+forms, each checked against PyTorch on the validation images. ``evaluate_run`` scores a trained
 run on one runtime, on the validation images and the held-out composites.
 """
 
@@ -26,7 +27,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from importlib.metadata import version
@@ -77,17 +77,15 @@ INPUTS = ("x", "size")
 OUTPUTS = ("orientation", "usability", "mask")
 # Parity with PyTorch on the logits: a share of the output's largest magnitude, which counts
 # as at least the floor. Rounding grows with the logits, and a trained mask's reach 50.
-# f32: so 1e-4 up to 10; the trained w64e needed at most 67% of what's allowed.
-# f16: on random weights the worst was 2.5% (CoreML, CPU only, mask logits), against 0.4%
-# on all units and 0.25% on CPU + GPU.
-TOLERANCE = {"f32": 1e-5, "f16": 5e-2}
-FLOOR = {"f32": 10, "f16": 1}
+# So 1e-4 up to 10; the trained w64e needed at most 67% of what's allowed.
+TOLERANCE = 1e-5
+FLOOR = 10
 
+RUNTIMES = ("torch-cpu", "onnx-cpu")
 PARITY_REFERENCE = "torch-cpu"
 LOGITS_RULE = (
-    "every image's logits within the runtime's tolerance of PyTorch CPU, per output: "
-    f"f32 {TOLERANCE['f32']:g} of the largest magnitude (at least {FLOOR['f32']}), "
-    f"f16 {TOLERANCE['f16']:.0%} of the largest magnitude (at least {FLOOR['f16']})"
+    "every image's logits within the tolerance of PyTorch CPU, per output: "
+    f"{TOLERANCE:g} of the largest magnitude (at least {FLOOR})"
 )
 PARITY_RULE = (
     f"{LOGITS_RULE}; orientation and usability decide the same, unless PyTorch was within the "
@@ -96,66 +94,24 @@ PARITY_RULE = (
 
 # export kind -> (file name, exporter packages whose versions join the cache key)
 EXPORTS = {
-    "onnx": ("model.onnx", ("torch", "onnx", "onnxscript")),
-    "coreml-f32": ("model.mlpackage", ("torch", "coremltools")),
-    "coreml-f16": ("model.mlpackage", ("torch", "coremltools")),
     "safetensors": ("model.safetensors", ("torch",)),
+    "onnx": ("model.onnx", ("torch", "onnx", "onnxscript")),
 }
 
 
-@dataclass(frozen=True)
-class Runtime:
-    """One way to run the model: PyTorch on a device, ONNX Runtime with providers, or
-    CoreML on compute units."""
-
-    name: str
-    export: str | None  # a key of EXPORTS; None for PyTorch, which runs the model itself
-    precision: str  # a key of TOLERANCE
-    units: str | None = None  # CoreML compute units; None for the ONNX Runtime CPU EP
-    device: str | None = None  # PyTorch device
-
-
-RUNTIMES = {
-    runtime.name: runtime
-    for runtime in [
-        Runtime("torch-cpu", None, "f32", device="cpu"),
-        Runtime("torch-mps", None, "f32", device="mps"),
-        Runtime("onnx-cpu", "onnx", "f32"),
-        # MLProgram keeps f32; the EP's default NeuralNetwork format computes in f16.
-        Runtime("onnx-coreml", "onnx", "f32", "ALL"),
-        *(
-            Runtime(f"coreml-{label}-{precision}", f"coreml-{precision}", precision, units)
-            for label, units in (("all", "ALL"), ("cpu-gpu", "CPU_AND_GPU"), ("cpu", "CPU_ONLY"))
-            for precision in ("f32", "f16")
-        ),
-    ]
-}
-
-
-def runtime(name: str) -> Runtime:
+def check_runtime(name: str) -> None:
     if name not in RUNTIMES:
         raise ValueError(f"unknown mask runtime {name!r}; known: {', '.join(RUNTIMES)}")
-    return RUNTIMES[name]
 
 
 def unavailable(name: str) -> str | None:
     """Why a runtime can't run on this machine, or None if it can."""
-    spec = runtime(name)
-    if spec.export is None:
-        if spec.device == "mps" and not torch.backends.mps.is_available():
-            return "MPS is not available on this machine"
-        return None
-    if spec.units is not None and sys.platform != "darwin":
-        return "CoreML runs only on macOS"
-    packages = ("onnxruntime",) if spec.export == "onnx" else ("coremltools",)
-    for package in packages:
+    check_runtime(name)
+    if name == "onnx-cpu":
         try:
-            _require(package)
+            _require("onnxruntime")
         except RuntimeError as exc:
             return str(exc)
-    if spec.export == "onnx" and spec.units is not None:
-        if "CoreMLExecutionProvider" not in _require("onnxruntime").get_available_providers():
-            return "this onnxruntime has no CoreML execution provider"
     return None
 
 
@@ -170,17 +126,14 @@ def model_sha256(model: torch.nn.Module) -> str:
     return digest.hexdigest()
 
 
-def _example(model: VehicleModel) -> tuple[torch.Tensor, torch.Tensor]:
-    """Batch-1 inputs fixing the exported shapes (the timed path calls one image at a time)."""
-    model.eval()
-    return torch.zeros(1, 3, INPUT, INPUT), torch.tensor([[INPUT, INPUT]], dtype=torch.int64)
-
-
 def _export_onnx(model: VehicleModel, target: Path) -> None:
-    """The ``torch.export``-based exporter, weights inside the one file (~45 MB)."""
+    """The ``torch.export``-based exporter, weights inside the one file (~45 MB).
+
+    Batch-1 inputs fix the exported shapes: the timed path calls one image at a time.
+    """
     torch.onnx.export(
-        model,
-        _example(model),
+        model.eval(),
+        (torch.zeros(1, 3, INPUT, INPUT), torch.tensor([[INPUT, INPUT]], dtype=torch.int64)),
         str(target),
         input_names=list(INPUTS),
         output_names=list(OUTPUTS),
@@ -188,28 +141,6 @@ def _export_onnx(model: VehicleModel, target: Path) -> None:
         external_data=False,
         verbose=False,
     )
-
-
-def _export_coreml(model: VehicleModel, target: Path, precision: str) -> None:
-    ct = _require("coremltools")
-    program = torch.export.export(model, _example(model)).run_decompositions({})
-    with warnings.catch_warnings():
-        # coremltools calls its own deprecated internals; ours would still show
-        warnings.filterwarnings("ignore", category=DeprecationWarning, module="coremltools")
-        converted = ct.convert(
-            program,
-            inputs=[
-                ct.TensorType(name="x", shape=(1, 3, INPUT, INPUT), dtype=np.float32),
-                ct.TensorType(name="size", shape=(1, 2), dtype=np.int32),  # no int64 in CoreML
-            ],
-            outputs=[ct.TensorType(name=name) for name in OUTPUTS],
-            convert_to="mlprogram",
-            compute_precision=(
-                ct.precision.FLOAT32 if precision == "f32" else ct.precision.FLOAT16
-            ),
-            minimum_deployment_target=ct.target.macOS13,
-        )
-    converted.save(str(target))
 
 
 def folded(model: VehicleModel) -> VehicleModel:
@@ -270,38 +201,22 @@ def export(model: VehicleModel, kind: str, *, cache_root: str | Path = EXPORT_RO
             staged.mkdir()
             if kind == "onnx":
                 _export_onnx(model, staged / filename)
-            elif kind == "safetensors":
-                write_safetensors(folded(model).state_dict(), staged / filename)
             else:
-                _export_coreml(model, staged / filename, kind.removeprefix("coreml-"))
+                write_safetensors(folded(model).state_dict(), staged / filename)
             (staged / "export.json").write_text(json.dumps(record, indent=2) + "\n")
             _publish(staged, destination)
     return destination / filename
 
 
-def onnx_forward(path: str | Path, *, threads: int, units: str | None = None) -> Forward:
-    """ONNX Runtime with explicit thread limits; ``units`` adds the CoreML EP (MLProgram)."""
+def onnx_forward(path: str | Path, *, threads: int) -> Forward:
+    """ONNX Runtime on the CPU with explicit thread limits."""
     ort = _require("onnxruntime")
-    providers = ["CPUExecutionProvider"]
-    if units is not None:
-        options = {"ModelFormat": "MLProgram", "MLComputeUnits": units}
-        providers.insert(0, ("CoreMLExecutionProvider", options))
-    session = ort.InferenceSession(str(path), session_options(threads), providers=providers)
+    session = ort.InferenceSession(
+        str(path), session_options(threads), providers=["CPUExecutionProvider"]
+    )
 
     def forward(x: np.ndarray, size: np.ndarray):
         return tuple(session.run(list(OUTPUTS), {"x": x, "size": size}))
-
-    return forward
-
-
-def coreml_forward(path: str | Path, *, units: str) -> Forward:
-    """CoreML on ``units`` (ALL, CPU_AND_GPU, CPU_ONLY). CoreML has no thread setting."""
-    ct = _require("coremltools")
-    model = ct.models.MLModel(str(path), compute_units=getattr(ct.ComputeUnit, units))
-
-    def forward(x: np.ndarray, size: np.ndarray):
-        outputs = model.predict({"x": x, "size": size.astype(np.int32)})
-        return tuple(np.asarray(outputs[name], dtype=np.float32) for name in OUTPUTS)
 
     return forward
 
@@ -324,35 +239,25 @@ def session(
     PyTorch's thread count is process-wide, so ``threads`` applies to ONNX Runtime only;
     the budget sets torch's limits in each measuring process (``limit_threads``).
     """
-    spec = runtime(name)
     if reason := unavailable(name):
         raise RuntimeError(f"runtime {name} is unavailable: {reason}")
-    if spec.export is None:
-        return torch_forward(model, spec.device)
-    path = export(model, spec.export, cache_root=cache_root)
-    if spec.export == "onnx":
-        return onnx_forward(path, threads=threads, units=spec.units)
-    return coreml_forward(path, units=spec.units)
+    if name == "torch-cpu":
+        return torch_forward(model)
+    return onnx_forward(export(model, "onnx", cache_root=cache_root), threads=threads)
 
 
-def tolerance(expected: np.ndarray, precision: str) -> float:
+def tolerance(expected: np.ndarray) -> float:
     """A share of ``expected``'s largest magnitude, which counts as at least the floor."""
-    return TOLERANCE[precision] * max(float(np.abs(expected).max()), FLOOR[precision])
+    return TOLERANCE * max(float(np.abs(expected).max()), FLOOR)
 
 
-def within_tolerance(actual: np.ndarray, expected: np.ndarray, precision: str) -> bool:
-    return float(np.abs(actual - expected).max()) <= tolerance(expected, precision)
+def within_tolerance(actual: np.ndarray, expected: np.ndarray) -> bool:
+    return float(np.abs(actual - expected).max()) <= tolerance(expected)
 
 
 # --- exports of a trained run -----------------------------------------------------------
 
 BUNDLE_ROOT = "data/vehicles/mask/models"
-BUNDLE = {  # export kind -> its name in the bundle
-    "safetensors": "model.safetensors",
-    "onnx": "model.onnx",
-    "coreml-f32": "model-f32.mlpackage",
-    "coreml-f16": "model-f16.mlpackage",
-}
 BUNDLE_THREADS = 4  # ONNX Runtime's, as on the target
 
 
@@ -389,11 +294,11 @@ def _decisions(outputs, usability_threshold: float) -> dict[str, dict]:
 def compare(
     items: Iterable[tuple[str, np.ndarray, np.ndarray]],
     reference: Forward,
-    forwards: dict[str, tuple[str, Forward]],
+    forwards: dict[str, Forward],
     *,
     usability_threshold: float,
 ) -> list[dict]:
-    """Every (precision, ``Forward``) next to ``reference`` on each (name, x, size).
+    """Every ``Forward`` next to ``reference`` on each (name, x, size).
 
     Per runtime: the largest absolute difference per output, the largest difference of the
     mask's alpha (0–1), whether every image is within tolerance, and each changed decision
@@ -403,8 +308,6 @@ def compare(
     checks = {
         name: {
             "runtime": name,
-            "status": "ok",
-            "precision": precision,
             "images": 0,
             "max_abs": dict.fromkeys(OUTPUTS, 0.0),
             "largest_logit": dict.fromkeys(OUTPUTS, 0.0),
@@ -412,13 +315,13 @@ def compare(
             "within_tolerance": True,
             "disagreements": [],
         }
-        for name, (precision, _) in forwards.items()
+        for name in forwards
     }
     for item, x, size in items:
         expected = reference(x, size)
         wanted, margins = (f(expected, usability_threshold) for f in (_decisions, _margins))
         alpha = torch.from_numpy(expected[2]).sigmoid()
-        for name, (precision, forward) in forwards.items():
+        for name, forward in forwards.items():
             actual, check = forward(x, size), checks[name]
             if not all(np.isfinite(output).all() for output in actual):
                 raise ValueError(f"{name}: nonfinite logits for {item}")
@@ -426,14 +329,14 @@ def compare(
             for output, got, want in zip(OUTPUTS, actual, expected, strict=True):
                 for key, value in (("max_abs", got - want), ("largest_logit", want)):
                     check[key][output] = max(check[key][output], float(np.abs(value).max()))
-                check["within_tolerance"] &= within_tolerance(got, want, precision)
+                check["within_tolerance"] &= within_tolerance(got, want)
             difference = (torch.from_numpy(actual[2]).sigmoid() - alpha).abs().max().item()
             check["max_alpha"] = max(check["max_alpha"], difference)
             found = _decisions(actual, usability_threshold)
             for index, head in enumerate(wanted):
                 if found[head]["decision"] == wanted[head]["decision"]:
                     continue
-                allowance = tolerance(expected[index], precision) * (2 - index)
+                allowance = tolerance(expected[index]) * (2 - index)
                 check["disagreements"].append(
                     {
                         "name": item,
@@ -465,10 +368,10 @@ def export_run(
     cache_root: str | Path = EXPORT_ROOT,
     log: Callable[[str], None] = lambda _: None,
 ) -> Path:
-    """Publish a trained run as safetensors, ONNX and CoreML (f32, f16) under a new id.
+    """Publish a trained run as safetensors and ONNX under a new id.
 
-    Each file is compared with PyTorch on all validation images of the run's dataset, on every
-    runtime this machine has (``compare``). ``manifest.json`` names the run, the thresholds, the
+    Each file is compared with PyTorch on all validation images of the run's dataset
+    (``compare``). ``manifest.json`` names the run, the thresholds, the
     files with their checksums and the comparison; ``summary.md`` shows it. A failed comparison
     is published too, with ``parity.passed`` false. Smoke runs are refused.
     """
@@ -476,37 +379,27 @@ def export_run(
     run, root = _safe_absolute(run), _safe_absolute(output_root)
     trained, model, threshold = load_mask_run(run)
     data = _run_dataset(trained)
-    paths = {kind: export(model, kind, cache_root=cache_root) for kind in BUNDLE}
-
-    forwards = {"safetensors": ("f32", safetensors_forward(model, paths["safetensors"]))}
-    files, missing = {"safetensors": BUNDLE["safetensors"]}, []
-    for name, spec in RUNTIMES.items():
-        if spec.export is None:
-            continue
-        files[name] = BUNDLE[spec.export]
-        if reason := unavailable(name):
-            missing.append({"runtime": name, "status": "unavailable", "error": reason})
-            continue
-        opened = session(model, name, threads=BUNDLE_THREADS, cache_root=cache_root)
-        forwards[name] = (spec.precision, opened)
+    paths = {kind: export(model, kind, cache_root=cache_root) for kind in EXPORTS}
+    files = {"safetensors": paths["safetensors"].name, "onnx-cpu": paths["onnx"].name}
+    forwards = {
+        "safetensors": safetensors_forward(model, paths["safetensors"]),
+        "onnx-cpu": onnx_forward(paths["onnx"], threads=BUNDLE_THREADS),
+    }
     rows = [row for row in data.examples if row["split"] == "validation"]
-    log(f"comparing {len(forwards)} runtimes with PyTorch on {len(rows)} validation images")
+    log(f"comparing {len(forwards)} files with PyTorch on {len(rows)} validation images")
     items = ((row["name"], *model_input(decode_full(data.image(row)))) for row in rows)
     checks = compare(items, torch_forward(model), forwards, usability_threshold=threshold)
     for check in checks:
         log(f"{check['runtime']}: {_verdict(check)}")
-    checks = [{"file": files[check["runtime"]], **check} for check in [*checks, *missing]]
-    checks.sort(key=lambda check: list(files).index(check["runtime"]))
+    checks = [{"file": files[check["runtime"]], **check} for check in checks]
 
     created, export_id = _new_id()
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".mask-export-", dir=root) as temporary:
         staged = Path(temporary) / "export"
         staged.mkdir()
-        for kind, name in BUNDLE.items():
-            copy_one = shutil.copytree if paths[kind].is_dir() else shutil.copyfile
-            copy_one(paths[kind], staged / name)
-        stored = sorted(path for path in staged.rglob("*") if path.is_file())
+        for path in paths.values():
+            shutil.copyfile(path, staged / path.name)
         records = {
             kind: json.loads((path.parent / "export.json").read_text())
             for kind, path in paths.items()
@@ -529,17 +422,17 @@ def export_run(
             "usability_outputs": list(USABILITY_OUTPUTS),
             "thresholds": {"orientation": CONFIG["threshold"], "usability": threshold},
             "files": {
-                name: {"export": kind, "versions": records[kind]["versions"]}
-                for kind, name in BUNDLE.items()
+                path.name: {"export": kind, "versions": records[kind]["versions"]}
+                for kind, path in paths.items()
             },
-            "file_sha256": {str(path.relative_to(staged)): _sha256(path) for path in stored},
+            "file_sha256": {path.name: _sha256(staged / path.name) for path in paths.values()},
             "parity": {
                 "reference": PARITY_REFERENCE,
                 "split": "validation",
                 "threads": BUNDLE_THREADS,
                 "rule": PARITY_RULE,
                 "checks": checks,
-                "passed": all(check.get("passed", True) for check in checks),
+                "passed": all(check["passed"] for check in checks),
             },
             "environment": _budget_environment(),
             **provenance,
@@ -562,7 +455,6 @@ def _verdict(check: dict) -> str:
 
 def _export_summary(manifest: dict) -> str:
     parity = manifest["parity"]
-    ok = [check for check in parity["checks"] if check["status"] == "ok"]
     lines = [
         f"# Mask export {manifest['export_id']}",
         "",
@@ -581,20 +473,21 @@ def _export_summary(manifest: dict) -> str:
         "|---|---|---:|" + "---:|" * (len(OUTPUTS) + 1) + "---|---:|---:|",
     ]
     for check in parity["checks"]:
-        head = f"| {check['runtime']} | `{check['file']}` | "
-        if check["status"] != "ok":
-            lines.append(f"{head}– |" + " |" * (len(OUTPUTS) + 1) + f" {check['error']} | | |")
-            continue
         cells = " | ".join(f"{check['max_abs'][output]:.1e}" for output in OUTPUTS)
         changed = check["disagreements"]
         lines.append(
-            f"{head}{check['images']} | {cells} | {check['max_alpha']:.1e} | "
+            f"| {check['runtime']} | `{check['file']}` | {check['images']} | {cells} | "
+            f"{check['max_alpha']:.1e} | "
             f"{'yes' if check['within_tolerance'] else '**no**'} | {len(changed)} | "
             f"{sum(not change['allowed'] for change in changed)} |"
         )
-    largest = ", ".join(f"{k} {v:.1f}" for k, v in ok[0]["largest_logit"].items())
+    largest = ", ".join(f"{k} {v:.1f}" for k, v in parity["checks"][0]["largest_logit"].items())
     lines += ["", f"Largest logits of the reference: {largest}."]
-    changes = [(check["runtime"], change) for check in ok for change in check["disagreements"]]
+    changes = [
+        (check["runtime"], change)
+        for check in parity["checks"]
+        for change in check["disagreements"]
+    ]
     if changes:
         lines += [
             "",
@@ -659,7 +552,7 @@ def score_run(
     (check,) = compare(
         ((item.name, *model_input(decode_full(item.raw))) for item in real),
         torch_forward(model),
-        {name: (runtime(name).precision, forward)},
+        {name: forward},
         usability_threshold=threshold,
     )
     agreement = {"reference": PARITY_REFERENCE, "rule": PARITY_RULE, "verdict": _verdict(check)}
@@ -767,13 +660,8 @@ def budget_model(
 
 def thread_limits(name: str, threads: int) -> dict:
     """What a measuring process limits: torch always (it also runs preprocessing and the
-    mask), ONNX Runtime's intra- and inter-op threads, CoreML only its compute units."""
-    spec = runtime(name)
-    return {
-        "torch": threads,
-        "onnxruntime": threads if spec.export == "onnx" else None,
-        "coreml_units": spec.units,
-    }
+    mask), and ONNX Runtime's intra- and inter-op threads."""
+    return {"torch": threads, "onnxruntime": threads if name == "onnx-cpu" else None}
 
 
 def limit_threads(threads: int) -> None:
@@ -851,11 +739,10 @@ def measure(
 
 def parity(frozen: Path, names: list[str], factory, design: str, name: str, threads: int) -> dict:
     """Runtime ``name`` against PyTorch CPU on every image's model input: the largest
-    absolute difference per output, and whether every image is within the runtime's
-    tolerance (``within_tolerance``)."""
+    absolute difference per output, and whether every image is within the tolerance
+    (``within_tolerance``)."""
     reference = factory(design, PARITY_REFERENCE, threads)
     forward = factory(design, name, threads)
-    precision = runtime(name).precision
     largest = dict.fromkeys(OUTPUTS, 0.0)
     within = True
     for image in names:
@@ -863,10 +750,9 @@ def parity(frozen: Path, names: list[str], factory, design: str, name: str, thre
         expected, actual = reference(x, size), forward(x, size)
         for output, got, want in zip(OUTPUTS, actual, expected, strict=True):
             largest[output] = max(largest[output], float(np.abs(got - want).max()))
-            within = within and within_tolerance(got, want, precision)
+            within = within and within_tolerance(got, want)
     return {
         "images": len(names),
-        "precision": precision,
         "max_abs": largest,
         "within_tolerance": within,
     }
@@ -1014,8 +900,6 @@ def _budget_environment() -> dict:
         **environment(),
         "torch": torch.__version__,
         "onnxscript": package("onnxscript"),
-        "coremltools": package("coremltools"),
-        "mps": torch.backends.mps.is_available(),
     }
 
 
@@ -1065,7 +949,7 @@ def budget(
     *,
     usability_threshold: float,
     designs=tuple(DESIGNS),
-    runtimes=tuple(RUNTIMES),
+    runtimes=RUNTIMES,
     threads=(1, 4, 8),
     size: int = MEASURED_SIZE,
     output_root: str | Path = BUDGET_ROOT,
@@ -1090,7 +974,7 @@ def budget(
     """
     designs, runtimes, threads = list(designs), list(runtimes), list(threads)
     for name in runtimes:
-        runtime(name)
+        check_runtime(name)
     for design in designs:
         if design not in DESIGNS:
             raise ValueError(f"unknown mask design {design!r}; known: {', '.join(DESIGNS)}")
@@ -1209,7 +1093,7 @@ def budget(
             f"image as a WebP (quality {WEBP['quality']}, method {WEBP['method']}), at most "
             f"{size} px on the longer side, and encoding is at its largest. Vehicles labelled "
             "left are mirrored. Thread limits apply to torch "
-            "(preprocessing and the mask included) and ONNX Runtime; CoreML has none."
+            "(preprocessing and the mask included) and ONNX Runtime."
         ),
         **_code_provenance(),
     }
@@ -1324,7 +1208,6 @@ def _budget_summary(results: dict) -> str:
         "",
         f"{env['cpu']} ({env['cpu_count']} logical CPUs, {env['machine']}), {env['os']}; "
         f"Python {env['python']}, torch {env['torch']}, onnxruntime {env['onnxruntime']}, "
-        f"onnxscript {env['onnxscript']}, coremltools {env['coremltools']}, numpy "
-        f"{env['numpy']}, Pillow {env['pillow']}; MPS {'yes' if env['mps'] else 'no'}.",
+        f"onnxscript {env['onnxscript']}, numpy {env['numpy']}, Pillow {env['pillow']}.",
     ]
     return "\n".join(lines) + "\n"

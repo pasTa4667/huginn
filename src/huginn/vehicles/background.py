@@ -159,27 +159,14 @@ def model_path(name: str) -> Path:
     return dynamic_model(path) if spec.backend == "aspect" else path
 
 
-RUNTIMES = {
-    "cpu": ["CPUExecutionProvider"],
-    # Local Apple Neural Engine/GPU; unsupported ops fall back to the CPU.
-    "coreml": ["CoreMLExecutionProvider", "CPUExecutionProvider"],
-}
-
-
-def providers(runtime: str) -> list[str]:
-    if runtime not in RUNTIMES:
-        raise ValueError(f"unknown runtime {runtime!r}; choose from {', '.join(RUNTIMES)}")
-    return list(RUNTIMES[runtime])
-
-
-def create_remover(name: str, threads: int, runtime: str = "cpu") -> Remover:
+def create_remover(name: str, threads: int) -> Remover:
     """Load a local session and return ``remover(rgb) -> L mask at source size``."""
     spec = model_spec(name)
     options = session_options(threads)
     if spec.backend == "aspect":
-        return _aspect_remover(model_path(name), options, providers(runtime))
+        return _aspect_remover(model_path(name), options)
     session = _require("rembg").new_session(
-        spec.weights, sess_opts=options, providers=providers(runtime)
+        spec.weights, sess_opts=options, providers=["CPUExecutionProvider"]
     )
 
     def remover(image: Image.Image) -> Image.Image:
@@ -240,11 +227,9 @@ def mask_from_prediction(prediction, size: tuple[int, int]) -> Image.Image:
     return mask.resize(size, Image.Resampling.LANCZOS)
 
 
-def _aspect_remover(path: Path, options, runtime_providers: list[str] | None = None) -> Remover:
+def _aspect_remover(path: Path, options) -> Remover:
     ort = _require("onnxruntime")
-    session = ort.InferenceSession(
-        str(path), options, providers=runtime_providers or providers("cpu")
-    )
+    session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
 
     def remover(image: Image.Image) -> Image.Image:

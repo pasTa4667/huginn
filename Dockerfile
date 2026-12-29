@@ -17,8 +17,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # One optional dependency group to add, e.g. `--build-arg DEPENDENCY_GROUPS=background`
-# for the mask latency budget (onnxruntime, onnx, onnxscript, coremltools). Empty: the
-# main install only.
+# for the mask latency budget (onnxruntime, onnx, onnxscript). Empty: the main install only.
 ARG DEPENDENCY_GROUPS=""
 
 # Install third-party deps first so they cache independently of our sources.
