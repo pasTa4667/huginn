@@ -2216,7 +2216,8 @@ training losses can't be compared if the loss changed.
 - [x] The goal: at most 6 images with a light hole. If it's missed: stop and talk before another
       round. **Missed by one (7);** talked about on 2026-12-29, see below.
 - [ ] A new run is exported and evaluated as in Tasks 13 and 14, and passes on every runtime.
-      Waits for Task 14f, which changes the mask.
+      **Exported** (2026-12-29): `models/20261229T185844.368235Z-4ae8c361df0a467abc53429569e4f169`; all
+      nine runtimes match PyTorch within tolerance, no decision changes. The evaluation is still open.
 
 **Limits:** 12 images are few, so a small change can be chance. Only a clear drop counts as proof
 that the fix works, and the sheets matter as much as the count.
