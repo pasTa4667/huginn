@@ -2144,9 +2144,9 @@ what helped:
 
 **Acceptance criteria:**
 - [x] The choice and its reason are recorded here before the code is written.
-- [ ] Loss: with the extra weight at 0, it's today's loss exactly. Runs record the weight.
-- [ ] Data: the rules of Tasks 11 and 12d still hold (exact labels, same seed gives the same
-      bytes, no car or place in both splits), and Felix approves the sheets.
+- [x] Loss: not needed, the choice below is the data only.
+- [x] Data: the rules of Tasks 11 and 12d still hold (exact labels, same seed gives the same
+      bytes, no car or place in both splits), and Felix approves the sheets (2026-12-29).
 
 **Choice** (2026-12-28, before the code): **the data; the loss stays as it is.** Near-white panels
 are too rare (Task 14c), and Felix agreed to brighten pasted cars.
@@ -2165,8 +2165,9 @@ are too rare (Task 14c), and Felix agreed to brighten pasted cars.
 `datasets/20261228T174819.494972Z-4e45d3e0f1814733be37da2479d46c21`, 7,134 train and 1,250 validation
 images. Exactly the five are gone; every other row and mask is identical.
 
-**Status** (2026-12-28): code done (commit `38b7d35`), composites made. **Open: Felix approves the
-sheets** `checks/task14d/bright_white.jpg`, `bright_off_white.jpg` and `bright_studio.jpg`.
+**Status** (2026-12-28): code done (commit `38b7d35`), composites made. Sheets:
+`checks/task14d/bright_white.jpg`, `bright_off_white.jpg` and `bright_studio.jpg`; Felix found missing
+roofs on them, see the second round below.
 - **Composites:** `synthetic/20261228T182850.466979Z-e286d0768fac43c5b0eada48708d48cb`, 4,500 train and
   900 validation. 1,515 of the train ones are at least 20% near-white (40 of 3,000 before).
 - **Checked:** every label is exact, and no car or near-duplicate group is in both splits. The 600
@@ -2180,6 +2181,23 @@ sheets** `checks/task14d/bright_white.jpg`, `bright_off_white.jpg` and `bright_s
   from run to run, in the old code too, if an epoch ends with a small batch; also with one thread.
   The cause isn't known. The README said otherwise and is corrected. For Task 14e it means that
   part of a small difference between two runs can be chance.
+
+**Second round** (2026-12-29): **roofs were missing in the sources.** Felix found cars on the sheets whose
+roof strip above the windscreen is cut away. The source PNG itself lacks it, so the label is exact but
+teaches the hole. All 276 light cars are on `checks/task14d/roofs-1.jpg` to `roofs-7.jpg`; Felix rejected
+14 of them (`late-rejections-3.csv`): 13 as `missing_part`, one of these in validation (`3e18fef0`), and
+39 as `edge` (a blurred 40×27 px image).
+- **Kept:** 73 (Felix: fine), 30 (a small step in the roof), see-through windows (the guide allows
+  them), and 20, 22 and 29, whose dotted edge is in the source's own pixels; their labels are complete.
+- **Dataset:** `datasets/20261229T102142.757328Z-3f88adc093d7417181df8c7aa4e84b62`, 7,121 train and 1,249
+  validation images. Exactly the 14 are gone; every other row and mask is identical.
+- **Composites:** `synthetic/20261229T102146.840156Z-6ade1207506c4cb0a204e7cc8dd4c53d`, 4,500 train and 900
+  validation, none from a rejected car. The checks above pass again. These replace the ones above; the
+  other datasets and composites of 2026-12-29 are superseded too.
+- **For Task 14e:** only 98 of the 600 old validation composites are still the same, so today's `w64e`
+  has to be scored on the new ones too. On the 1,249 real images it still has 12 light holes.
+- **Approved by Felix** (2026-12-29): `checks/task14d/bright_white-3.jpg`, `bright_off_white-3.jpg` and
+  `bright_studio-3.jpg`. Task 14e's training waits for his go.
 
 **Dependencies:** Task 14c. **Files:** `mask_model.py` or `mask_synthetic.py`, `cli.py`, tests,
 `README.md`. **Scope:** Small to medium
