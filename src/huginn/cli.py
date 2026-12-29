@@ -729,6 +729,7 @@ def _mask_train(args: argparse.Namespace) -> int:
                 approve_checkpoint_b=args.approve_checkpoint_b,
                 epochs=args.epochs,
                 smoke_steps=args.smoke_steps,
+                device=args.device,
                 output_root=args.output_root,
                 should_stop=stop,
                 log=partial(print, flush=True),
@@ -990,11 +991,11 @@ def _add_mask_commands(vehicles) -> None:
     synthesize.set_defaults(func=_mask_synthesize)
     train = mask.add_parser(
         "train",
-        help="train one design's decoder on a mask dataset and its composites (CPU)",
+        help="train one design's decoder on a mask dataset and its composites",
         description=(
             "Only the decoder is trained; the encoder and both existing heads stay as they "
-            "are. Keeps the epoch with the lowest loss on real validation images. Takes hours; "
-            "Ctrl-C ends it and publishes the best epoch so far."
+            "are. Keeps the epoch with the lowest loss on real validation images. Takes hours on "
+            "the CPU; Ctrl-C ends it and publishes the best epoch so far."
         ),
     )
     train.add_argument("dataset", help="frozen mask dataset directory")
@@ -1004,6 +1005,9 @@ def _add_mask_commands(vehicles) -> None:
     train.add_argument("--epochs", type=int, default=20)
     train.add_argument(
         "--smoke-steps", type=int, help="2: check the machinery with two updates; not usable"
+    )
+    train.add_argument(
+        "--device", choices=("cpu", "mps"), default="cpu", help="mps: the Mac's GPU, 7x faster"
     )
     train.add_argument(
         "--approve-checkpoint-b",

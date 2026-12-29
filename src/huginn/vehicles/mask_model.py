@@ -739,7 +739,6 @@ SMOKE_STEPS = 2
 PREVIEW = {"real": 5, "composites": 3}  # validation images on every epoch's sheet
 SETTINGS = {
     "seed": 42,
-    "device": "cpu",
     "batch_size": 32,
     "optimizer": "AdamW",
     "learning_rate": 2e-3,
@@ -756,6 +755,7 @@ class Frames:
 
     images: torch.Tensor  # (N, 3, 224, 224)
     targets: torch.Tensor  # (N, 1, 224, 224)
+    device: str = "cpu"  # where the batches go
 
     def __len__(self) -> int:
         return len(self.images)
@@ -770,10 +770,12 @@ class Frames:
         if flip is not None:
             x[flip], y[flip] = x[flip].flip(-1), y[flip].flip(-1)
         x = normalize(x.float().div(255), spec["mean"], spec["std"])
-        return x, y.float().div(255)
+        return x.to(self.device), y.float().div(255).to(self.device)
 
 
-def load_frames(pairs: Iterable[tuple[bytes, Image.Image]], count: int) -> Frames:
+def load_frames(
+    pairs: Iterable[tuple[bytes, Image.Image]], count: int, device: str = "cpu"
+) -> Frames:
     """``count`` pairs of encoded image and L label alpha, prepared for training.
 
     The label gets the input's geometry and filter; its padding is background.
@@ -785,7 +787,7 @@ def load_frames(pairs: Iterable[tuple[bytes, Image.Image]], count: int) -> Frame
         targets[i, 0] = ImageOps.pad(
             label, (INPUT, INPUT), method=Image.Resampling.LANCZOS, color=0
         )
-    return Frames(torch.from_numpy(images).permute(0, 3, 1, 2), torch.from_numpy(targets))
+    return Frames(torch.from_numpy(images).permute(0, 3, 1, 2), torch.from_numpy(targets), device)
 
 
 def mask_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -900,9 +902,11 @@ def _replace(target: Path, write: Callable[[Path], None]) -> None:
     os.replace(staged, target)
 
 
-def _write_preview(model: VehicleModel, preview: list[Item], directory: Path) -> None:
+def _write_preview(
+    model: VehicleModel, preview: list[Item], directory: Path, device: str = "cpu"
+) -> None:
     """A sheet of the current masks through the timed path, each with its IoU."""
-    forward = torch_forward(model)
+    forward = torch_forward(model, device)
     shown = []
     for number, item in enumerate(preview, start=1):
         alpha = predict(item.raw, forward, usability_threshold=0.5).alpha  # answers unused
@@ -935,11 +939,13 @@ def train_mask(
     approve_checkpoint_b: bool = False,
     epochs: int = EPOCHS,
     smoke_steps: int | None = None,
+    device: str = "cpu",
     output_root: str | Path = RUNS_ROOT,
     should_stop: Callable[[], str | None] = lambda: None,
     log: Callable[[str], None] = print,
 ) -> Path:
-    """Train ``design``'s decoder on the CPU and publish it; every input is only read.
+    """Train ``design``'s decoder and publish it; every input is only read. ``device`` is
+    ``cpu`` or ``mps``, the Apple GPU: faster, but rounded differently.
 
     Trains on the train split's images and composites, with random mirroring. The run holds
     ``decoder.pt``, ``history.json``, a manifest that names every input by checksum, and
@@ -984,13 +990,14 @@ def train_mask(
 
     def frames(chosen) -> Frames:
         pairs = ((source.image(row), source.label(row)) for source, row in chosen)
-        return load_frames(pairs, len(chosen))
+        return load_frames(pairs, len(chosen), device)
 
     train = frames([*parts["train"]["real"], *parts["train"]["composites"]])
     validation = None if smoke_steps else tuple(map(frames, parts["validation"].values()))
     log(f"{design}: {json.dumps(counts)}, loaded in {perf_counter() - started:.0f} s")
-    probe = train.batch(torch.arange(min(8, len(train))))[0]
-    before = _frozen_fingerprint(model, probe)
+    probe = train.batch(torch.arange(min(8, len(train))))[0].cpu()
+    before = _frozen_fingerprint(model, probe)  # both times on the CPU, to compare every bit
+    model.to(device)
     chooser, preview = random.Random(SETTINGS["seed"]), []
     for kind, chosen in parts["validation"].items():
         # An image that is already cut out looks right with any mask: its own alpha bounds it.
@@ -1011,7 +1018,7 @@ def train_mask(
             _replace(work / "decoder.pt", lambda path: torch.save(model.mask.state_dict(), path))
         _replace(work / "history.json", lambda path: _json(path, history))
         if preview:
-            _write_preview(model, preview, work / "sheets" / f"epoch-{entry['epoch']:02}")
+            _write_preview(model, preview, work / "sheets" / f"epoch-{entry['epoch']:02}", device)
         now = perf_counter()
         line = {"best_epoch": best and best["epoch"], "seconds": round(now - epoch_started, 1)}
         epoch_started = now
@@ -1021,7 +1028,7 @@ def train_mask(
     history, stopped = fit_decoder(
         model, train, validation, steps, after_epoch=after_epoch, should_stop=should_stop
     )
-    if not history or _frozen_fingerprint(model, probe) != before:
+    if not history or _frozen_fingerprint(model.cpu(), probe) != before:
         shutil.rmtree(work)
         if not history:
             raise ValueError("stopped before the first epoch was finished; nothing to keep")
@@ -1055,7 +1062,7 @@ def train_mask(
         "epochs": {"planned": None if smoke_steps else epochs, "done": len(history)},
         "stopped": stopped,
         "steps": sum(entry["steps"] for entry in history),
-        "settings": SETTINGS,
+        "settings": SETTINGS | {"device": device},
         "counts": counts,
         "seconds": round(perf_counter() - started, 1),
         "environment": {

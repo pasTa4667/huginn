@@ -2316,14 +2316,33 @@ Loading, validation and the sheets come on top. Keeping the frozen encoder's out
 save at most a quarter of the CPU's time.
 
 **Acceptance criteria:**
-- [ ] Both decoders are scored on the CPU, side by side as in Task 14e.
-- [ ] Same quality means: no category's IoU differs by more than 0.002, at most 10% of the simulated
+- [x] Both decoders are scored on the CPU, side by side as in Task 14e.
+- [x] Same quality means: no category's IoU differs by more than 0.002, at most 10% of the simulated
       test sets miss a quality bar, and the light holes are about as many. The last digits will differ;
       they already do between two CPU runs (Task 14d).
-- [ ] The time of the whole run is recorded.
-- [ ] Felix decides whether `mask train` gets the GPU as an option.
+- [x] The time of the whole run is recorded.
+- [x] Felix decides whether `mask train` gets the GPU as an option: yes, kept minimal (2026-12-29).
 
-**Limits:** one run per device doesn't separate the device from chance.
+**Result** (2026-12-29): **the same quality in 31 minutes instead of 3 h 37 min.** Scripts and numbers:
+`checks/task14g/`. Both scored on the CPU, 1,249 validation images:
+
+| | CPU | GPU |
+|---|---:|---:|
+| IoU | 0.9859 | 0.9859 |
+| leakage | 0.26% | 0.25% |
+| simulated test sets that miss a quality bar | 6.3% | 6.1% |
+| images with a light hole | 7 | 6 |
+| images with any hole | 15 | 18 |
+| leakage on photos (12 images) | 3.46% | 3.76% |
+
+- **The largest IoU difference in a category is 0.0008** (`alpha_matte`, three images).
+- **One light hole more or less is chance:** the same training gave 7 and 6. The CPU run stays; the
+  GPU run was a throwaway test and isn't better because of one image.
+- **The option:** `mask train --device mps`; the CPU stays the default. The manifest records the
+  device. The check that the frozen parts didn't change runs on the CPU both times.
+
+**Limits:** one run per device doesn't separate the device from chance. That also goes for the
+photos, which leak slightly more on the GPU.
 
 **Dependencies:** Task 14e. Doesn't block Checkpoint C. **Scope:** Small
 

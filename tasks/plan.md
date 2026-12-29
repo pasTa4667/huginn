@@ -67,9 +67,8 @@ final test, once ─────────────────────
 - **Targets and loss.** The label alpha is mapped into the 224 padded frame with the
   same geometry as the input; the padding's target is 0. The loss is BCE on the soft
   alpha plus a soft-IoU term.
-- **Training** runs on CPU with seed 42 for reproducibility, like the orientation run.
-  Switching to MPS, if CPU is too slow, needs asking first. Asked on 2026-12-29: Task 14g tries
-  it, because a run takes 3.6 h on the CPU and perhaps 20 min on the GPU.
+- **Training** runs with seed 42, on the CPU by default. Since 2026-12-29 `--device mps` trains on
+  the Mac's GPU: the same quality in half an hour instead of 3.6 h (Task 14g).
 - **Cheap fixes before training runs** (2026-12-29). Look at the failures, try a rule after the
   forward pass, then a small experiment on the hard images. A full run confirms a fix that already
   looks good; it isn't how we search for one.

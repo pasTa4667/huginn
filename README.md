@@ -690,11 +690,12 @@ Look at the sheets before training.
 uv run huginn vehicles mask train data/vehicles/mask/datasets/<dataset-id> \
   --synthetic data/vehicles/mask/synthetic/<synthetic-id> \
   --usability-run data/vehicles/usability/runs/<run-id> \
-  --design w64e --approve-checkpoint-b [--epochs 20]
+  --design w64e --approve-checkpoint-b [--epochs 20] [--device mps]
 ```
 
-It trains one design's decoder on the CPU and takes hours, so plug the Mac in. You can stop it at
-any time and keep the best epoch, but not continue it later.
+It trains one design's decoder: about 3.6 h on the CPU, or half an hour on the Mac's GPU with
+`--device mps`. Plug the Mac in. You can stop it at any time and keep the best epoch, but not
+continue it later.
 The encoder and both existing heads stay frozen: the run fails if one of their weights or
 answers changes by a single bit.
 
@@ -704,6 +705,7 @@ answers changes by a single bit.
 - **Settings:** AdamW, batches of 32, learning rate 0.002 falling to 0 along a cosine, seed 42.
   The same seed gives the same start, order and mirroring. The weights can still differ in the
   last digits from run to run, also with one thread, so two long runs may not end up identical.
+  CPU and GPU round differently too; in a trial, both gave the same quality (Task 14g).
 - **Selection:** the earliest epoch with the lowest loss on real validation images. The loss on
   validation composites is recorded next to it, but doesn't choose.
 - **Watching it:** every epoch prints a line with the training loss and, for real validation

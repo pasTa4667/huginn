@@ -3193,6 +3193,28 @@ def test_the_same_seed_trains_the_same_decoder(training_inputs, tmp_path):
     assert all(torch.equal(value, states[1][key]) for key, value in states[0].items())
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+def test_the_gpu_trains_the_same_decoder_but_for_rounding(training_inputs, tmp_path):
+    from huginn.cli import main
+
+    cpu, history, manifest = _train(training_inputs, tmp_path)
+    command = ["vehicles", "mask", "train", str(training_inputs["dataset"]), "--design", "w16"]
+    command += ["--synthetic", str(training_inputs["synthetic"]), "--epochs", "2"]
+    command += ["--usability-run", str(training_inputs["usability_run"])]
+    command += ["--output-root", str(tmp_path / "gpu"), "--approve-checkpoint-b"]
+    assert main([*command, "--device", "mps"]) == 0
+    (gpu,) = (tmp_path / "gpu").glob("2*")
+    stored = json.loads((gpu / "manifest.json").read_text())
+    assert manifest["settings"] == model.SETTINGS | {"device": "cpu"}
+    assert stored["settings"] == model.SETTINGS | {"device": "mps"}
+    for ours, theirs in zip(history, json.loads((gpu / "history.json").read_text()), strict=True):
+        assert ours == pytest.approx(theirs, rel=1e-2)
+    states = [model.load_mask_run(run)[1].mask.state_dict() for run in (cpu, gpu)]
+    assert all(value.device.type == "cpu" for value in states[1].values())
+    for key, value in states[0].items():
+        assert torch.allclose(value.float(), states[1][key].float(), atol=1e-2), key
+
+
 def _stop_after(checks: int):
     """Asks to stop at the check after ``checks`` others; there is one per batch."""
     left = [checks]
