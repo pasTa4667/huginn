@@ -2271,8 +2271,10 @@ round's rule was that such a step comes back to Felix first; he agreed on 2026-1
 **Acceptance criteria:**
 - [x] The rule is part of the timed path's mask step, so the budget, validation and the final test all
       use it.
-- [ ] The report says how many images it changed (`filled`). Every changed validation image is on a
+- [x] The report says how many images it changed (`filled`). Every changed validation image is on a
       sheet, and Felix approves them: `checks/task14f/filled-1.jpg` to `filled-6.jpg`, 60 images.
+      **Kept** (Felix, 2026-12-29): the worse ones are hardly worse, the better ones a little better,
+      and it takes almost no extra time.
 - [x] At most 6 validation images have a light hole, no category's IoU drops, and leakage doesn't rise.
 - [x] Its time is reported on this Mac: 0.5 ms more on average, 1.1 ms at p95. Task 8g measures it on
       the x86 target.
