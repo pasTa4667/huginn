@@ -2209,22 +2209,127 @@ Compare it image by image with today's `w64e` on the same validation split, at t
 training losses can't be compared if the loss changed.
 
 **Acceptance criteria:**
-- [ ] Side by side: images above 1% `missing` and `missing_light`, and Task 12e's table.
-- [ ] The new run replaces today's if fewer images have a light hole, no category's IoU drops by
+- [x] Side by side: images above 1% `missing` and `missing_light`, and Task 12e's table.
+- [x] The new run replaces today's if fewer images have a light hole, no category's IoU drops by
       more than 0.002, and at most 10% of the simulated test sets miss a quality bar (5.0% today).
       Otherwise today's stays.
-- [ ] The goal: at most 6 images with a light hole. If it's missed: stop and talk before another
-      round.
+- [x] The goal: at most 6 images with a light hole. If it's missed: stop and talk before another
+      round. **Missed by one (7);** talked about on 2026-12-29, see below.
 - [ ] A new run is exported and evaluated as in Tasks 13 and 14, and passes on every runtime.
+      Waits for Task 14f, which changes the mask.
 
 **Limits:** 12 images are few, so a small change can be chance. Only a clear drop counts as proof
 that the fix works, and the sheets matter as much as the count.
 
+**Trained** (2026-12-29, 12:11, 3.6 h, clean code, settings unchanged):
+`runs/20261229T111154.065491Z-89cde70de60d46d38ce25dc0092ae0c8`, epoch 19 of 20. Scripts, numbers and
+sheets: `checks/task14e/`.
+
+`w64e`, both runs on the new validation split (1,249 images, source size, PyTorch):
+
+| | old | new |
+|---|---:|---:|
+| images with a light hole (above 1%) | 12 | **7** |
+| of these, above 2% | 3 | 3 |
+| images with any hole (above 1%) | 21 | 15 |
+| light vehicles with a light hole (283) | 8 | 5 |
+| composites with a light hole (900) | 1 | 0 |
+
+| | images | IoU, old | IoU, new | leakage, old | leakage, new |
+|---|---:|---:|---:|---:|---:|
+| all real images | 1,249 | 0.9859 | 0.9859 | 0.25% | 0.26% |
+| `white` | 693 | 0.9852 | 0.9849 | 0.17% | 0.19% |
+| `alpha` | 444 | 0.9893 | 0.9897 | 0.23% | 0.24% |
+| `alpha_matte` | 3 | 0.9762 | 0.9790 | 0.03% | 0.04% |
+| `other` | 109 | 0.9764 | 0.9764 | 0.85% | 0.83% |
+| of these, photo | 12 | 0.9450 | 0.9457 | 3.70% | 3.46% |
+| of these, grey studio | 5 | 0.9674 | 0.9681 | 3.63% | 3.72% |
+| weighted like the frozen set | - | - | - | 0.34% | 0.34% |
+| composites: the three bright backgrounds | 300 | 0.9719 | 0.9771 | 0.17% | 0.12% |
+| composites: the six older ones | 600 | 0.9738 | 0.9752 | 0.32% | 0.28% |
+
+- **The new run replaces the old one** (Felix, 2026-12-29). It meets the rule: fewer light holes, the
+  largest IoU drop in a category is 0.0003, and 6.3% of the simulated test sets miss a quality bar
+  (5.0% before, limit 10%).
+- **It isn't the clear drop that would prove the fix.** The five images that left the list only went
+  from 1.1–1.6% to 0.8–0.9%, and their holes are still visible. No image gained a light hole.
+- **The largest holes remain:** a white Lamborghini (`bf636a7a`, 6.7% to 5.6%), a box truck
+  (`577aa5e2`, 4.3% to 6.2%) and a Jimny (`2cb70d4f`, 2.2% to 2.3%). Two of the seven are mostly
+  windscreens (`74d9368a`, `2b602a70`).
+- **Slightly worse:** ground shadows on white; the worst is a Hertz van (`b83fcf15`, 5.1% to 9.7%).
+- **No second round with the loss.** Filling the holes after the forward pass does more and needs no
+  training (Task 14f).
+
 **Dependencies:** Task 14d. **Scope:** Small, plus the training
+
+## Task 14f: Fill enclosed light holes
+
+**Description:** A rule after the forward pass, not training. A see-through area that the vehicle fully
+encloses becomes solid if most of it is light and opaque in the source. The quality round's rule was
+that such a step comes back to Felix first; it did on 2026-12-29. Not started.
+
+**Measured with a throwaway script** (`checks/task14e/fill3.py`, 1,249 validation images, PyTorch):
+
+| | light holes | with the rule | IoU | with the rule |
+|---|---:|---:|---:|---:|
+| old `w64e` | 12 | 5 | 0.98585 | 0.98598 |
+| new `w64e` | 7 | **2** | 0.98586 | 0.98598 |
+
+- **Leakage doesn't change.** With the new run, 23 images gain more than 0.001 IoU and 4 lose more
+  than that, 0.006 at most (`5d54f9f7`).
+- **Why only light and opaque areas:** filling every hole (`fill.py`) also closed real see-through
+  windows in 79 images, and IoU fell to 0.9842. Most are transparent in the source or show a yellow
+  banner.
+- **What's left:** `bf636a7a` (5.5%), whose hole is open to the background, and `456dec23` (1.3%).
+- **These numbers flatter the rule:** it was chosen on the same validation images.
+
+**Acceptance criteria:**
+- [ ] The rule is part of the timed path's mask step, so the budget, validation and the final test all
+      use it. Light means the same as in `missing_body`.
+- [ ] The report says how many images it changed. Every changed validation image is on a sheet, and
+      Felix approves them.
+- [ ] At most 6 validation images have a light hole, no category's IoU drops, and leakage doesn't rise.
+- [ ] Its time is reported on this Mac. Task 8g measures it on the x86 target.
+- [ ] Decided: SciPy as a direct dependency (today it only comes with scikit-learn) or our own
+      labelling. `vision` will need the same rule in Rust.
+
+**Verification:** standard checks; then Task 14e's last criterion, the export and all ten runtimes.
+
+**Dependencies:** Task 14e. **Files:** `mask_model.py`, tests, `README.md`, `SPEC-mask-head.md`.
+**Scope:** Small
+
+## Task 14g: Does training on the GPU give the same quality?
+
+**Description:** Repeat Task 14e's training on this Mac's GPU (PyTorch's MPS backend) with the same
+data, seed, start, order and mirroring, and compare the two decoders on validation. A throwaway
+script, nothing published. The plan asked for Felix's approval before switching to MPS; he gave it for
+this trial on 2026-12-29.
+
+**Why:** 25 training steps on random inputs (`checks/task14e/speed.py`), per batch of 32:
+
+| | encoder | decoder | 7,280 steps |
+|---|---:|---:|---:|
+| CPU | 0.40 s | 1.28 s | 204 min |
+| GPU | 0.04 s | 0.10 s | 17 min |
+
+Loading, validation and the sheets come on top. Keeping the frozen encoder's outputs instead would
+save at most a quarter of the CPU's time.
+
+**Acceptance criteria:**
+- [ ] Both decoders are scored on the CPU, side by side as in Task 14e.
+- [ ] Same quality means: no category's IoU differs by more than 0.002, at most 10% of the simulated
+      test sets miss a quality bar, and the light holes are about as many. The last digits will differ;
+      they already do between two CPU runs (Task 14d).
+- [ ] The time of the whole run is recorded.
+- [ ] Felix decides whether `mask train` gets the GPU as an option.
+
+**Limits:** one run per device doesn't separate the device from chance.
+
+**Dependencies:** Task 14e. Doesn't block Checkpoint C. **Scope:** Small
 
 ### Checkpoint C: Selection
 
-Waits for Tasks 14b–14e.
+Waits for Tasks 14b–14f.
 
 - [ ] Validation reports reviewed for every trained design.
 - [ ] One run and its runtime selected, its exports verified, and the choice recorded

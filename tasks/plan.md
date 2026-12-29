@@ -68,7 +68,13 @@ final test, once ─────────────────────
   same geometry as the input; the padding's target is 0. The loss is BCE on the soft
   alpha plus a soft-IoU term.
 - **Training** runs on CPU with seed 42 for reproducibility, like the orientation run.
-  Switching to MPS, if CPU is too slow, needs asking first.
+  Switching to MPS, if CPU is too slow, needs asking first. Asked on 2026-12-29: Task 14g tries
+  it, because a run takes 3.6 h on the CPU and perhaps 20 min on the GPU.
+- **Cheap fixes before training runs** (2026-12-29). Look at the failures, try a rule after the
+  forward pass, then a small experiment on the hard images. A full run confirms a fix that already
+  looks good; it isn't how we search for one.
+- **Light holes are filled after the forward pass** (Task 14f), only where the vehicle encloses them
+  and the source is light and opaque there.
 - **Measurement** follows the `u2net-aspect` benchmark:
   - each (design, runtime) pair runs in a fresh spawned process with explicit thread
     limits: torch threads, ONNX Runtime intra- and inter-op threads, CoreML compute
@@ -123,7 +129,7 @@ final test, once ─────────────────────
 | 2. Labels | 4–5 | the first teacher session has run |
 | 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: designs and runtime chosen (done 2026-12-24) |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
-| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14e | C: one run and its runtime selected; what speed work comes before the test |
+| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14g | C: one run and its runtime selected; what speed work comes before the test |
 | 6. Latency of the trained model, final test | 8g, 15 | D: the test has run once; outcome recorded |
 
 ## Working agreement per task
@@ -143,7 +149,7 @@ final test, once ─────────────────────
 | Near-duplicates of frozen images leak into training | High: the test would be worth nothing | dHash exclusion, normal and mirrored, before the teacher run; a sheet of the exclusions is checked in Task 4 |
 | Frozen features too weak for clean edges | High | Edge-path designs in the budget; composites for hard backgrounds; unfreezing only after asking |
 | Photo and studio backgrounds leak, and the final test has more of them than validation | High: about 41% risk of missing the leakage bar (rough) | Tasks 12b–12e (proposed): check that the decoder can learn them, correct wrong labels, add such composites, train again |
-| White panels turn see-through, and no bar catches it | High: visible in dark mode, on 12 of 1,250 validation images | Tasks 14b–14e: measure it, find the cause, fix the data or the loss, train again. Reported in the final test, not a bar |
+| White panels turn see-through, and no bar catches it | High: visible in dark mode, on 12 of 1,250 validation images | Tasks 14b–14e: measured, more near-white cars in the data, trained again: 7 images. Task 14f fills enclosed light holes (2 in a trial). Reported in the final test, not a bar |
 | Pasted cars look different from real photos | Med: better composites, but no better real images | Real photo and studio images decide in Task 12e, composites only support |
 | The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside. The ONNX Runtime CoreML EP is used if its masks match the CPU's |
 | CoreML conversion fails or falls back to other compute units, as with u2net's ML program | Med | Recorded per runtime in the budget; the other runtimes still count |
