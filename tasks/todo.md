@@ -2591,7 +2591,8 @@ no scoring), and the report includes both.
 - [x] A second attempt fails before inference, even after an interrupted first one.
 - [x] Without both flags, nothing runs.
 - [x] The report states pass or fail per bar, and the latency verdict.
-- [ ] Felix has reviewed the worst-image sheets.
+- [x] Felix has reviewed the worst-image sheets (2026-12-30): **several cutouts aren't good enough,**
+      see Task 17.
 
 **Run once, passed** (2026-12-30, approved by Felix, commit `20c4323`). The frozen set is used up:
 ledger entry `80fb1f34….json`. Report:
@@ -2609,8 +2610,9 @@ ledger entry `80fb1f34….json`. Report:
 - **No image has a hole** above 1% of the body; the largest is 0.92%.
 - **Two of the 140 are below 0.95 IoU:** a white Hertz pickup with an open load frame (`1b3f8e59`,
   0.887) and a grey van whose light backdrop partly stays, visible in dark mode (`8ea2563e`, 0.925).
-- **Otherwise small things:** soft light edges on dark, yellow edges on the yellow banners, and some
-  ground shadow left between the wheels.
+- **More than small things,** as Felix's review showed: the list is in Task 17. The bars are averages
+  over 140 images, so they hide single bad cutouts, and 19 of the 20 worst count as usable.
+- **It holds for the suppliers we had.** Many others were never in our data (Task 16).
 
 **Prepared** (2026-12-30):
 - **The latency reports are an argument** (`--latency`), not in the plan. They must belong to the same
@@ -2636,7 +2638,98 @@ worst-image sheets on light and dark.
 
 **Scope:** Medium
 
+## Task 16: More images, from suppliers we don't have
+
+**Open, for a new session** (noted 2026-12-30). Nothing is downloaded yet.
+
+**Why:** the frozen set is used up, and the rest of the snapshot is in training and validation. A new
+final test needs new images. And 46% of our eligible images come from one supplier.
+
+**What we know** (read-only look at `ac-mono` and `ac-assets`; integration, 14 December):
+- **`ac-assets` only has the images we host ourselves.** 148 of 247 suppliers use `api_url`: their
+  image link comes with the live offer. Of 109 of these (one is a test dummy) we have no image at all.
+- **946 links without any search:** 859 from the recorded supplier responses in `ac-mono`'s tests, 87
+  from the one supplier catalogue. Some will be dead, or logos.
+- **`ac-assets` has grown a little:** 127 new images that aren't near-duplicates, mostly easy cutouts.
+- **Names, addresses and links** are in `checks/task16/` (`NOTES.md`, `links.json`,
+  `find_links.py`), not in Git.
+
+**Steps:**
+- [ ] Felix's OK for the downloads: they go from this Mac to the suppliers' servers.
+- [ ] Download the links, each once and slowly, with size and type limits, into a new folder in
+      `data/`. Keep link and supplier per image.
+- [ ] Drop broken files, logos, duplicates and near-duplicates of what we have. Count per supplier.
+- [ ] Set the new test images aside before the model sees any of them, spread over the suppliers.
+- [ ] Then decide about real searches, only for suppliers still missing. Two connections with 51 of the
+      109 unseen suppliers have almost no recorded link. To find out first: does integration return
+      real images, do suppliers limit or charge for searches, and where can the link be read before
+      `ac-mono` encrypts it. The finished CDN images don't help: they're cropped and mirrored.
+- [ ] A bar per image for the next test, for example the share of cutouts that look good by eye.
+
+**Dependencies:** none. **Scope:** Medium
+
+## Task 17: The visible defects
+
+**Open, for a new session** (noted 2026-12-30). From Felix's review of the final test's sheets
+(`reports/20261230T115436.083364Z-040093cf18984d5d8ba2fccaea1b0dba/sheets/`):
+
+| No. | Defect |
+|---|---|
+| 11 | parts of the dark front bumper are missing |
+| 5, 12, 13 | yellow stays in the windows (12) or as a line around windows and car (5, 13) |
+| 9, 15 | rest of a checkerboard at the edge; a white patch in the corner, visible on dark |
+| 18, 20 | rests of the ground shadow |
+| 1, 2 | background in an open load frame; parts of a light backdrop around the car |
+
+- [ ] Count each defect on **validation**, not on the used-up test set: yellow backgrounds, missing
+      dark parts, shadows, leftover background.
+- [ ] Per defect: fix it, call the image unusable, or accept it. Cheap fixes first (plan). Calling
+      every yellow image unusable would reject all 13 yellow ones of the 140.
+- [ ] The labelling guide allows solid and see-through windows. Decide whether that stays.
+- [ ] Usability only sees the source image. Decide whether the finished cutout needs a check too.
+
+A change to the mask makes Task 15's result void, so it needs Task 16's new test images.
+
+**Dependencies:** Task 16 for the next test only. **Scope:** Medium to large
+
+## Task 18: Clean up `data/`
+
+**Open, for a new session** (asked for by Felix, 2026-12-30). `data/` has 5.9 GB. Git doesn't track it,
+so what is deleted is gone. Show Felix the final list with sizes before deleting anything.
+
+**Probably not needed any more,** about 2.9 GB (paths below `data/vehicles/`):
+
+| What | Size |
+|---|---:|
+| `mask/synthetic/`: all but `20261229T102146…` | 1.4 GB |
+| `mask/exports/`: a cache, rebuilt when needed. Keep `598c2aae…`, the selected run's | 0.6 GB |
+| `mask/models/`: all but `20261229T185844…` | 0.3 GB |
+| `mask/datasets/`: all but `20261229T102142…` | 0.3 GB |
+| `usability/features/`: a cache, rebuilt when needed | 0.3 GB |
+
+**To look at first:** `normalized/` (179 MB, from before this spec, nothing refers to it),
+`mask/checks/` (407 MB; large: `task14i`, `task8-emulated`, `task14c`), older `mask/runs/` and
+`mask/reports/`, `usability/scratch/`, `pipeline-benchmark-500*`.
+
+**Keep:**
+- `background/eval-sets/` with the hidden `.final-test-evaluations/`: the proof that the test was used.
+- `datasets/` with the hidden `.holdouts/`.
+- `sources/`: the images. The datasets' labels refer to them.
+- What the selected run was made from: `mask/runs/20261229T111154…`, `mask/teacher/` (16.5 h of
+  computing), `mask/labeling/` and `usability/labeling/` (review by hand), `mask/backgrounds/`,
+  `runs/`, `labeling/`, `usability/{runs,datasets,synthetic,mining}/`.
+- `mask/reports/20261230T115436…` (final test), `mask/reports/20261229T195…`, `mask/budget/20261230…`.
+- `mask/checks/task16/`, and the sheets that open tasks refer to: `task14i/missed-*.jpg`.
+
+- [ ] Before deleting, check that no manifest that stays refers to something on the list.
+- [ ] Afterwards the selected run still loads, and `mask evaluate` on validation gives the same scores.
+- [ ] An old run can't be evaluated again without its dataset. Its results stay in this file.
+
+**Dependencies:** none; before Task 16's downloads is a good moment. **Scope:** Small
+
 ### Checkpoint D: Done
+
+**On hold** (2026-12-30) until Task 17 is decided.
 
 - [ ] Every success criterion in the spec checked.
 - [ ] The outcome is recorded in `SPEC-mask-head.md`, `docs/vehicle-mask-head.md` and

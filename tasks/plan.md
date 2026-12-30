@@ -130,7 +130,8 @@ final test, once ─────────────────────
 | 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: designs and runtime chosen (done 2026-12-24) |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
 | 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14i | C: one run and its runtime selected (done 2026-12-30: `w64e`, `onnx-cpu`, f32) |
-| 6. Latency of the trained model, final test | 8g, 15 | D: the test has run once; outcome recorded |
+| 6. Latency of the trained model, final test | 8g, 15 | the test has run once (passed 2026-12-30) |
+| 7. More images, visible defects, clean-up | 16, 17, 18 | D: cutouts good enough by eye; outcome recorded |
 
 ## Working agreement per task
 
@@ -163,6 +164,8 @@ final test, once ─────────────────────
 | Laptop timing noise | Med | Isolated processes, warm-up, mains power with other apps closed. Two budget runs; a third if they differ by more than 10% |
 
 ## Open Questions
+
+**Next session:** Tasks 16 (more images), 17 (visible defects) and 18 (clean up `data/`), in `todo.md`.
 
 None blocking. Int8 was tried before the final test and dropped (Task 14i). Speed work from here
 on must not change the mask, or the test result no longer applies.
