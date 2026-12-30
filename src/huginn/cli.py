@@ -788,17 +788,28 @@ def _mask_export(args: argparse.Namespace) -> int:
 def _mask_evaluate(args: argparse.Namespace) -> int:
     import json
 
-    from huginn.vehicles.mask_runtime import evaluate_run
+    from huginn.vehicles.mask_runtime import evaluate_run, final_test
 
+    options = {
+        "runtime_name": args.runtime,
+        "threads": args.threads,
+        "output_root": args.output_root,
+        "cache_root": args.export_cache,
+    }
     try:
         with _keep_awake():
-            path = evaluate_run(
-                args.run,
-                runtime_name=args.runtime,
-                threads=args.threads,
-                output_root=args.output_root,
-                cache_root=args.export_cache,
-            )
+            if args.split == "test":
+                path = final_test(
+                    args.run,
+                    latency=args.latency,
+                    approve_checkpoint_c=args.approve_checkpoint_c,
+                    approve_final_test=args.approve_final_test,
+                    **options,
+                )
+            elif args.latency or args.approve_checkpoint_c or args.approve_final_test:
+                raise ValueError("--latency and the approvals belong to --split test")
+            else:
+                path = evaluate_run(args.run, **options)
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print(f"vehicles mask evaluate: {exc}", file=sys.stderr)
         return 1
@@ -1015,17 +1026,35 @@ def _add_mask_commands(vehicles) -> None:
     export.set_defaults(func=_mask_export)
     evaluate = mask.add_parser(
         "evaluate",
-        help="score a trained run on validation, on one runtime",
+        help="score a trained run on validation (repeatable) or on the test set (once, approved)",
         description=(
             "Scores the run's real validation images through the timed path, in a fresh "
             "process: quality and latency against the bars, worst-image sheets, and the "
             "decisions next to PyTorch's. The held-out composites are a group of their own. "
-            "The frozen test set is never opened. The exit code doesn't depend on the bars."
+            "The exit code doesn't depend on the bars. --split test scores the frozen set "
+            "instead: it needs both approvals, and reserves the set's one use before the model "
+            "sees an image. A failed or interrupted test stays used."
         ),
     )
     evaluate.add_argument("run", help="trained mask run directory")
     evaluate.add_argument("--runtime", required=True, help="onnx-cpu or torch-cpu")
     evaluate.add_argument("--threads", type=int, default=4, help="default 4, as on the target")
+    evaluate.add_argument("--split", choices=("validation", "test"), default="validation")
+    evaluate.add_argument(
+        "--latency",
+        nargs="+",
+        default=[],
+        metavar="REPORT",
+        help="test only: this run's budget reports from the target, for the latency verdict",
+    )
+    evaluate.add_argument(
+        "--approve-checkpoint-c", action="store_true", help="test only: the run was selected"
+    )
+    evaluate.add_argument(
+        "--approve-final-test",
+        action="store_true",
+        help="test only: the user approved the single use of the frozen set",
+    )
     evaluate.add_argument("--output-root", default="data/vehicles/mask/reports")
     evaluate.add_argument("--export-cache", default="data/vehicles/mask/exports")
     evaluate.set_defaults(func=_mask_evaluate)

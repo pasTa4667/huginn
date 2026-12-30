@@ -4128,6 +4128,231 @@ def test_evaluate_command_reports_the_verdict(training_inputs, tmp_path, monkeyp
         main(command[:4])  # the runtime is never guessed
 
 
+# --- the final test, once ---------------------------------------------------------------
+
+
+def _latency_report(run, root, *, name, p95=40.0, runtime="torch-cpu", onnx_sha=None, **changes):
+    """A budget report from the target, as ``mask budget`` publishes it, for ``run``."""
+    trained = json.loads((run / "manifest.json").read_text())
+    dataset = json.loads((Path(trained["dataset"]) / "manifest.json").read_text())
+    stages = {stage: {"mean": 1.0, "p50": 1.0, "p95": 2.0, "max": 3.0} for stage in model.STAGES}
+    total = {"mean": 20.0, "p50": 21.0, "p95": p95, "max": 90.0}
+    measured = {"design": trained["design"], "runtime": runtime, "status": "ok"}
+    slower = {**stages, "total": {**total, "p95": 500.0}}
+    report = {
+        "kind": "mask-budget",
+        "report_id": name,
+        "context": {"run_manifest_sha256": _sha(run / "manifest.json"), "onnx_sha256": onnx_sha},
+        "frozen_set": {"manifest_sha256": dataset["frozen_manifest_sha256"]},
+        "output": {"max_side_px": 400},
+        "cpu": {"model": "AMD EPYC 9R14"},
+        "warnings": [],
+        "runs": [
+            {**measured, "threads": 1, "latency_ms": slower},
+            {**measured, "threads": 2, "latency_ms": {**stages, "total": total}},
+        ],
+    } | changes
+    (root / name).mkdir(parents=True)
+    _write_json(root / name / "report.json", report)
+    return root / name
+
+
+def _final_test(run, tmp_path, latency, **kwargs):
+    options = {"runtime_name": "torch-cpu", "threads": 2, "isolate": False}
+    options |= {"approve_checkpoint_c": True, "approve_final_test": True}
+    options |= {"output_root": tmp_path / "reports", "cache_root": tmp_path / "cache", **kwargs}
+    return mask_runtime.final_test(run, latency=latency, **options)
+
+
+def _ledger(tmp_path) -> list[Path]:
+    folder = tmp_path / ".final-test-evaluations"  # next to the frozen set
+    return sorted(folder.iterdir()) if folder.exists() else []
+
+
+def test_the_final_test_scores_the_frozen_set_against_its_references(training_inputs, tmp_path):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    first = _latency_report(run, tmp_path / "budget", name="first", p95=41.0)
+    second = _latency_report(run, tmp_path / "budget", name="second", p95=43.0)
+    small = _latency_report(
+        run, tmp_path / "budget", name="small", p95=70.0, output={"max_side_px": 200}
+    )
+    path = _final_test(run, tmp_path, [first, second, small])
+    report = _strict_json(path / "report.json")
+    assert [row["name"] for row in report["images"]] == ["frozen.png"]
+    _, vehicle, threshold = model.load_mask_run(run)
+    item = model.Item(
+        "frozen.png",
+        (tmp_path / "frozen/images/frozen.png").read_bytes(),
+        Image.open(tmp_path / "frozen/references/frozen.png"),
+    )
+    expected = model.evaluate_items(
+        [item], model.torch_forward(vehicle), usability_threshold=threshold
+    )
+    assert report["images"][0]["iou"] == pytest.approx(expected.images[0]["iou"])
+    context = report["context"]
+    assert (context["split"], context["run_id"], context["runtime"]) == (
+        "test",
+        run.name,
+        "torch-cpu",
+    )
+    assert context["frozen_manifest_sha256"] == _sha(tmp_path / "frozen/manifest.json")
+    # the slower of the two at 400 px decides; 200 px is only reported
+    target = report["target_latency"]
+    assert target["latency_ms"]["total"]["p95"] == 43.0
+    assert [(m["report_id"], m["max_side_px"]) for m in target["reports"]] == [
+        ("first", 400),
+        ("second", 400),
+        ("small", 200),
+    ]
+    assert not any("p95" in failure for failure in report["decision"]["failures"])
+    assert report["decision"]["goal"]["reached"] is False
+    summary = (path / "summary.md").read_text()
+    assert "## Latency on the target" in summary and "| second | 400 |" in summary
+    assert "u2net-aspect" in summary and "0.982" in summary
+    assert (path / "sheets/001.jpg").exists()
+
+    (entry,) = _ledger(tmp_path)
+    assert entry.name == f"{_sha(tmp_path / 'frozen/manifest.json')}.json"
+    record = json.loads(entry.read_text())
+    assert (record["run_id"], record["runtime"]) == (run.name, "torch-cpu")
+
+
+def test_the_target_decides_the_latency_not_this_machine(training_inputs, tmp_path, monkeypatch):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    slow = _latency_report(run, tmp_path / "budget", name="slow", p95=60.5)
+    report = _strict_json(_final_test(run, tmp_path, [slow]) / "report.json")
+    assert any(failure.startswith("p95 60.5 ms") for failure in report["decision"]["failures"])
+    assert report["latency_ms"]["total"]["p95"] != 60.5  # this machine's, next to it
+
+
+def test_a_second_final_test_never_starts(training_inputs, tmp_path, monkeypatch):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    latency = [_latency_report(run, tmp_path / "budget", name="target")]
+
+    def interrupted(*args, **kwargs):
+        assert len(_ledger(tmp_path)) == 1  # reserved before the first image is seen
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mask_runtime, "evaluate_items", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _final_test(run, tmp_path, latency)
+    seen = []
+    monkeypatch.setattr(mask_runtime, "evaluate_items", lambda *a, **k: seen.append(1))
+    other, _, _ = _train(training_inputs, tmp_path, epochs=2)
+    again = [_latency_report(other, tmp_path / "budget", name="other")]
+    for attempt, reports in ((run, latency), (other, again)):  # another run doesn't help
+        with pytest.raises(ValueError, match="already reserved"):
+            _final_test(attempt, tmp_path, reports)
+    assert not seen and len(_ledger(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("missing", ["approve_checkpoint_c", "approve_final_test"])
+def test_without_both_approvals_nothing_runs(training_inputs, tmp_path, monkeypatch, missing):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    latency = [_latency_report(run, tmp_path / "budget", name="target")]
+    monkeypatch.setattr(mask_runtime, "evaluate_items", lambda *a, **k: pytest.fail("ran"))
+    with pytest.raises(ValueError, match="approv"):
+        _final_test(run, tmp_path, latency, **{missing: False})
+    assert not _ledger(tmp_path) and not (tmp_path / "reports").exists()
+
+
+def test_a_bad_input_never_uses_up_the_test(training_inputs, tmp_path):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    other, _, _ = _train(training_inputs, tmp_path, epochs=2)
+    root = tmp_path / "budget"
+    good = _latency_report(run, root, name="good")
+    failed = {"design": "w16", "runtime": "torch-cpu", "threads": 2, "status": "failed"}
+    for name, message, changes in (
+        ("kind", "not a mask budget", {"kind": "mask-report"}),
+        ("off-target", "not Zen 4", {"warnings": ["not Zen 4: Apple M3 Pro"]}),
+        ("other-set", "frozen set", {"frozen_set": {"manifest_sha256": "0" * 64}}),
+        ("not-measured", "torch-cpu at 2 threads", {"runs": [failed]}),
+    ):
+        bad = _latency_report(run, root, name=name, **changes)
+        with pytest.raises(ValueError, match=message):
+            _final_test(run, tmp_path, [good, bad])
+    with pytest.raises(ValueError, match="another run"):
+        _final_test(run, tmp_path, [_latency_report(other, root, name="other-run")])
+    only_small = _latency_report(run, root, name="small", output={"max_side_px": 200})
+    for reports in ([], [only_small]):
+        with pytest.raises(ValueError, match="400 px"):
+            _final_test(run, tmp_path, reports)
+
+    reference = tmp_path / "frozen/references/frozen.png"
+    original = reference.read_bytes()
+    reference.write_bytes(original + b"x")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        _final_test(run, tmp_path, [good])
+    reference.write_bytes(original)
+    manifest = tmp_path / "frozen/manifest.json"
+    text = manifest.read_text()
+    manifest.write_text(text + " ")  # another set than the one kept out of the training
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        _final_test(run, tmp_path, [good])
+    manifest.write_text(text)
+    assert not _ledger(tmp_path)
+    _final_test(run, tmp_path, [good])  # still possible after all of that
+
+
+def test_the_tested_onnx_file_is_the_one_measured_on_the_target(training_inputs, tmp_path):
+    pytest.importorskip("onnxscript")
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    _, vehicle, _ = model.load_mask_run(run)
+    sha = _sha(mask_runtime.export(vehicle, "onnx", cache_root=tmp_path / "cache"))
+    root = tmp_path / "budget"
+    other = _latency_report(run, root, name="int8", runtime="onnx-cpu", onnx_sha="1" * 64)
+    with pytest.raises(ValueError, match="another ONNX file"):
+        _final_test(run, tmp_path, [other], runtime_name="onnx-cpu")
+    assert not _ledger(tmp_path)
+    same = _latency_report(run, root, name="f32", runtime="onnx-cpu", onnx_sha=sha)
+    path = _final_test(run, tmp_path, [same], runtime_name="onnx-cpu")
+    assert _strict_json(path / "report.json")["context"]["onnx_sha256"] == sha
+
+
+def test_the_final_test_runs_in_its_own_process(training_inputs, tmp_path, monkeypatch):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    jobs = []
+
+    def in_this_process(task, timeout, job):
+        jobs.append((job, task["threads"]))
+        return mask_runtime._JOBS[job](**task)
+
+    monkeypatch.setattr(mask_runtime, "_isolated", in_this_process)
+    latency = [_latency_report(run, tmp_path / "budget", name="target")]
+    _final_test(run, tmp_path, latency, isolate=True)
+    assert jobs == [("test", 2)]
+
+
+def test_evaluate_command_runs_the_final_test_only_when_told(
+    training_inputs, tmp_path, monkeypatch, capsys
+):
+    from huginn.cli import main
+
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    latency = _latency_report(run, tmp_path / "budget", name="target")
+    monkeypatch.setattr(
+        mask_runtime, "_isolated", lambda task, timeout, job: mask_runtime._JOBS[job](**task)
+    )
+    command = ["vehicles", "mask", "evaluate", str(run), "--runtime", "torch-cpu"]
+    command += ["--threads", "2", "--output-root", str(tmp_path / "reports")]
+    test = [*command, "--split", "test", "--latency", str(latency)]
+    approvals = ["--approve-checkpoint-c", "--approve-final-test"]
+    for partial in (test, [*test, approvals[0]], [*test, approvals[1]]):
+        assert main(partial) == 1 and "approv" in capsys.readouterr().err
+    for forgotten in (["--latency", str(latency)], approvals[1:]):  # without --split test
+        assert main([*command, *forgotten]) == 1
+        assert "--split test" in capsys.readouterr().err
+    assert not _ledger(tmp_path) and not (tmp_path / "reports").exists()
+
+    assert main([*test, *approvals]) == 0
+    (path,) = (tmp_path / "reports").iterdir()
+    out = capsys.readouterr().out
+    assert f"mask report: {path}" in out and "fails: overall IoU" in out
+    assert main([*test, *approvals]) == 1
+    assert "already reserved" in capsys.readouterr().err
+
+
 # --- latency budget --------------------------------------------------------------------
 
 

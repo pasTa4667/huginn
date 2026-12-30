@@ -14,7 +14,8 @@ weight or exporter always gives a new export. ``onnx``, ``onnxscript`` and
 For ``vision``, the model is also written as safetensors, with batch norm folded into the
 convolutions (docs/vehicle-mask-export.md). ``export_run`` publishes a trained run in both
 forms, each checked against PyTorch on the validation images. ``evaluate_run`` scores a trained
-run on one runtime, on the validation images and the held-out composites.
+run on one runtime, on the validation images and the held-out composites. ``final_test``
+scores it on the frozen set, once.
 """
 
 import copy
@@ -29,6 +30,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib.metadata import version
 from multiprocessing import get_context
 from pathlib import Path, PurePosixPath
@@ -36,11 +38,13 @@ from time import perf_counter
 
 import numpy as np
 import torch
+from PIL import Image
 from torch import nn
 from torch.nn.utils import fuse_conv_bn_eval
 
 from .background import _require, decode_full, session_options
-from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment
+from .background_eval import WARMUP, _json, _new_id, _peak_rss, environment, load_frozen_set
+from .evaluation import _reserve
 from .mask_data import MaskDataset, _checked, load_mask_dataset
 from .mask_model import (
     DESIGNS,
@@ -613,6 +617,163 @@ def evaluate_run(
     )
 
 
+# --- the final test, once ---------------------------------------------------------------
+
+# The background remover the mask head replaces, on the same frozen set (SPEC.md, "Known
+# inputs"). Its reports are gone, so these rounded numbers are all there is.
+REPLACED = {
+    "name": "u2net-aspect",
+    "iou": 0.982,
+    "min_group_iou": 0.975,
+    "edge_leakage": 0.0043,
+    "p95_ms": 295.0,
+    "measured": "Apple M3 Pro, ONNX Runtime CPU, 4 threads, PNG output",
+}
+
+
+def target_latency(
+    reports: Iterable[str | Path],
+    *,
+    run_sha256: str,
+    frozen_sha256: str,
+    design: str,
+    runtime: str,
+    threads: int,
+    onnx_sha256: str | None,
+) -> dict:
+    """The times budget reports from the target give for exactly this run, file and set.
+
+    The slowest report at ``MEASURED_SIZE`` px decides; other sizes are only listed.
+    """
+    measured = []
+    for path in map(_safe_absolute, reports):
+        report = json.loads((path / "report.json").read_text(encoding="utf-8"))
+        if report["kind"] != "mask-budget":
+            raise ValueError(f"not a mask budget report: {path}")
+        if report["warnings"]:
+            raise ValueError(f"not measured on the target: {path}: {report['warnings'][0]}")
+        if report["context"].get("run_manifest_sha256") != run_sha256:
+            raise ValueError(f"latency of another run: {path}")
+        if report["frozen_set"]["manifest_sha256"] != frozen_sha256:
+            raise ValueError(f"latency on another frozen set: {path}")
+        if runtime == "onnx-cpu" and report["context"].get("onnx_sha256") != onnx_sha256:
+            raise ValueError(f"latency of another ONNX file: {path}")
+        pair = (design, runtime, threads, "ok")
+        rows = [
+            row
+            for row in report["runs"]
+            if (row["design"], row["runtime"], row["threads"], row["status"]) == pair
+        ]
+        if not rows:
+            raise ValueError(f"no latency for {design} on {runtime} at {threads} threads: {path}")
+        measured.append(
+            {
+                "report_id": report["report_id"],
+                "max_side_px": report["output"]["max_side_px"],
+                "cpu": report["cpu"]["model"],
+                "latency_ms": rows[0]["latency_ms"],
+            }
+        )
+    deciding = [entry for entry in measured if entry["max_side_px"] == MEASURED_SIZE]
+    if not deciding:
+        raise ValueError(f"the final test needs a latency report at {MEASURED_SIZE} px")
+    slowest = max(deciding, key=lambda entry: entry["latency_ms"]["total"]["p95"])
+    return {"threads": threads, "latency_ms": slowest["latency_ms"], "reports": measured}
+
+
+def score_frozen(run: Path, frozen: Path, name: str, threads: int, cache_root: Path) -> Evaluation:
+    """A trained run on runtime ``name``, on the frozen set's images and references."""
+    _, model, threshold = load_mask_run(run)
+    items = []
+    for item in load_frozen_set(frozen)[1]:
+        with Image.open(frozen / "references" / item["reference"]) as reference:
+            raw = (frozen / "images" / item["name"]).read_bytes()
+            items.append(Item(item["name"], raw, reference.convert("L")))
+    forward = session(model, name, threads=threads, cache_root=cache_root)
+    return evaluate_items(items, forward, usability_threshold=threshold)
+
+
+def final_test(
+    run: str | Path,
+    *,
+    runtime_name: str,
+    latency: Iterable[str | Path],
+    approve_checkpoint_c: bool = False,
+    approve_final_test: bool = False,
+    threads: int = BUNDLE_THREADS,
+    output_root: str | Path = REPORTS_ROOT,
+    cache_root: str | Path = EXPORT_ROOT,
+    isolate: bool = True,
+    timeout: float = EVALUATION_TIMEOUT_S,
+) -> Path:
+    """Score a trained run on the frozen set it was kept away from. This works once per set.
+
+    Everything that can be checked is checked first. Then the set's entry in the ledger next
+    to it is reserved, and only then does the model see an image. A failed or interrupted
+    test stays used. Quality is scored here; the latency verdict comes from ``latency``, the
+    budget reports from the target (``target_latency``).
+    """
+    if not approve_checkpoint_c:
+        raise ValueError("checkpoint C approval required; use --approve-checkpoint-c")
+    if not approve_final_test:
+        raise ValueError("separate final-test approval required; use --approve-final-test")
+    run, root, cache = map(_safe_absolute, (run, output_root, cache_root))
+    if threads < 1:
+        raise ValueError(f"threads must be at least 1: {threads}")
+    if reason := unavailable(runtime_name):
+        raise RuntimeError(f"runtime {runtime_name} is unavailable: {reason}")
+    trained, model, threshold = load_mask_run(run)
+    dataset = _safe_absolute(trained["dataset"])
+    _checked(dataset, "manifest.json", trained["dataset_manifest_sha256"])
+    kept_out = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+    frozen = _safe_absolute(kept_out["frozen_set"])
+    frozen_sha256 = kept_out["frozen_manifest_sha256"]
+    _checked(frozen, "manifest.json", frozen_sha256)
+    load_frozen_set(frozen)  # every image and reference, by its checksum
+    run_sha256 = _sha256(run / "manifest.json")
+    onnx_sha256 = None
+    if runtime_name == "onnx-cpu":
+        onnx_sha256 = _sha256(export(model, "onnx", cache_root=cache))
+    target = target_latency(
+        latency,
+        run_sha256=run_sha256,
+        frozen_sha256=frozen_sha256,
+        design=trained["design"],
+        runtime=runtime_name,
+        threads=threads,
+        onnx_sha256=onnx_sha256,
+    )
+    context = {
+        "run": str(run),
+        "run_id": trained["run_id"],
+        "run_manifest_sha256": run_sha256,
+        "design": trained["design"],
+        "split": "test",
+        "frozen_set": str(frozen),
+        "frozen_manifest_sha256": frozen_sha256,
+        "usability_threshold": threshold,
+        "runtime": runtime_name,
+        "onnx_sha256": onnx_sha256,
+        "threads": threads,
+        "thread_limits": thread_limits(runtime_name, threads) if isolate else None,
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    record = {"reserved_at": datetime.now(UTC).isoformat(), "output_root": str(root), **context}
+    _reserve(frozen.parent / ".final-test-evaluations", frozen_sha256, record)
+
+    task = {
+        "run": run,
+        "frozen": frozen,
+        "name": runtime_name,
+        "threads": threads,
+        "cache_root": cache,
+    }
+    evaluation = _isolated(task, timeout, "test") if isolate else score_frozen(**task)
+    return publish_report(
+        evaluation, output_root=root, context=context, target=target, replaced=REPLACED
+    )
+
+
 # --- latency budget --------------------------------------------------------------------
 
 BUDGET_ROOT = "data/vehicles/mask/budget"
@@ -803,7 +964,7 @@ def parity(
     return check
 
 
-_JOBS = {"measure": measure, "parity": parity, "score": score_run}
+_JOBS = {"measure": measure, "parity": parity, "score": score_run, "test": score_frozen}
 
 
 def _child(connection, job: str, task: dict) -> None:

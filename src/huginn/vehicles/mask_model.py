@@ -558,16 +558,17 @@ def _number(value, pattern: str) -> str:
     return "–" if value is None else format(value, pattern)
 
 
-def report(evaluation: Evaluation) -> dict:
+def report(evaluation: Evaluation, target: dict | None = None) -> dict:
     """Aggregates, per-stage latency, the decision, the 10 worst images and the 10 that lose
-    the largest part of the body. The missing body never counts for the decision."""
+    the largest part of the body. The missing body never counts for the decision. With
+    ``target``, its ``latency_ms`` counts instead of the times measured here."""
     quality = aggregate(evaluation.images, mask_summary)
     latency = stage_latency(evaluation.images)
     return {
         "count": len(evaluation.images),
         "quality": quality,
         "latency_ms": latency,
-        "decision": decide_mask(quality, latency),
+        "decision": decide_mask(quality, target["latency_ms"] if target else latency),
         "worst": worst(evaluation.images),
         "missing": {
             "limit": MISSING_LIMIT,
@@ -620,6 +621,32 @@ def _quality_table(quality: dict) -> list[str]:
     ]
 
 
+def _next_to(results: dict, replaced: dict) -> list[str]:
+    """The background remover's recorded results next to ours."""
+    quality = results["quality"]
+    groups = [
+        group["iou"]
+        for kind in ("category", "tag")
+        for group in quality[kind].values()
+        if group["count"]
+    ]
+    overall, p95 = quality["overall"], results["latency_ms"]["total"]["p95"]
+    return [
+        "",
+        f"## Next to {replaced['name']}",
+        "",
+        f"| | this run | {replaced['name']} |",
+        "|---|---:|---:|",
+        f"| IoU | {overall['iou']:.4f} | {replaced['iou']} |",
+        f"| lowest IoU of a category or tag | {min(groups):.4f} | {replaced['min_group_iou']} |",
+        f"| leakage beyond {EDGE_BAND} px | {overall['edge_leakage']:.2%} | "
+        f"{replaced['edge_leakage']:.2%} |",
+        f"| p95 ms, this machine | {p95:.1f} | {replaced['p95_ms']:.0f} |",
+        "",
+        f"{replaced['name']} was measured on: {replaced['measured']}.",
+    ]
+
+
 def _summary(results: dict) -> str:
     decision = results["decision"]
     lines = [
@@ -658,9 +685,28 @@ def _summary(results: dict) -> str:
         ]
     if agreement := results["agreement"]:
         lines += ["", f"## Compared with {agreement['reference']}", "", agreement["verdict"] + "."]
+    if replaced := results["replaced"]:
+        lines += _next_to(results, replaced)
+    if target := results["target_latency"]:
+        lines += [
+            "",
+            "## Latency on the target (ms), p50 / p95",
+            "",
+            f"{target['threads']} threads. The slowest report at {MEASURED_SIZE} px decides.",
+            "",
+            "| report | px | CPU | " + " | ".join((*STAGES, "total")) + " |",
+            "|---|---:|---|" + "---:|" * (len(STAGES) + 1),
+        ]
+        for entry in target["reports"]:
+            times = [entry["latency_ms"][stage] for stage in (*STAGES, "total")]
+            lines.append(
+                f"| {entry['report_id']} | {entry['max_side_px']} | {entry['cpu']} | "
+                + " | ".join(f"{value['p50']:.1f} / {value['p95']:.1f}" for value in times)
+                + " |"
+            )
     lines += [
         "",
-        "## Latency (ms)",
+        "## Latency on this machine (ms), which doesn't decide" if target else "## Latency (ms)",
         "",
         "| stage | mean | p50 | p95 | max |",
         "|---|---:|---:|---:|---:|",
@@ -706,13 +752,16 @@ def publish_report(
     context: dict | None = None,
     composites: Evaluation | None = None,
     agreement: dict | None = None,
+    target: dict | None = None,
+    replaced: dict | None = None,
     warnings: Iterable[str] = (),
 ) -> Path:
     """Publish ``report.json``, ``summary.md`` and worst-image sheets under a new id.
 
     Only ``evaluation`` counts for the decision. ``composites`` (rows as for
     ``composite_quality``) and ``agreement`` (the runtime next to PyTorch) are reported next
-    to it.
+    to it. For the final test, ``target`` holds the latency that decides, measured on the
+    production CPU, and ``replaced`` the results of the background remover before.
     """
     root = _safe_absolute(output_root)
     pasted = composites and {
@@ -730,7 +779,9 @@ def publish_report(
         "created_at": created.isoformat(),
         "context": dict(context or {}),
         "warnings": list(warnings),
-        **report(evaluation),
+        **report(evaluation, target),
+        "target_latency": target,
+        "replaced": replaced,
         "sheets": {"path": "sheets", "images": len(evaluation.worst)},
         "images": evaluation.images,
         "composites": pasted,
