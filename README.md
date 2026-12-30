@@ -749,7 +749,7 @@ uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/
 ```
 
 It scores a trained run on one runtime, through the same timed path as the latency budget. The
-frozen test set is never opened.
+frozen test set isn't opened, except by the final test below.
 
 - **Runtimes:** `onnx-cpu`, which suits production, and `torch-cpu`, the reference. The name is
   always required, because quality counts on the runtime that will be deployed.
@@ -769,6 +769,28 @@ frozen test set is never opened.
 - **Output:** `data/vehicles/mask/reports/<id>/` with `report.json` (every image's scores and stage
   times), `summary.md`, the 20 worst images in `sheets/` and `sheets-composites/`, and the 20 with
   the largest holes in `sheets-missing/`. The exit code is 0 even if a bar is missed.
+
+## Vehicle mask head: final test, once
+
+After Checkpoint C and **separate explicit approval**:
+
+```sh
+uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
+  --split test --runtime onnx-cpu --latency data/vehicles/mask/budget/<report-id> … \
+  --approve-checkpoint-c --approve-final-test
+```
+
+- **It works once per frozen set,** for all runs together. Before the model sees an image, the set's
+  entry is reserved in `data/vehicles/background/eval-sets/.final-test-evaluations/`. A failed or
+  interrupted test stays used. Git doesn't track the ledger, so keep it when cleaning up `data/`.
+- **Which set:** the one the run's dataset was kept away from, by path and checksum.
+- **Checked before the reservation:** the approvals, the run, every image and reference, and the
+  latency reports.
+- **Quality** is scored on this machine, with the bars above. There are no composites.
+- **Latency** comes from the `--latency` reports of `mask budget` on the x86 target. They must belong
+  to this run, this ONNX file and this set, without a warning. The slowest one at 400 px decides;
+  other sizes are listed. This machine's times are reported, but don't decide.
+- **Next to `u2net-aspect`,** the background remover it replaces, with that one's recorded results.
 
 ## Vehicle mask head: latency budget
 

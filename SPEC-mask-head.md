@@ -150,7 +150,8 @@ uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/
   --runtime onnx-cpu --threads 4                # and torch-cpu, the reference
 # Final test, once, after separate approval
 uv run --group background huginn vehicles mask evaluate data/vehicles/mask/runs/<run-id> \
-  --split test --runtime onnx-cpu --approve-checkpoint-c --approve-final-test
+  --split test --runtime onnx-cpu --latency data/vehicles/mask/budget/<report-id> … \
+  --approve-checkpoint-c --approve-final-test
 
 uv run pytest tests/test_vehicle_mask.py
 uv run ruff check . && uv run ruff format --check .

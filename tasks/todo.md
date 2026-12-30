@@ -2588,9 +2588,23 @@ verdict comes from Task 8g, which measures the same export on the x86 target (im
 no scoring), and the report includes both.
 
 **Acceptance criteria:**
-- [ ] A second attempt fails before inference, even after an interrupted first one.
-- [ ] Without both flags, nothing runs.
+- [x] A second attempt fails before inference, even after an interrupted first one.
+- [x] Without both flags, nothing runs.
 - [ ] The report states pass or fail per bar, and the latency verdict.
+
+**Prepared** (2026-12-30), **not run:** it waits for Felix's separate approval.
+- **The latency reports are an argument** (`--latency`), not in the plan. They must belong to the same
+  run, ONNX file and frozen set, so the verdict can't mix files. Task 8g's three `f32` reports fit;
+  36.1 ms at p95 decides.
+- **Dress rehearsal** (`checks/task15-rehearsal/`): the real command and model on 140 validation
+  images as a stand-in set with its own ledger. Every score equals the evaluation's, and the second
+  attempt was refused.
+- **The real set, checked without the model:** all checksums, categories and tags are right, and
+  none of its sampled images is in the mask dataset.
+- **Chance of missing a bar: about 6%,** all of it leakage, drawn from validation in the set's
+  proportions. The tag `large` has only one image in the set, so that image alone decides its bar.
+
+Tests: 9 new cases, written first. 21 rules broken by hand, all caught.
 
 **Verification:** standard checks. After explicit approval, run it once and review the
 worst-image sheets on light and dark.
