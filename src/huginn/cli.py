@@ -815,14 +815,24 @@ def _mask_budget(args: argparse.Namespace) -> int:
     def log(line: str) -> None:
         print(line, file=sys.stderr, flush=True)
 
-    designs = args.designs or list(DESIGNS)
     runtimes = args.runtimes or list(mask_runtime.RUNTIMES)
     try:
+        if args.run and args.designs:
+            raise ValueError("--designs is for untrained decoders; a trained run has its own")
+        if args.onnx and not args.run:
+            raise ValueError("--onnx needs --run, the trained run it is a copy of")
         for name in runtimes:
             mask_runtime.check_runtime(name)  # fail before loading anything
-        factory, threshold, context = mask_runtime.budget_model(
-            args.usability_run, cache_root=args.export_cache
-        )
+        if args.run:
+            factory, threshold, context = mask_runtime.trained_model(
+                args.run, onnx=args.onnx, cache_root=args.export_cache
+            )
+            designs = [context["design"]]
+        else:
+            factory, threshold, context = mask_runtime.budget_model(
+                args.usability_run, cache_root=args.export_cache
+            )
+            designs = args.designs or list(DESIGNS)
         with _keep_awake():
             destination = mask_runtime.budget(
                 args.frozen_set,
@@ -835,6 +845,7 @@ def _mask_budget(args: argparse.Namespace) -> int:
                 output_root=args.output_root,
                 timeout=args.timeout,
                 context=context,
+                trained=bool(args.run),
                 log=log,
             )
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
@@ -850,7 +861,7 @@ def _add_mask_commands(vehicles) -> None:
     ).add_subparsers(dest="mask_command", required=True)
     budget = mask.add_parser(
         "budget",
-        help="time untrained designs x runtimes x thread counts on a frozen set's images",
+        help="time untrained designs or a trained run on a frozen set's images",
         description=(
             "Each pair runs in a fresh process with explicit thread limits: 3 warm-up "
             "images, then one timed call per image through the timed path (decode, "
@@ -859,9 +870,16 @@ def _add_mask_commands(vehicles) -> None:
         ),
     )
     budget.add_argument("frozen_set", help="frozen background evaluation set")
-    budget.add_argument("--usability-run", required=True, help="frozen encoder and heads")
+    measured = budget.add_mutually_exclusive_group(required=True)
+    measured.add_argument(
+        "--usability-run", help="untrained designs on this run's frozen encoder and heads"
+    )
+    measured.add_argument("--run", help="a trained mask run")
+    budget.add_argument(
+        "--onnx", help="with --run: the file onnx-cpu opens, instead of a fresh export"
+    )
     budget.add_argument("--threads", type=_thread_counts, default=[1, 4, 8], help="e.g. 1,4,8")
-    budget.add_argument("--designs", nargs="+", help="default: all six")
+    budget.add_argument("--designs", nargs="+", help="untrained designs; default: all six")
     budget.add_argument("--runtimes", nargs="+", help="default: torch-cpu and onnx-cpu")
     budget.add_argument(
         "--size", type=int, default=400, help="longer side of the output in px (default 400)"

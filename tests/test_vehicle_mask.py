@@ -7,7 +7,9 @@ import io
 import json
 import math
 import os
+import pickle
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -4219,6 +4221,7 @@ def test_budget_times_every_pair_per_stage(tmp_path):
     summary = (destination / "summary.md").read_text(encoding="utf-8")
     assert "w32e" in summary and "onnx-cpu" in summary and "p95" in summary
     assert "WebP (quality 90, method 0), at most 400 px on the longer side" in summary
+    assert "Untrained decoders" in summary
     assert "cpu" in report["environment"] and "code_revision" in report
 
 
@@ -4429,12 +4432,124 @@ def test_budget_command_passes_designs_runtimes_and_threads(tmp_path, monkeypatc
     assert seen["threads"] == [1, 4, 8] and seen["usability_threshold"] == 0.25
     assert seen["designs"] == ["w16", "w64e"] and seen["runtimes"] == ["torch-cpu", "onnx-cpu"]
     assert seen["context"] == {"usability_run": "run"} and seen["size"] == 400
+    assert seen["trained"] is False
     assert "budget report:" in capsys.readouterr().out
     assert main([*args, "--size", "200"]) == 0 and seen["size"] == 200
     assert seen["runtimes"] == ["torch-cpu", "onnx-cpu"]  # by default too
     capsys.readouterr()
     assert main([*args, "--runtimes", "tensorrt"]) == 1
     assert "unknown mask runtime" in capsys.readouterr().err
+
+
+def _trained_budget(run, tmp_path, *, onnx=None, **kwargs):
+    factory, threshold, context = mask_runtime.trained_model(
+        run, onnx=onnx, cache_root=tmp_path / "cache"
+    )
+    options = {"runtimes": ["torch-cpu", "onnx-cpu"], "threads": [1], "isolate": False} | kwargs
+    destination = mask_runtime.budget(
+        _frozen_images(tmp_path / f"set-{len(list(tmp_path.iterdir()))}"),
+        factory,
+        designs=[context["design"]],
+        usability_threshold=threshold,
+        output_root=tmp_path / "budget",
+        context=context,
+        trained=True,
+        **options,
+    )
+    return destination, _strict_json(destination / "report.json")
+
+
+def test_the_budget_times_a_trained_run(training_inputs, tmp_path):
+    pytest.importorskip("onnxscript")
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    destination, report = _trained_budget(run, tmp_path)
+    assert [(r["design"], r["runtime"], r["status"]) for r in report["runs"]] == [
+        ("w16", "torch-cpu", "ok"),
+        ("w16", "onnx-cpu", "ok"),
+    ]
+    context = report["context"]
+    assert (context["run_id"], context["design"]) == (run.name, "w16")
+    assert context["run_manifest_sha256"] == _sha(run / "manifest.json")
+    assert context["onnx"] is None and context["onnx_sha256"] is None
+    (check,) = report["parity"]["checks"]
+    assert check["within_tolerance"] and check["max_abs"]["mask"] > 0
+    assert any((tmp_path / "cache").iterdir())  # exported, as no file was given
+    # the reference has the run's weights, not the seeded ones of an untrained decoder
+    _, vehicle, threshold = model.load_mask_run(run)
+    factory, used, _ = mask_runtime.trained_model(run, cache_root=tmp_path / "cache")
+    x, size = model.model_input(background.decode_full(_items()[0].raw))
+    expected = model.torch_forward(vehicle)(x, size)
+    actual = factory("w16", "torch-cpu", 1)(x, size)
+    assert used == threshold == 0.7
+    assert all((a == b).all() for a, b in zip(actual, expected, strict=True))
+    for text in (report["caveat"], (destination / "summary.md").read_text()):
+        assert "ntrained decoder" not in text
+
+
+def test_the_budget_times_the_onnx_file_it_is_given(training_inputs, tmp_path):
+    pytest.importorskip("onnxscript")
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    _, vehicle, _ = model.load_mask_run(run)
+    with torch.no_grad():
+        for weight in vehicle.mask.parameters():
+            weight.mul_(1.05)  # another model, as int8 is
+    other = tmp_path / "other.onnx"
+    shutil.copy(mask_runtime.export(vehicle, "onnx", cache_root=tmp_path / "elsewhere"), other)
+    _, report = _trained_budget(run, tmp_path, onnx=other, runtimes=["onnx-cpu"])
+    assert report["context"]["onnx"] == str(other)
+    assert report["context"]["onnx_sha256"] == _sha(other)
+    assert not (tmp_path / "cache").exists()  # the run itself wasn't exported
+    (check,) = report["parity"]["checks"]  # against the run in PyTorch
+    assert check["status"] == "ok" and check["within_tolerance"] is False
+    assert check["max_abs"]["mask"] > 1e-3 and check["max_abs"]["orientation"] < 1e-4
+
+
+def test_a_trained_factory_can_be_sent_to_a_fresh_process(training_inputs, tmp_path):
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    factory, _, _ = mask_runtime.trained_model(run, onnx=None, cache_root=tmp_path / "cache")
+    assert pickle.loads(pickle.dumps(factory)) == factory
+
+
+def test_unusable_trained_budgets_are_refused(training_inputs, tmp_path):
+    smoke, _, _ = _train(training_inputs, tmp_path, smoke_steps=2)
+    run, _, _ = _train(training_inputs, tmp_path, epochs=1)
+    with pytest.raises(ValueError, match="smoke run"):
+        mask_runtime.trained_model(smoke)
+    with pytest.raises(FileNotFoundError):
+        mask_runtime.trained_model(run, onnx=tmp_path / "missing.onnx")
+
+
+def test_budget_command_times_a_trained_run(tmp_path, monkeypatch, capsys):
+    from huginn.cli import main
+
+    seen = {}
+
+    def fake_model(run, *, onnx, cache_root):
+        seen.update(run=run, onnx=onnx)
+        return _StubRuntimes(), 0.25, {"design": "w64e"}
+
+    def fake_budget(frozen, factory, **kwargs):
+        seen.update(kwargs)
+        return tmp_path / "budget" / "id"
+
+    monkeypatch.setattr(mask_runtime, "trained_model", fake_model)
+    monkeypatch.setattr(mask_runtime, "budget", fake_budget)
+    args = ["vehicles", "mask", "budget", "frozen"]
+    assert main([*args, "--run", "run", "--onnx", "int8.onnx", "--runtimes", "onnx-cpu"]) == 0
+    assert (seen["run"], seen["onnx"], seen["trained"]) == ("run", "int8.onnx", True)
+    assert seen["designs"] == ["w64e"] and seen["runtimes"] == ["onnx-cpu"]
+    assert seen["usability_threshold"] == 0.25
+    assert main([*args, "--run", "run"]) == 0 and seen["onnx"] is None
+    capsys.readouterr()
+    for wrong, message in (
+        (["--run", "run", "--designs", "w16"], "--designs"),
+        (["--usability-run", "run", "--onnx", "int8.onnx"], "--onnx"),
+    ):
+        assert main([*args, *wrong]) == 1
+        assert message in capsys.readouterr().err
+    for wrong in ([], ["--run", "run", "--usability-run", "run"]):  # exactly one of the two
+        with pytest.raises(SystemExit):
+            main([*args, *wrong])
 
 
 # --- budget on the x86 target ----------------------------------------------------------
@@ -4538,11 +4653,47 @@ def test_every_measured_design_is_checked_against_pytorch_cpu(tmp_path):
     assert close["within_tolerance"] is True
     assert off["max_abs"]["orientation"] == pytest.approx(2e-4, rel=0.1)
     assert off["within_tolerance"] is False  # one image is enough
+    assert 0 < close["max_alpha"] < 5e-5 and off["max_alpha"] == 0
+    assert close["disagreements"] == off["disagreements"] == []
     assert parity["within_tolerance"] is False
     assert any(line.startswith("[parity] w32 × onnx-cpu") for line in lines)
     summary = (destination / "summary.md").read_text(encoding="utf-8")
     assert "## Parity with torch-cpu" in summary
     assert "| w32 | onnx-cpu | 4 | 5 |" in summary and "**no**" in summary
+
+
+class _ChangedDecisions(_ParityRuntimes):
+    """onnx-cpu calls every image right, as an int8 model might on a few."""
+
+    def __call__(self, design, name, threads):
+        forward = _segmenting(False)
+        if name == "torch-cpu":
+            return forward
+        return lambda x, size: (np.array([[-9.0, 9.0]], np.float32), *forward(x, size)[1:])
+
+
+def test_the_budget_lists_the_decisions_that_differ_from_pytorch(tmp_path):
+    lines = []
+    destination = mask_runtime.budget(
+        _frozen_images(tmp_path),
+        _ChangedDecisions(),
+        designs=["w16"],
+        runtimes=["onnx-cpu"],
+        threads=[1],
+        usability_threshold=0.5,
+        output_root=tmp_path / "budget",
+        isolate=False,
+        log=lines.append,
+    )
+    (check,) = _strict_json(destination / "report.json")["parity"]["checks"]
+    changes = check["disagreements"]
+    assert changes and {change["head"] for change in changes} == {"orientation"}
+    assert all(change["actual"]["decision"] == "right" for change in changes)
+    assert all(change["expected"]["decision"] != "right" for change in changes)
+    assert {change["name"] for change in changes} <= {item.name for item in _items()}
+    assert f"{len(changes)} changed decisions" in lines[-1]
+    summary = (destination / "summary.md").read_text(encoding="utf-8")
+    assert f"| **no** | {len(changes)} |" in summary
 
 
 def test_parity_skips_pairs_that_were_not_measured(tmp_path):

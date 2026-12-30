@@ -617,6 +617,10 @@ def evaluate_run(
 
 BUDGET_ROOT = "data/vehicles/mask/budget"
 DECODER_SEED = 0  # untrained decoders: the same weights, so exports are reused across runs
+UNTRAINED = (
+    "Untrained decoders: the mask is ~0.5 everywhere, so encoding is at its largest. The output "
+    "is the whole image"
+)
 PAIR_TIMEOUT_S = 900.0  # a hung conversion or compiler fails its pair, not the budget
 
 
@@ -656,6 +660,45 @@ def budget_model(
         "export_cache": str(cache),
     }
     return BudgetModel(str(run), str(cache)), config["threshold"], context
+
+
+@dataclass(frozen=True)
+class TrainedModel:
+    """Builds a trained run's model inside the measuring process. ONNX Runtime opens ``onnx``
+    if it's given, for example an int8 copy, and the run's own export otherwise."""
+
+    run: str
+    onnx: str | None
+    cache_root: str
+
+    def unavailable(self, name: str) -> str | None:
+        return unavailable(name)
+
+    def __call__(self, design: str, name: str, threads: int) -> Forward:
+        if name == "onnx-cpu" and self.onnx:
+            return onnx_forward(self.onnx, threads=threads)
+        _, vehicle, _ = load_mask_run(self.run)
+        return session(vehicle, name, threads=threads, cache_root=self.cache_root)
+
+
+def trained_model(
+    run: str | Path, *, onnx: str | Path | None = None, cache_root: str | Path = EXPORT_ROOT
+) -> tuple[TrainedModel, float, dict]:
+    """The budget's model factory for a trained run, its usability threshold and the report
+    context, whose ``design`` is the only one to measure. Smoke runs are refused."""
+    run, cache = _safe_absolute(run), _safe_absolute(cache_root)
+    manifest, _, threshold = load_mask_run(run)  # verified once here, early
+    file = None if onnx is None else _safe_absolute(onnx)
+    context = {
+        "run": str(run),
+        "run_id": manifest["run_id"],
+        "run_manifest_sha256": _sha256(run / "manifest.json"),
+        "design": manifest["design"],
+        "onnx": file and str(file),
+        "onnx_sha256": file and _sha256(file),
+        "export_cache": str(cache),
+    }
+    return TrainedModel(str(run), context["onnx"], str(cache)), threshold, context
 
 
 def thread_limits(name: str, threads: int) -> dict:
@@ -737,25 +780,27 @@ def measure(
     return {"setup_s": setup_s, "images": rows, "peak_rss_bytes": _peak_rss()}
 
 
-def parity(frozen: Path, names: list[str], factory, design: str, name: str, threads: int) -> dict:
-    """Runtime ``name`` against PyTorch CPU on every image's model input: the largest
-    absolute difference per output, and whether every image is within the tolerance
-    (``within_tolerance``)."""
-    reference = factory(design, PARITY_REFERENCE, threads)
-    forward = factory(design, name, threads)
-    largest = dict.fromkeys(OUTPUTS, 0.0)
-    within = True
-    for image in names:
-        x, size = model_input(decode_full((frozen / "images" / image).read_bytes()))
-        expected, actual = reference(x, size), forward(x, size)
-        for output, got, want in zip(OUTPUTS, actual, expected, strict=True):
-            largest[output] = max(largest[output], float(np.abs(got - want).max()))
-            within = within and within_tolerance(got, want)
-    return {
-        "images": len(names),
-        "max_abs": largest,
-        "within_tolerance": within,
-    }
+def parity(
+    frozen: Path,
+    names: list[str],
+    factory,
+    design: str,
+    name: str,
+    threads: int,
+    usability_threshold: float,
+) -> dict:
+    """Runtime ``name`` next to PyTorch CPU on every image's model input (``compare``)."""
+    items = (
+        (image, *model_input(decode_full((frozen / "images" / image).read_bytes())))
+        for image in names
+    )
+    (check,) = compare(
+        items,
+        factory(design, PARITY_REFERENCE, threads),
+        {name: factory(design, name, threads)},
+        usability_threshold=usability_threshold,
+    )
+    return check
 
 
 _JOBS = {"measure": measure, "parity": parity, "score": score_run}
@@ -908,7 +953,15 @@ def _error(exc: Exception) -> str:
 
 
 def _parity_checks(
-    frozen: Path, names: list[str], factory, runs: list[dict], *, isolate, timeout, log
+    frozen: Path,
+    names: list[str],
+    factory,
+    runs: list[dict],
+    *,
+    usability_threshold,
+    isolate,
+    timeout,
+    log,
 ) -> list[dict]:
     """``parity`` for every measured design × runtime but the reference, at the first
     thread count it was measured with; runtimes that weren't measured are skipped."""
@@ -925,6 +978,7 @@ def _parity_checks(
             "design": run["design"],
             "name": run["runtime"],
             "threads": run["threads"],
+            "usability_threshold": usability_threshold,
         }
         check = {key: run[key] for key in ("design", "runtime", "threads")}
         try:
@@ -933,6 +987,7 @@ def _parity_checks(
             outcome = (
                 f"{'within' if result['within_tolerance'] else 'NOT within'} tolerance, max "
                 + ", ".join(f"{k} {v:.1e}" for k, v in result["max_abs"].items())
+                + f"; {len(result['disagreements'])} changed decisions"
             )
         except Exception as exc:  # recorded; the other checks still run
             check |= {"status": "failed", "error": _error(exc)}
@@ -958,6 +1013,7 @@ def budget(
     timeout: float = PAIR_TIMEOUT_S,
     warmup: int = WARMUP,
     context: dict | None = None,
+    trained: bool = False,
     log=None,
 ) -> Path:
     """Every design × runtime × thread count through the timed path on a frozen set's
@@ -969,8 +1025,8 @@ def budget(
     ``isolate`` is false (then ``clock`` times it and no limits are set). A failed, hung
     or crashed pair is recorded and the others still run. Every measured runtime but
     PyTorch CPU is then checked against it (``parity``), isolated the same way. The
-    report records the CPU (``cpu_info``) and warns off Zen 4. ``log`` gets one line per
-    pair and per parity check.
+    report records the CPU (``cpu_info``) and warns off Zen 4. Without ``trained`` it says
+    that the decoders are untrained. ``log`` gets one line per pair and per parity check.
     """
     designs, runtimes, threads = list(designs), list(runtimes), list(threads)
     for name in runtimes:
@@ -1042,7 +1098,16 @@ def budget(
                         "images": result["images"],
                     }
                 )
-    checks = _parity_checks(frozen, names, factory, runs, isolate=isolate, timeout=timeout, log=log)
+    checks = _parity_checks(
+        frozen,
+        names,
+        factory,
+        runs,
+        usability_threshold=usability_threshold,
+        isolate=isolate,
+        timeout=timeout,
+        log=log,
+    )
     ok = [run for run in runs if run["status"] == "ok"]
     cpu = cpu_info()
     created, report_id = _new_id()
@@ -1089,11 +1154,10 @@ def budget(
         "warnings": [cpu["warning"]] if cpu["warning"] else [],
         "environment": _budget_environment(),
         "caveat": (
-            "Untrained decoders: the mask is ~0.5 everywhere, so the output is the whole "
-            f"image as a WebP (quality {WEBP['quality']}, method {WEBP['method']}), at most "
-            f"{size} px on the longer side, and encoding is at its largest. Vehicles labelled "
-            "left are mirrored. Thread limits apply to torch "
-            "(preprocessing and the mask included) and ONNX Runtime."
+            ("The output is the vehicle" if trained else UNTRAINED)
+            + f" as a WebP (quality {WEBP['quality']}, method {WEBP['method']}), at most "
+            f"{size} px on the longer side. Vehicles labelled left are mirrored. Thread limits "
+            "apply to torch (preprocessing and the mask included) and ONNX Runtime."
         ),
         **_code_provenance(),
     }
@@ -1179,22 +1243,27 @@ def _budget_summary(results: dict) -> str:
             "",
             f"## Parity with {parity['reference']}",
             "",
-            f"Rule: {parity['rule']}. Largest absolute difference over the images.",
+            f"Rule: {parity['rule']}. Largest absolute difference over the images; alpha is the "
+            "mask's, 0 to 1. Decisions are orientation and usability; which ones changed is in "
+            "`report.json`.",
             "",
             "| design | runtime | threads | images | "
             + " | ".join(OUTPUTS)
-            + " | within tolerance |",
-            "|---|---|---:|---:|" + "---:|" * len(OUTPUTS) + "---|",
+            + " | alpha | within tolerance | changed decisions |",
+            "|---|---|---:|---:|" + "---:|" * len(OUTPUTS) + "---:|---|---:|",
         ]
         for check in parity["checks"]:
             head = f"| {check['design']} | {check['runtime']} | {check['threads']} | "
             if check["status"] != "ok":
                 blank = " | ".join("" for _ in OUTPUTS)
-                lines.append(f"{head}– | {blank} | failed: {check['error']} |")
+                lines.append(f"{head}– | {blank} | | failed: {check['error']} | |")
                 continue
             cells = " | ".join(f"{check['max_abs'][output]:.1e}" for output in OUTPUTS)
             verdict = "yes" if check["within_tolerance"] else "**no**"
-            lines.append(f"{head}{check['images']} | {cells} | {verdict} |")
+            lines.append(
+                f"{head}{check['images']} | {cells} | {check['max_alpha']:.1e} | {verdict} | "
+                f"{len(check['disagreements'])} |"
+            )
     env, cpu = results["environment"], results["cpu"]
     lines += [
         "",

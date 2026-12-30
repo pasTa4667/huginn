@@ -772,17 +772,23 @@ frozen test set is never opened.
 
 ## Vehicle mask head: latency budget
 
-Before any training, the frozen encoder and heads from a usability run, with each
-untrained decoder design (seed 0), go through the one timed path on a frozen set's
-images: decode, preprocess, forward, mask, WebP encode. Images only: references are
-never opened and nothing is scored.
+Times the one timed path on a frozen set's images: decode, preprocess, forward, mask, WebP
+encode. Images only: references are never opened and nothing is scored. It measures either a
+trained mask run (`--run`) or, as before any training, the frozen encoder and heads of a
+usability run with each untrained decoder design (`--usability-run`, seed 0).
 
 ```sh
 uv run --group background huginn vehicles mask budget \
   data/vehicles/background/eval-sets/<frozen-id> \
-  --usability-run data/vehicles/usability/runs/<run-id> --threads 1,4,8 \
-  [--size 400] [--designs w16 w32e …] [--runtimes torch-cpu onnx-cpu]
+  --run data/vehicles/mask/runs/<run-id> [--onnx data/vehicles/mask/models/<id>/model.onnx] \
+  --threads 1,4,8 [--size 400] [--runtimes torch-cpu onnx-cpu]
+uv run --group background huginn vehicles mask budget \
+  data/vehicles/background/eval-sets/<frozen-id> \
+  --usability-run data/vehicles/usability/runs/<run-id> [--designs w16 w32e …] …
 ```
+
+- **`--onnx`:** the file `onnx-cpu` opens, for example the published `model.onnx` or an int8 copy
+  of it. Its SHA-256 is in the report. Without it the run is exported anew.
 
 - **Runtimes:** `torch-cpu` and `onnx-cpu`, both by default. Exports are cached in
   `data/vehicles/mask/exports/<key>/`, so only the first run converts.
@@ -800,8 +806,8 @@ uv run --group background huginn vehicles mask budget \
   is never mirrored.
 - **Parity:** after timing, every measured runtime but `torch-cpu` runs the frozen set's
   model inputs next to `torch-cpu`, in its own process: the largest difference per
-  output, and whether every image is within the runtime's tolerance, the same as for
-  `mask export`.
+  output and of the mask's alpha, whether every image is within the runtime's tolerance, and
+  which orientation and usability decisions changed, the same as for `mask export`.
 - **CPU:** the report records the CPU model, vendor, family, cores and flags. A host that
   isn't Zen 4 (AuthenticAMD, family 25, AVX-512) gets a warning at the top of the
   summary: its timings don't decide the budget.
@@ -816,8 +822,8 @@ uv run --group background huginn vehicles mask budget \
 The numbers that count come from a linux/amd64 container on our hosted Zen 4 VM,
 PyTorch CPU and ONNX Runtime CPU at 1 and 4 threads, and at 8 if the VM has 8 vCPUs. The
 image holds code only. Only the frozen set's manifest and 140 images (no references) and
-the model weights (the usability run and its orientation run) go to the VM, and they are
-deleted with it. Nothing goes into `ac-mono` or `ac-mono-environment`.
+the model weights (the mask run without its sheets, the ONNX files, the usability run and its
+orientation run) go to the VM, and they are deleted with it. Nothing goes into `ac-mono` or `ac-mono-environment`.
 
 The VM is an AWS `c7a`, created by Terraform and set up by Ansible. It costs money until
 it's destroyed. Setup, options and the check for leftovers:
@@ -834,6 +840,7 @@ cd ../ansible
 HOST="$(terraform -chdir=../terraform output -raw public_ip),"
 ansible-playbook -i "$HOST" setup.yml
 ansible-playbook -i "$HOST" budget.yml    # two runs; a third with -e runs=1
+ansible-playbook -i "$HOST" budget.yml -e size=200 -e runs=1
 
 cd ../terraform
 op run --env-file=../aws.env -- terraform plan -destroy -out=destroy.tfplan
