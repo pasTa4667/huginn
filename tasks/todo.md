@@ -1225,7 +1225,7 @@ dark.
 ## Task 8g: Measure the trained model on the VM
 
 **Deferred to after Checkpoint C** (2026-12-24): quality comes first, and another run with
-untrained decoders wouldn't change a decision. **Prepared on 2026-12-30;** the run on AWS is open.
+untrained decoders wouldn't change a decision. **Done on 2026-12-30.**
 
 **Description:** The same measurement as Task 8d, with the finished WebP and the run selected at
 Checkpoint C, on a VM created with `infra/mask-budget/` (about $1; the AWS key is set to active
@@ -1245,13 +1245,44 @@ latency verdict and is the starting point for the speed work.
 estimate from the Mac.
 
 **Acceptance criteria:**
-- [ ] Two full reports from the VM at 400 px (a third if they differ by more than 10%) and one
-      at 200 px, next to Task 8d's numbers.
-- [ ] The time per stage is recorded here, to choose what to make faster first. Largest parts
+- [x] Two full reports from the VM at 400 px (a third if they differ by more than 10%) and one
+      at 200 px, next to Task 8d's numbers. The third was skipped: only pairs at 8 threads differ by
+      more, and 8 threads decides nothing.
+- [x] The time per stage is recorded here, to choose what to make faster first. Largest parts
       for `w16`, estimated in Task 8e: the forward pass, the two resizes, the encoding.
-- [ ] On the VM, `int8` behaves as on the Mac, where the frozen set's 140 images give 0 changed
+- [x] On the VM, `int8` behaves as on the Mac, where the frozen set's 140 images give 0 changed
       decisions and a largest mask difference of 9.3 logits (`checks/task8g-mac/`). If not, int8 is out.
-- [ ] After `destroy`, nothing is left on AWS, and the key is inactive again.
+- [x] After `destroy`, nothing is left on AWS, and the key is inactive again (Felix, 2026-12-30;
+      Terraform's state is empty).
+
+**Run on AWS** (2026-12-30, `c7a.2xlarge`, AMD EPYC 9R14, commit `6f498ae`). No Zen 4 warning, all
+pairs `ok`. p95 end to end in ms, 400 px runs 1 / 2, then the 200 px run:
+
+| | threads | 400 px | 200 px | p50, 400 px | Task 8d, untrained, PNG |
+|---|---:|---:|---:|---:|---:|
+| `f32`, `onnx-cpu` | 4 | **35.7 / 36.1** | 31.1 | 20.8 / 21.5 | 44.6 / 44.9 |
+| `int8`, `onnx-cpu` | 4 | **31.7 / 31.1** | 26.2 | 15.9 / 15.5 | - |
+| `f32`, `torch-cpu` | 4 | 50.1 / 51.4 | 41.5 | 34.2 / 37.6 | 58.8 / 53.1 |
+| `f32`, `onnx-cpu` | 1 | 72.3 / 72.7 | 67.0 | 58.0 / 58.0 | - |
+| `int8`, `onnx-cpu` | 1 | 50.3 / 49.9 | 44.9 | 34.8 / 34.9 | - |
+| `f32`, `onnx-cpu` | 8 | 37.5 / 54.2 | 38.9 | 22.5 / 22.7 | 48.2 / 57.8 / 46.8 |
+| `int8`, `onnx-cpu` | 8 | 35.0 / 42.5 | 51.7 | 18.5 / 18.8 | - |
+
+- **Verdict at 4 threads and 400 px:** both files are within the 60 ms bar, neither reaches the 30 ms
+  goal. At 200 px `int8` does. `f32` is faster than the 41 ms projected.
+- **`int8` saves about 5 ms,** all of it in the forward pass (14.0–14.7 to 8.9–9.3 ms at p50).
+- **`int8` is right on this CPU:** 0 changed decisions and a largest mask difference of 9.3, as on the
+  Mac. `f32` is within tolerance.
+- **What the slow images cost.** Mean of the 2nd to 15th slowest of the 140, first run, in ms:
+
+| | decode | preprocess | forward | mask | encode |
+|---|---:|---:|---:|---:|---:|
+| `f32` | 3.7 | 7.0 | 14.1 | 2.8 | 9.3 |
+| `int8` | 4.0 | 7.2 | 9.4 | 3.0 | 9.3 |
+
+- **Next to make faster:** the WebP encoding, then preprocessing. The encoding never changes the
+  mask, so work on it can also come after the final test.
+- **One image is far slower:** 2634×1759 px takes about 280 ms, mostly decoding and resizing.
 
 **Rehearsed** (2026-12-30) on a local Ubuntu 24.04 amd64 machine (OrbStack, emulated), including the
 image build on the machine itself; reports in `checks/task8g-rehearsal/`.
@@ -2449,7 +2480,8 @@ computing is in the encoder.
 - [x] Felix has looked at `checks/task14i/sheet.jpg`: the two new light holes and the eight largest
       other IoU drops. **The masks are fine** (2026-12-30).
 - [x] Usability and orientation are checked against the reviewed labels, on validation only.
-- [ ] The x86 times are measured in Task 8g, f32 and int8 on the same VM.
+- [x] The x86 times are measured in Task 8g, f32 and int8 on the same VM: at 4 threads int8 saves about
+      5 ms, 35.7 / 36.1 to 31.7 / 31.1 ms at p95.
 - [ ] Decided: int8 or f32.
 
 **Result** (2026-12-30, 1,249 validation images, 4 threads, on the Mac on battery, so the times
@@ -2503,7 +2535,7 @@ unusable, 300 synthetic unusable) and 149 orientation images, both validation, a
 - **Leaving layer 4 or the first layers in f32** costs about 3 ms and isn't needed.
 - **The 8-bit file needs a CPU with VNNI** (found in Task 8g's rehearsal). Without it the int8 sums can
   overflow on x86, silently: under emulation it changes 16 of the frozen set's 140 decisions, on the
-  Mac none. Zen 4 has VNNI; the VM has to confirm it. If int8 is chosen, the service must check the
+  Mac none. Zen 4 has VNNI, and on the VM int8 changed none (Task 8g). If int8 is chosen, the service must check the
   CPU and use f32 otherwise.
 - **7-bit weights can't overflow, but are out.** Same differences on both machines, but 5 of 313 good
   images are wrongly rejected (bar 1%) and 10.5% of the simulated test sets miss the leakage bar.

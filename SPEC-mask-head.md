@@ -270,7 +270,8 @@ class VehicleModel(nn.Module):
   `large` tag or the leakage bar fails, add edge refinement at source resolution, for
   example a guided filter.
 - **30 ms needs more than off-the-shelf parts.** The six designs project to 35–41 ms at p95
-  on the VM (Checkpoint A). That's within the bar but misses the goal.
+  on the VM (Checkpoint A). That's within the bar but misses the goal. The trained `w64e`
+  measures 36 ms, and 31–32 ms as int8 (Task 8g).
 - **Speed work can change the mask,** for example int8 or another input size. The final test
   runs once, so Checkpoint C decides whether such work comes before it.
 - **The way PHP calls us can still change.** It's agreed before integrating (plan, Open
