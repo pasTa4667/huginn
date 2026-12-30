@@ -1236,7 +1236,8 @@ latency verdict and is the starting point for the speed work.
   the published `model.onnx` itself, not a new export. Its parity check also lists the changed
   orientation and usability decisions.
 - **Two files are measured,** alternating: `f32` on both runtimes, and Task 14i's `int8` on
-  `onnx-cpu` (`infra/mask-budget/ansible/group_vars/all.yml`).
+  `onnx-cpu` (`infra/mask-budget/ansible/group_vars/all.yml`; int8 is removed there since the
+  decision for f32).
 - **The rule:** p95 ≤ 60 ms at 4 threads is the bar and 30 ms the goal; the budget report marks
   both.
 
@@ -2482,7 +2483,9 @@ computing is in the encoder.
 - [x] Usability and orientation are checked against the reviewed labels, on validation only.
 - [x] The x86 times are measured in Task 8g, f32 and int8 on the same VM: at 4 threads int8 saves about
       5 ms, 35.7 / 36.1 to 31.7 / 31.1 ms at p95.
-- [ ] Decided: int8 or f32.
+- [x] Decided: **f32** (Felix, 2026-12-30). Int8 saves about 5 ms, next to the 0.3–5 s it takes to
+      download an uncached image. It would need a CPU check, and success criterion 6 (exports match
+      PyTorch) would have to be loosened.
 
 **Result** (2026-12-30, 1,249 validation images, 4 threads, on the Mac on battery, so the times
 aren't official):
@@ -2562,8 +2565,8 @@ Tasks 14b–14h are done.
       change the mask (int8, input size, decoder) comes before Task 15, because the test runs
       only once. **It's tried before the test** (Felix, 2026-12-30), as long as it's easy to undo and
       dropped if it gains little or worsens the mask. First trial: Task 14i.
-- [ ] Task 14i: int8 or f32 for the test, decided with Task 8g's x86 times.
-- [ ] Checkpoint C approved.
+- [x] Task 14i: int8 or f32 for the test, decided with Task 8g's x86 times: **f32**.
+- [x] Checkpoint C approved (Felix, 2026-12-30).
 
 ---
 

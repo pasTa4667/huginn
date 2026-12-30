@@ -129,7 +129,7 @@ final test, once ─────────────────────
 | 2. Labels | 4–5 | the first teacher session has run |
 | 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: designs and runtime chosen (done 2026-12-24) |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
-| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14i | C: one run and its runtime selected; what speed work comes before the test |
+| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14i | C: one run and its runtime selected (done 2026-12-30: `w64e`, `onnx-cpu`, f32) |
 | 6. Latency of the trained model, final test | 8g, 15 | D: the test has run once; outcome recorded |
 
 ## Working agreement per task
@@ -153,20 +153,19 @@ final test, once ─────────────────────
 | Pasted cars look different from real photos | Med: better composites, but no better real images | Real photo and studio images decide in Task 12e, composites only support |
 | The teacher run takes ~20 h | Med | Resumable sessions with identical settings, from a pinned worktree, under `caffeinate`; nothing heavy runs alongside |
 | No design reaches the 30 ms goal | Med: happened (Task 8d, best 39 ms) | It doesn't block training: the bar is 60 ms. Large images cause it: decoding, two resizes and the encoding. The output is limited to the requested size (Tasks 8e, 8f). The trained model is measured in 8g, then faster parts and `vision` |
-| Speed work after the once-only test changes the mask | High: the test result would no longer apply | Checkpoint C decides which speed work comes before the test |
+| Speed work after the once-only test changes the mask | High: the test result would no longer apply | After the test only work that leaves the mask as it is, for example the WebP encoding |
 | What PHP needs from us changes before integrating | Med | Size, mirroring and format are parameters of one function; agree on the open points below before integrating |
 | More flagged masks than anyone can review | Med | Above 300 flagged, review a seeded 300 of them and record that |
 | The cloud VM's CPU differs from production's EPYC 9554 (model, clock, neighbours) | Med | The report records the CPU model and flags and warns off Zen 4. Use a non-burstable instance type. Two runs, a third if they differ by more than 10%. Confirm once on production hardware before integrating |
 | A new AWS account can't launch 8 vCPUs (quota, Free plan) | Med: could wait days | Checked first, in Task 8b. Then: request 8; if refused, 4 (`c7a.xlarge`); if that's refused too, Hetzner's CPX42 (Zen 4, shared CPU) |
 | A forgotten VM keeps costing (~$11 a day) | Med | It deletes itself after 3 hours; $5 alert; a check for leftovers after `destroy` |
 | The AWS key leaks | Med | Only in 1Password; narrow policy; deactivated between uses |
-| int8 gives wrong answers on an x86 CPU without VNNI, silently | High, if int8 is chosen | Zen 4 has VNNI, and Task 8g confirmed it. The service checks the CPU and uses f32 otherwise (Task 14i) |
 | Laptop timing noise | Med | Isolated processes, warm-up, mains power with other apps closed. Two budget runs; a third if they differ by more than 10% |
 
 ## Open Questions
 
-None blocking. Speed work that can change the mask is tried before the final test (Felix,
-2026-12-30); int8 is the first trial (Task 14i).
+None blocking. Int8 was tried before the final test and dropped (Task 14i). Speed work from here
+on must not change the mask, or the test result no longer applies.
 
 To agree with Yauheni before integrating, against the `ac-mono` code as it is then:
 - **Background:** we return transparency, for light and dark mode.

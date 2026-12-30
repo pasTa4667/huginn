@@ -7,15 +7,11 @@ revision: "{{ lookup('ansible.builtin.pipe', 'git -C ' ~ repo ~ ' rev-parse HEAD
 frozen: data/vehicles/background/eval-sets/20261205T102204.681083Z-40970787444d4281b6ab3655a04461ad
 mask_run: data/vehicles/mask/runs/20261229T111154.065491Z-89cde70de60d46d38ce25dc0092ae0c8
 
-# What is measured, one after the other in every run. int8 is Task 14i's trial: to drop it,
-# delete its entry.
+# What is measured, one after the other in every run
 models:
   - name: f32
     onnx: data/vehicles/mask/models/20261229T185844.368235Z-4ae8c361df0a467abc53429569e4f169/model.onnx
     runtimes: [torch-cpu, onnx-cpu]
-  - name: int8
-    onnx: data/vehicles/mask/checks/task14i/percentile.onnx
-    runtimes: [onnx-cpu]
 
 # Absolute, as the mask run recorded them. The container mounts them at the same paths.
 trained: "{{ lookup('ansible.builtin.file', repo ~ '/' ~ mask_run ~ '/manifest.json') | from_json }}"
