@@ -129,7 +129,7 @@ final test, once ─────────────────────
 | 2. Labels | 4–5 | the first teacher session has run |
 | 3. Latency budget | 6, 6b, 7, 8, 8b–8f | A: designs and runtime chosen (done 2026-12-24) |
 | 4. Dataset | 9–11 | B: labels reviewed, dataset frozen, composites checked, training approved |
-| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14h | C: one run and its runtime selected; what speed work comes before the test |
+| 5. Train, export, validate | 12, 12b–12e, 13, 14, 14b–14i | C: one run and its runtime selected; what speed work comes before the test |
 | 6. Latency of the trained model, final test | 8g, 15 | D: the test has run once; outcome recorded |
 
 ## Working agreement per task
@@ -164,8 +164,8 @@ final test, once ─────────────────────
 
 ## Open Questions
 
-None blocking. Checkpoint C decides whether speed work that can change the mask comes before
-the final test.
+None blocking. Speed work that can change the mask is tried before the final test (Felix,
+2026-12-30); int8 is the first trial (Task 14i).
 
 To agree with Yauheni before integrating, against the `ac-mono` code as it is then:
 - **Background:** we return transparency, for light and dark mode.

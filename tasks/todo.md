@@ -2416,17 +2416,72 @@ nothing, because the exporter uses batch norm's eval behaviour anyway; it stays,
 
 **Dependencies:** Task 14e. **Scope:** Small
 
+## Task 14i: Does int8 make it faster without hurting the mask?
+
+**Description:** A trial of ONNX Runtime's static int8 quantization on the selected `w64e`: no
+retraining, no code change. Throwaway scripts in `checks/task14i/`; the exported `model.onnx` isn't
+touched. To undo it, delete the folder.
+
+**Why int8 first:** on the Mac the forward pass is 16.7 of 22.5 ms at p50, and most of its
+computing is in the encoder.
+
+**Two variants,** calibrated on 200 train images and 100 train composites, none from validation:
+- `encoder`: the encoder in int8, the decoder stays f32.
+- `full`: the decoder too, except its last convolution, which draws the soft edge.
+
+**Acceptance criteria:**
+- [x] Both are scored next to f32 on validation, through the timed path.
+- [x] The changed orientation and usability decisions are listed: the encoder feeds them too.
+- [ ] Felix has looked at `checks/task14i/sheet.jpg`: the two new light holes and the eight largest
+      other IoU drops.
+- [ ] The x86 times are measured in Task 8g, f32 and int8 on the same VM.
+- [ ] Decided: int8 or f32.
+
+**Result** (2026-12-30, 1,249 validation images, 4 threads, on the Mac on battery, so the times
+aren't official):
+
+| | f32 | `encoder` int8 | `full` int8 |
+|---|---:|---:|---:|
+| IoU | 0.9860 | 0.9858 | 0.9854 |
+| IoU, `other` | 0.9767 | 0.9768 | 0.9766 |
+| leakage | 0.26% | 0.26% | 0.25% |
+| simulated test sets that miss the leakage bar | 6.3% | 5.0% | 4.0% |
+| images with a light hole | 4 | 6 | 10 |
+| images with any hole | 10 | 13 | 19 |
+| IoU worse / better by more than 0.005 | - | 5 / 4 | 12 / 8 |
+| changed orientation / usability decisions | - | 2 / 5 | 2 / 5 |
+| forward, p50 / p95 ms | 16.7 / 21.8 | 7.1 / 7.6 | 7.7 / 9.5 |
+| end to end, p50 / p95 ms | 22.5 / 37.5 | 12.4 / 22.7 | 13.5 / 25.0 |
+| file | 45.5 MB | 11.9 MB | 11.6 MB |
+
+- **`full` is out:** it isn't faster than `encoder` here, and it has 10 light holes (goal: at most 6).
+- **`encoder` stays a candidate.** It passes every quality bar and just meets the light-hole goal.
+  The largest IoU drop of one image is 0.014, a white box truck whose roof loses a bit more
+  (`6ed0e6bd`).
+- **The price is the seven changed decisions.** Usability: two `unusable` become `usable`, three the
+  other way, all near the threshold (0.952). Orientation: two `unknown` become `left`. Whether these
+  are right isn't checked yet.
+- **The Mac says little about x86 speed.** There the f32 forward pass was only 9–14 ms (Task 8d), so
+  int8 can save less than here.
+
+**Dependencies:** Task 14h. **Scope:** Small
+
 ### Checkpoint C: Selection
 
 Tasks 14b–14h are done.
 
-- [ ] Validation reports reviewed for every trained design.
-- [ ] One run and its runtime selected, its exports verified, and the choice recorded
+- [x] Validation reports reviewed for every trained design: only the new `w64e` is left.
+- [x] One run and its runtime selected, its exports verified, and the choice recorded
       here. If several pass the quality bars, the fastest wins.
-- [ ] If none passes: the edge path or other quality work first, no speed work.
-- [ ] If one passes: speed is next, starting with Task 8g. Decide whether speed work that can
+      **Selected** (Felix, 2026-12-30): `w64e`, run
+      `20261229T111154.065491Z-89cde70de60d46d38ce25dc0092ae0c8`, on **`onnx-cpu`**. Both runtimes have
+      the same quality; on the x86 VM at 4 threads ONNX is 8–14 ms faster at p95 (Task 8d).
+- [x] If none passes: doesn't apply, it passes.
+- [x] If one passes: speed is next, starting with Task 8g. Decide whether speed work that can
       change the mask (int8, input size, decoder) comes before Task 15, because the test runs
-      only once.
+      only once. **It's tried before the test** (Felix, 2026-12-30), as long as it's easy to undo and
+      dropped if it gains little or worsens the mask. First trial: Task 14i.
+- [ ] Task 14i: int8 or f32 for the test, decided with Task 8g's x86 times.
 - [ ] Checkpoint C approved.
 
 ---
