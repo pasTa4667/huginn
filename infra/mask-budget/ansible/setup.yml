@@ -55,20 +55,28 @@
         mode: "0755"
 
     # The /./ tells rsync where the path to recreate on the VM starts.
-    - name: Copy the images' manifest, the images and the usability run
+    # Not the whole mask run: its sheets/ hold validation images.
+    - name: Copy the images' manifest, the images, the mask run and the ONNX files
       ansible.posix.synchronize:
         src: "{{ repo }}/./{{ item }}"
         dest: "{{ remote }}/"
         rsync_opts: [--relative]
-      loop:
-        - "{{ frozen }}/manifest.json"
-        - "{{ frozen }}/images"
-        - "{{ usability_run }}"
+      loop: "{{ inputs + models | map(attribute='onnx') | list }}"
+      vars:
+        inputs:
+          - "{{ frozen }}/manifest.json"
+          - "{{ frozen }}/images"
+          - "{{ mask_run }}/manifest.json"
+          - "{{ mask_run }}/history.json"
+          - "{{ mask_run }}/decoder.pt"
 
-    - name: Copy the orientation run
+    - name: Copy the usability and the orientation run
       ansible.posix.synchronize:
-        src: "{{ orientation_run }}/"
-        dest: "{{ remote }}/orientation-run/"
+        src: "{{ item.src }}/"
+        dest: "{{ remote }}/{{ item.dest }}/"
+      loop:
+        - { src: "{{ usability_run }}", dest: usability-run }
+        - { src: "{{ orientation_run }}", dest: orientation-run }
 
     - name: Look for this commit's image
       ansible.builtin.command: docker image inspect {{ image }}

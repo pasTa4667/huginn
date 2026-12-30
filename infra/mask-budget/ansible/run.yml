@@ -1,8 +1,8 @@
 ---
 # No async here: its polling would run on the VM during the measurement.
-- name: Measure run {{ run }}
+- name: Measure {{ model.name ~ ', run ' ~ run }}
   ansible.builtin.command:
-    argv: "{{ docker + budget + (['--designs'] + designs.split(',') if designs else []) }}"
+    argv: "{{ docker + budget + model.runtimes }}"
   vars:
     docker:
       - docker
@@ -12,6 +12,7 @@
       - --user={{ ansible_facts.user_uid }}:{{ ansible_facts.user_gid }}
       - --env=HOME=/tmp
       - --volume={{ remote }}/data:/app/data
+      - --volume={{ remote }}/usability-run:{{ usability_run }}:ro
       - --volume={{ remote }}/orientation-run:{{ orientation_run }}:ro
       - "{{ image }}"
     budget:
@@ -20,12 +21,12 @@
       - mask
       - budget
       - "{{ frozen }}"
-      - --usability-run={{ usability_run }}
+      - --run={{ mask_run }}
+      - --onnx={{ model.onnx }}
       - --threads={{ threads }}
+      - --size={{ size }}
       - --output-root={{ reports }}
       - --runtimes
-      - torch-cpu
-      - onnx-cpu
   become: true
   register: measured
   changed_when: true
@@ -38,4 +39,4 @@
 
 - name: Show where the report is
   ansible.builtin.debug:
-    msg: "{{ reports }}/{{ measured.stdout_lines | last | basename }}/summary.md"
+    msg: "{{ model.name }}: {{ reports }}/{{ measured.stdout_lines | last | basename }}/summary.md"

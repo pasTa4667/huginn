@@ -62,14 +62,19 @@ a file name.
 ```sh
 HOST="$(terraform -chdir=../terraform output -raw public_ip),"
 ansible-playbook -i "$HOST" setup.yml
-ansible-playbook -i "$HOST" budget.yml -e designs=w16 \
+ansible-playbook -i "$HOST" budget.yml -e runs=1 -e threads=4 \
   -e reports=data/vehicles/mask/checks/vm-smoke                     # quick try
-ansible-playbook -i "$HOST" budget.yml                              # two full runs
+ansible-playbook -i "$HOST" budget.yml                              # two full runs, 400 px
+ansible-playbook -i "$HOST" budget.yml -e size=200 -e runs=1        # one at 200 px
 ```
 
-The reports land in `data/vehicles/mask/budget/`. The summary must show no Zen 4 warning,
-and parity within tolerance. If the p95 of the two runs differs by more than 10%, run
-`budget.yml` again with `-e runs=1`.
+It measures the trained run and the ONNX files listed in `ansible/group_vars/all.yml`, one
+report per file. The reports land in `data/vehicles/mask/budget/`.
+
+- No summary may show a Zen 4 warning.
+- Parity must be within tolerance for `f32`. For `int8` it never is: there, look at the changed
+  decisions.
+- If the p95 of the two runs differs by more than 10%, run `budget.yml` again with `-e runs=1`.
 
 ## Delete the VM
 

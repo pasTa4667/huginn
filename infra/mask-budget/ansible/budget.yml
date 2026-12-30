@@ -1,18 +1,23 @@
 ---
-# Measures. Every call runs the budget `runs` times and fetches the reports after each.
-#   -e runs=1                                a third run
-#   -e designs=w16 -e reports=data/...       a smoke run, kept away from the real reports
+# Measures. Every call times each of `models` `runs` times and fetches the reports after each.
+#   -e runs=1                                            a third run
+#   -e size=200 -e runs=1                                at 200 px instead of 400
+#   -e runs=1 -e threads=4 -e reports=data/...           a smoke run, kept away from the real reports
 - name: Measure the mask budget
   hosts: all
   vars:
     runs: 2
-    designs: ""
+    size: 400
     reports: data/vehicles/mask/budget
     # 1, 4 and 8, as far as the VM has that many vCPUs
     threads: "{{ [1, 4, 8] | select('le', ansible_facts.processor_vcpus) | join(',') }}"
   tasks:
     - name: Run the budget and fetch the reports
       ansible.builtin.include_tasks: run.yml
-      loop: "{{ range(1, runs | int + 1) | list }}"
+      loop: "{{ range(1, runs | int + 1) | product(models) | list }}"
       loop_control:
-        loop_var: run
+        loop_var: pair
+        label: "run {{ pair.0 }}, {{ pair.1.name }}"
+      vars:
+        run: "{{ pair.0 }}"
+        model: "{{ pair.1 }}"
