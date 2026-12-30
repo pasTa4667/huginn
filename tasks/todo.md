@@ -2432,8 +2432,9 @@ computing is in the encoder.
 **Acceptance criteria:**
 - [x] Both are scored next to f32 on validation, through the timed path.
 - [x] The changed orientation and usability decisions are listed: the encoder feeds them too.
-- [ ] Felix has looked at `checks/task14i/sheet.jpg`: the two new light holes and the eight largest
-      other IoU drops.
+- [x] Felix has looked at `checks/task14i/sheet.jpg`: the two new light holes and the eight largest
+      other IoU drops. **The masks are fine** (2026-12-30).
+- [x] Usability and orientation are checked against the reviewed labels, on validation only.
 - [ ] The x86 times are measured in Task 8g, f32 and int8 on the same VM.
 - [ ] Decided: int8 or f32.
 
@@ -2458,11 +2459,36 @@ aren't official):
 - **`encoder` stays a candidate.** It passes every quality bar and just meets the light-hole goal.
   The largest IoU drop of one image is 0.014, a white box truck whose roof loses a bit more
   (`6ed0e6bd`).
-- **The price is the seven changed decisions.** Usability: two `unusable` become `usable`, three the
-  other way, all near the threshold (0.952). Orientation: two `unknown` become `left`. Whether these
-  are right isn't checked yet.
+- **Seven decisions change.** Usability: two `unusable` become `usable`, three the other way; f32 calls
+  only 11 of the 1,249 unusable. Orientation: two `unknown` become `left`, both correct by eye. For
+  Felix the seven are close calls (`checks/task14i/decisions.jpg`), hence the check below.
 - **The Mac says little about x86 speed.** There the f32 forward pass was only 9–14 ms (Task 8d), so
   int8 can save less than here.
+
+**Against the reviewed labels** (2026-12-30, `labels.py`): 621 usability images (313 real usable, 8 real
+unusable, 300 synthetic unusable) and 149 orientation images, both validation, at today's threshold.
+`percentile` is a second calibration of the `encoder` variant: percentile 99.99 instead of min/max, on
+97 images, none of them from these validation splits (11 of the 200 real ones of `encoder` were).
+
+| | f32 | `encoder` | `percentile` |
+|---|---:|---:|---:|
+| usable, wrongly rejected | 2 of 313 | 2 of 313 | 0 of 313 |
+| unusable, caught | 274 of 308 | 278 of 308 | 272 of 308 |
+| of these real | 5 of 8 | 7 of 8 | 6 of 8 |
+| answers fixed / broken against f32 | - | 6 / 2 | 4 / 4 |
+| mean shift of the score | - | 0.014 | 0.010 |
+| orientation correct | 149 of 149 | 149 of 149 | 149 of 149 |
+| mask: IoU / leakage | 0.9860 / 0.26% | 0.9858 / 0.26% | 0.9859 / 0.26% |
+| images with a light hole | 4 | 6 | 5 |
+| forward p50 ms (Mac) | 16.4 | 7.0 | 7.0 |
+
+- **Int8 doesn't make the answers measurably worse;** it makes different mistakes on close calls. The
+  differences are too small to rank the two calibrations.
+- **`percentile` goes to the VM:** same speed, smaller shifts, one light hole less, and it rejected no
+  good image, which is the costly mistake. It still flags the Nissan `84de70f6` (0.898 to 0.984).
+- **Leaving layer 4 or the first layers in f32** costs about 3 ms and isn't needed.
+- **Today's threshold stays.** One usable image (`47a7f1e2`) is only 0.000002 above it, on PyTorch and
+  ONNX alike. That's why f32 has 2 wrong rejections here and the usability run recorded 1.
 
 **Dependencies:** Task 14h. **Scope:** Small
 
