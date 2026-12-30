@@ -2590,9 +2590,29 @@ no scoring), and the report includes both.
 **Acceptance criteria:**
 - [x] A second attempt fails before inference, even after an interrupted first one.
 - [x] Without both flags, nothing runs.
-- [ ] The report states pass or fail per bar, and the latency verdict.
+- [x] The report states pass or fail per bar, and the latency verdict.
+- [ ] Felix has reviewed the worst-image sheets.
 
-**Prepared** (2026-12-30), **not run:** it waits for Felix's separate approval.
+**Run once, passed** (2026-12-30, approved by Felix, commit `20c4323`). The frozen set is used up:
+ledger entry `80fb1f34….json`. Report:
+`reports/20261230T115436.083364Z-040093cf18984d5d8ba2fccaea1b0dba`.
+
+| | bar | `w64e`, `onnx-cpu`, f32 | `u2net-aspect` |
+|---|---:|---:|---:|
+| IoU | ≥ 0.97 | **0.9842** | 0.982 |
+| lowest IoU of a category or tag | ≥ 0.95 | **0.9825** (`other`) | 0.975 |
+| leakage beyond 3 px | ≤ 0.5% | **0.29%** | 0.43% |
+| p95 on the x86 target, 400 px | ≤ 60 ms | **36.1 ms** | - |
+| p95 on the M3 Pro | - | 30.6 ms | 295 ms, as PNG |
+
+- **The 30 ms goal is missed;** that fails nothing. At 200 px: 31.1 ms.
+- **No image has a hole** above 1% of the body; the largest is 0.92%.
+- **Two of the 140 are below 0.95 IoU:** a white Hertz pickup with an open load frame (`1b3f8e59`,
+  0.887) and a grey van whose light backdrop partly stays, visible in dark mode (`8ea2563e`, 0.925).
+- **Otherwise small things:** soft light edges on dark, yellow edges on the yellow banners, and some
+  ground shadow left between the wheels.
+
+**Prepared** (2026-12-30):
 - **The latency reports are an argument** (`--latency`), not in the plan. They must belong to the same
   run, ONNX file and frozen set, so the verdict can't mix files. Task 8g's three `f32` reports fit;
   36.1 ms at p95 decides.
