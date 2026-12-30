@@ -160,6 +160,7 @@ final test, once ─────────────────────
 | A new AWS account can't launch 8 vCPUs (quota, Free plan) | Med: could wait days | Checked first, in Task 8b. Then: request 8; if refused, 4 (`c7a.xlarge`); if that's refused too, Hetzner's CPX42 (Zen 4, shared CPU) |
 | A forgotten VM keeps costing (~$11 a day) | Med | It deletes itself after 3 hours; $5 alert; a check for leftovers after `destroy` |
 | The AWS key leaks | Med | Only in 1Password; narrow policy; deactivated between uses |
+| int8 gives wrong answers on an x86 CPU without VNNI, silently | High, if int8 is chosen | Zen 4 has VNNI, and Task 8g confirms it. The service checks the CPU and uses f32 otherwise (Task 14i) |
 | Laptop timing noise | Med | Isolated processes, warm-up, mains power with other apps closed. Two budget runs; a third if they differ by more than 10% |
 
 ## Open Questions

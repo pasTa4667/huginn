@@ -72,8 +72,9 @@ It measures the trained run and the ONNX files listed in `ansible/group_vars/all
 report per file. The reports land in `data/vehicles/mask/budget/`.
 
 - No summary may show a Zen 4 warning.
-- Parity must be within tolerance for `f32`. For `int8` it never is: there, look at the changed
-  decisions.
+- Parity must be within tolerance for `f32`. For `int8` it never is. There it must match the Mac: 0
+  changed decisions and a largest mask difference of about 9.3. Much more means that the int8
+  sums overflowed.
 - If the p95 of the two runs differs by more than 10%, run `budget.yml` again with `-e runs=1`.
 
 ## Delete the VM

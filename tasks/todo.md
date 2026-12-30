@@ -1225,15 +1225,18 @@ dark.
 ## Task 8g: Measure the trained model on the VM
 
 **Deferred to after Checkpoint C** (2026-12-24): quality comes first, and another run with
-untrained decoders wouldn't change a decision.
+untrained decoders wouldn't change a decision. **Prepared on 2026-12-30;** the run on AWS is open.
 
 **Description:** The same measurement as Task 8d, with the finished WebP and the run selected at
 Checkpoint C, on a VM created with `infra/mask-budget/` (about $1; the AWS key is set to active
 for it). Two full runs at 400 px, which decide, and one at 200 px. It gives Task 15 its
 latency verdict and is the starting point for the speed work.
 
-- **The budget command** only builds untrained decoders today. It needs to load a trained
-  run's export.
+- **The budget command** can time a trained run (`--run`) and a given file (`--onnx`), so the VM opens
+  the published `model.onnx` itself, not a new export. Its parity check also lists the changed
+  orientation and usability decisions.
+- **Two files are measured,** alternating: `f32` on both runtimes, and Task 14i's `int8` on
+  `onnx-cpu` (`infra/mask-budget/ansible/group_vars/all.yml`).
 - **The rule:** p95 ≤ 60 ms at 4 threads is the bar and 30 ms the goal; the budget report marks
   both.
 
@@ -1246,7 +1249,18 @@ estimate from the Mac.
       at 200 px, next to Task 8d's numbers.
 - [ ] The time per stage is recorded here, to choose what to make faster first. Largest parts
       for `w16`, estimated in Task 8e: the forward pass, the two resizes, the encoding.
+- [ ] On the VM, `int8` behaves as on the Mac, where the frozen set's 140 images give 0 changed
+      decisions and a largest mask difference of 9.3 logits (`checks/task8g-mac/`). If not, int8 is out.
 - [ ] After `destroy`, nothing is left on AWS, and the key is inactive again.
+
+**Rehearsed** (2026-12-30) on a local Ubuntu 24.04 amd64 machine (OrbStack, emulated), including the
+image build on the machine itself; reports in `checks/task8g-rehearsal/`.
+- Only the 140 images, their manifest and the model files are copied. The mask run's `sheets/` stay
+  here, because they show validation images.
+- `f32` is within tolerance with 0 changed decisions. `int8` isn't comparable there: no VNNI, see
+  Task 14i.
+- **To rehearse again,** reach the machine by its own SSH server. OrbStack's `<machine>@orb` with
+  Ansible's `User` option connects to the default machine instead, whichever that is.
 
 **Verification:** standard checks; then as in Task 8d.
 
@@ -2487,6 +2501,15 @@ unusable, 300 synthetic unusable) and 149 orientation images, both validation, a
 - **`percentile` goes to the VM:** same speed, smaller shifts, one light hole less, and it rejected no
   good image, which is the costly mistake. It still flags the Nissan `84de70f6` (0.898 to 0.984).
 - **Leaving layer 4 or the first layers in f32** costs about 3 ms and isn't needed.
+- **The 8-bit file needs a CPU with VNNI** (found in Task 8g's rehearsal). Without it the int8 sums can
+  overflow on x86, silently: under emulation it changes 16 of the frozen set's 140 decisions, on the
+  Mac none. Zen 4 has VNNI; the VM has to confirm it. If int8 is chosen, the service must check the
+  CPU and use f32 otherwise.
+- **7-bit weights can't overflow, but are out.** Same differences on both machines, but 5 of 313 good
+  images are wrongly rejected (bar 1%) and 10.5% of the simulated test sets miss the leakage bar.
+- **Missed bad images,** for a follow-up on the usability head after the mask work: 28 of 308 are missed
+  by f32 and int8 alike, mostly synthetic watermarks, banners and heavy compression, some with a
+  score near 0. All on `checks/task14i/missed-1.jpg` to `missed-4.jpg`.
 - **Today's threshold stays.** One usable image (`47a7f1e2`) is only 0.000002 above it, on PyTorch and
   ONNX alike. That's why f32 has 2 wrong rejections here and the usability run recorded 1.
 
